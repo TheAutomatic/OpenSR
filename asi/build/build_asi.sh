@@ -11,7 +11,7 @@ stage="$out/stage"
 if [[ "${OPENSR_CLEAN_STAGE:-0}" == "1" ]]; then
     rm -rf -- "$stage"
 fi
-mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/opensr-amd/shaders" "$stage/opensr-amd/shaders/aco" "$stage/opensr-amd/lang"
+mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/opensr-amd/shaders" "$stage/opensr-amd/shaders/aco" "$stage/opensr-amd/lang/fonts"
 
 jobs=${OPENSR_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}
 cxx=${OPENSR_MINGW:-x86_64-w64-mingw32-g++}
@@ -157,20 +157,40 @@ if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"
 fi
 python3 asi/build/make_lang.py "$stage/opensr-amd/lang/English.txt" asi/src/osr_opti_plugin.cpp
-cp -- asi/lang/zh-CN.txt asi/lang/pt-BR.txt "$stage/opensr-amd/lang/"
+cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt asi/lang/pt-BR.txt "$stage/opensr-amd/lang/"
+cp -- asi/lang/fonts/README.txt asi/lang/fonts/Noto-CJK-LICENSE.txt "$stage/opensr-amd/lang/fonts/"
+shopt -s nullglob
+local_fonts=(asi/lang/fonts/*.ttf)
+shopt -u nullglob
+if (( ${#local_fonts[@]} > 0 )); then
+    cp -- "${local_fonts[@]}" "$stage/opensr-amd/lang/fonts/"
+elif [[ -n "${OPENSR_CJK_FONT_DIR:-}" && -f "${OPENSR_CJK_FONT_DIR}/NotoSansCJKsc-Regular.ttf" ]]; then
+    cp -- "${OPENSR_CJK_FONT_DIR}/NotoSansCJKsc-Regular.ttf" "$stage/opensr-amd/lang/fonts/"
+fi
 cp -- LICENSE "$stage/opensr-amd/OpenSR_LICENSE.txt"
 cp -- NOTICE "$stage/opensr-amd/OpenSR_NOTICE.txt"
 cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
 cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
 
-# Post-stage completeness checks for RDNA4 + RDNA3 (rdna3_dir() contract: shaders-gfx11/ + rdna3.txt)
+# Post-stage completeness checks for RDNA4 + RDNA3 (rdna3_dir() contract: shaders-gfx11/ + rdna3.txt) + i18n + legal assets
 for req in \
     "$stage/opensr-amd/shaders/osr_pack.spv" \
     "$stage/opensr-amd/shaders/osr_scheck_tv.spv" \
     "$stage/opensr-amd/shaders/rrl_post3_b0x_tv.spv" \
-    "$stage/opensr-amd/shaders/aco/aco.txt"; do
+    "$stage/opensr-amd/shaders/aco/aco.txt" \
+    "$stage/opensr-amd/lang/English.txt" \
+    "$stage/opensr-amd/lang/zh-CN.txt" \
+    "$stage/opensr-amd/lang/ja.txt" \
+    "$stage/opensr-amd/lang/ko.txt" \
+    "$stage/opensr-amd/lang/pt-BR.txt" \
+    "$stage/opensr-amd/lang/fonts/README.txt" \
+    "$stage/opensr-amd/lang/fonts/Noto-CJK-LICENSE.txt" \
+    "$stage/opensr-amd/OpenSR_LICENSE.txt" \
+    "$stage/opensr-amd/OpenSR_NOTICE.txt" \
+    "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md" \
+    "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"; do
     if [[ ! -s "$req" ]]; then
-        echo "FATAL: missing required RDNA4 staged asset: $req" >&2
+        echo "FATAL: missing required staged asset: $req" >&2
         exit 1
     fi
 done

@@ -1,198 +1,151 @@
-# OpenSR / OpenFG: the sidebar's texts in Simplified Chinese. It goes in <plugin folder>\lang (opensr\lang,
-# openfg\lang); pick it in the sidebar (Sidebar > Language) or set [Overlay] Language=zh-CN in the plugin's .ini.
-# The letters come from the Windows CJK fonts (msyh.ttc / simhei.ttf); without them the sidebar stays English.
+# OpenSR: the menu's texts in 简体中文. Copy it into opensr-amd\lang in the game's folder and set
+# [Plugin.opensr-amd] Language=zh-CN in OptiScaler.ini (or pick it in the menu).
+#
+# The letters: msgid "@font" names a font file beside this file (fonts\NotoSansCJKsc-Regular.ttf of the
+# OpenSR language pack, SIL Open Font License 1.1, fonts\Noto-CJK-LICENSE.txt); without it the Windows
+# CJK fonts (msyh.ttc / simhei.ttf) are used, and if OptiScaler has no CJK TTFFontPath configured,
+# the tab falls back to English until configured and restarted.
 
 msgid "@language"
 msgstr "简体中文"
 
-msgid "Windows language"
-msgstr "跟随 Windows 语言"
-
-msgid "Language"
-msgstr "语言"
-
-msgid "Blue"
-msgstr "蓝"
-
-msgid "Teal"
-msgstr "青绿"
-
-msgid "Violet"
-msgstr "紫"
-
-msgid "Amber"
-msgstr "琥珀"
-
-msgid "Crimson"
-msgstr "深红"
-
-msgid "Graphite"
-msgstr "石墨"
-
-msgid "Theme"
-msgstr "主题"
-
-msgid "Size"
-msgstr "大小"
-
-msgid "Opens with OptiScaler's menu (%s); %s alone."
-msgstr "随 OptiScaler 菜单一起打开（%s）；%s 单独打开。"
-
-msgid "Enable %s"
-msgstr "启用 %s"
+msgid "@font"
+msgstr "fonts/NotoSansCJKsc-Regular.ttf"
 
 msgid "Status"
 msgstr "状态"
 
-msgid "Settings"
-msgstr "设置"
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "当前 OptiScaler 不支持 Plugin API v3（RegisterProvider），请升级到 OptiScaler v0.10 nightly。"
 
-msgid "Sidebar"
-msgstr "侧边栏"
+msgid "OpenSR provider registration was disabled at startup ([Plugin.opensr-amd] Enabled = false). Enable it below and restart the game."
+msgstr "启动时已禁用 OpenSR 提供者注册（[Plugin.opensr-amd] Enabled = false）。请在下方开启并重启游戏。"
 
-msgid "Close"
-msgstr "关闭"
+msgid "OpenSR could not register as an OptiScaler DLSS provider. Check opensr-amd.log."
+msgstr "OpenSR 未能注册为 OptiScaler DLSS 提供者，请检查 opensr-amd.log。"
 
-msgid "%s: %s sidebar"
-msgstr "%s：%s 侧边栏"
+msgid "Unavailable: %s"
+msgstr "不可用：%s"
 
-msgid "Weights"
-msgstr "权重"
+msgid "Idle: select OpenSR as the DX12 upscaler in OptiScaler to activate."
+msgstr "空闲：请在 OptiScaler 中将 DX12 超分器选择为 OpenSR 以激活。"
 
-msgid "State"
-msgstr "运行状态"
+msgid "Weights: %s"
+msgstr "权重：%s"
 
-msgid "Not used: OptiScaler upscales"
-msgstr "未使用：由 OptiScaler 放大"
+msgid "Ready"
+msgstr "就绪"
 
-msgid "Reason"
-msgstr "原因"
+msgid "Failed"
+msgstr "失败"
 
 msgid "Starting"
-msgstr "正在启动"
+msgstr "启动中"
 
-msgid "Applying the change"
-msgstr "正在应用更改"
+msgid "State: %s"
+msgstr "状态：%s"
 
-msgid "Active"
-msgstr "运行中"
+msgid "State: %s (%s)"
+msgstr "状态：%s（%s）"
+
+msgid "%s (%s)"
+msgstr "%s（%s）"
+
+msgid "fast"
+msgstr "极速"
+
+msgid "exact"
+msgstr "精确"
+
+msgid "Preset: %s  |  %ux%u -> %ux%u (%s)"
+msgstr "预设：%s  |  %ux%u -> %ux%u（%s）"
+
+msgid "GPU time: %.2f ms (avg %.2f ms)  |  Frames: %u"
+msgstr "GPU 耗时：%.2f ms（平均 %.2f ms）  |  帧数：%u"
+
+msgid "Copies / input / network / output: %.2f / %.2f / %.2f / %.2f ms"
+msgstr "拷贝 / 输入 / 网络 / 输出：%.2f / %.2f / %.2f / %.2f ms"
+
+msgid "Frames: %u (measuring GPU time...)"
+msgstr "帧数：%u（正在测量 GPU 耗时...）"
+
+msgid "Runtime: %s"
+msgstr "运行时模式：%s"
+
+msgid "Super Resolution Settings"
+msgstr "超分辨率设置"
+
+msgid "Enable OpenSR (Super Resolution)"
+msgstr "启用 OpenSR（超分辨率）"
+
+msgid "Registers OpenSR as an OptiScaler Super Resolution provider (restart required when toggling). Use OptiScaler's Upscalers -> DX12 Upscaler selector to switch providers live."
+msgstr "将 OpenSR 注册为 OptiScaler 超分辨率提供者（切换后需重启游戏）。可在 OptiScaler 的 Upscalers -> DX12 Upscaler 菜单中实时切换提供者。"
+
+msgid "Auto (game/OptiScaler hint)"
+msgstr "自动（跟随游戏 / OptiScaler 预设）"
 
 msgid "Preset"
 msgstr "预设"
 
-msgid "Resolution"
-msgstr "分辨率"
+msgid "K is lightest; L and M are RRLite presets (sharper, more GPU time). Auto follows the game or OptiScaler preset hint."
+msgstr "K 最轻量；L 与 M 为 RRLite 预设（画质更锐利，但 GPU 开销更高）。选择“自动”将跟随游戏或 OptiScaler 指定的预设。"
 
-msgid "GPU time"
-msgstr "GPU 耗时"
+msgid "Fast Profile (Presets L / M)"
+msgstr "极速模式（预设 L / M）"
 
-msgid "measuring"
-msgstr "测量中"
+msgid "Uses the faster RRLite kernel profile. Disable for the exact profile."
+msgstr "使用更快的 RRLite 加速内核配置；关闭则切换为精确配置。"
 
-msgid "Copies / input / network / output"
-msgstr "复制 / 输入 / 网络 / 输出"
+msgid "RTX History Filter (Presets L / M)"
+msgstr "RTX 历史帧滤波（预设 L / M）"
 
-msgid "Runtime"
-msgstr "运行时"
+msgid "Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."
+msgstr "启用对齐 RTX 实测的软件历史帧滤波（较慢）；关闭则使用更快的硬件/标准历史滤波。"
 
-msgid "Auto (the game's choice)"
-msgstr "自动（跟随游戏）"
+msgid "Auto (game / InitFlags)"
+msgstr "自动（跟随游戏 InitFlags）"
 
-msgid "K is the lightest; L and M are sharper and cost more GPU time. Auto: the preset the game asks for, K when it asks for another one."
-msgstr "K 最轻；L 和 M 更清晰，但 GPU 耗时更多。自动：使用游戏请求的预设，游戏请求其他预设时使用 K。"
+msgid "Always On"
+msgstr "始终开启"
 
-msgid "Fast profile (L / M)"
-msgstr "快速配置（L / M）"
+msgid "Always Off"
+msgstr "始终关闭"
 
-msgid "Faster and a little softer. Off: the exact profile."
-msgstr "更快，画面略软。关闭：精确配置。"
+msgid "Auto Exposure"
+msgstr "自动曝光"
 
-msgid "RTX history filter (L / M)"
-msgstr "RTX 历史滤波（L / M）"
+msgid "Controls DLSS auto-exposure. Auto follows the game's InitFlags."
+msgstr "控制 DLSS 自动曝光行为；选择“自动”将跟随游戏的 InitFlags。"
 
-msgid "The history filter as the RTX runs it, slower. Off: the cheaper earlier filter."
-msgstr "与 RTX 相同的历史滤波，较慢。关闭：开销更低的旧滤波。"
+msgid "Re-init Upscaler"
+msgstr "重新初始化超分"
 
-msgid "Waiting for the game's DLSS"
-msgstr "等待游戏的 DLSS"
+msgid "Recreates the active upscaler so preset or profile changes take effect without restarting."
+msgstr "重新创建当前超分实例，使预设或模式修改无需重启游戏即可生效。"
 
-msgid "DLSS Super Resolution"
-msgstr "DLSS 超分辨率"
+msgid "Re-init requested"
+msgstr "已请求重新初始化"
 
-msgid "OptiScaler upscales"
-msgstr "由 OptiScaler 放大"
+msgid "Language"
+msgstr "语言"
 
-msgid "C (FG Lite, fastest)"
-msgstr "C（FG Lite，最快）"
+msgid "Auto (Windows language)"
+msgstr "自动（跟随 Windows 语言）"
 
-msgid "A (quality)"
-msgstr "A（画质）"
+msgid "opensr-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "读取 opensr-amd\\lang\\<name>.txt；文件修改后会自动重载。"
 
-msgid "A looks better and costs about four times the GPU time of C per generated frame."
-msgstr "A 画质更好，每个生成帧的 GPU 耗时约为 C 的四倍。"
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "已更新 OptiScaler.ini 字体设置，重启游戏后生效。"
 
-msgid "Most generated frames"
-msgstr "最多生成帧数"
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "OptiScaler 内置字体仅支持英文。请配置中文字体并重启游戏。"
 
-msgid "Up to 3X"
-msgstr "最高 3X"
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "一键写入中文字体到 OptiScaler.ini"
 
-msgid "Up to 2X"
-msgstr "最高 2X"
+msgid "No CJK font file found in opensr-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "未在 opensr-amd\\lang\\fonts 或系统字体目录找到可用的中文字体。"
 
-msgid "The game reads it when it sets up frame generation: turn the game's frame generation off and on after a change."
-msgstr "游戏在开启帧生成时读取此项：更改后请在游戏中关闭再打开帧生成。"
-
-msgid "3X and 2X follow Streamline's own pacing."
-msgstr "3X 和 2X 使用 Streamline 自身的帧节奏。"
-
-msgid "Sharp warp (experimental)"
-msgstr "锐利变形（实验性）"
-
-msgid "Sharper with a high base frame rate; can leave trails in fast motion or with a low base frame rate."
-msgstr "基础帧率高时更清晰；快速运动或基础帧率低时可能出现拖影。"
-
-msgid "Reflection guard"
-msgstr "反射保护"
-
-msgid "Reflections the game's motion vectors do not move (wet floors, glass) show once instead of twice. Only with Sharp warp."
-msgstr "游戏运动矢量不移动的反射（湿地面、玻璃）只显示一次而不是两次。仅在锐利变形开启时有效。"
-
-msgid "Building"
-msgstr "构建中"
-
-msgid "Not used: OptiScaler's frame generation runs"
-msgstr "未使用：运行 OptiScaler 的帧生成"
-
-msgid "Waiting for the game's DLSS Frame Generation"
-msgstr "等待游戏的 DLSS 帧生成"
-
-msgid "Off: OptiScaler's frame generation runs"
-msgstr "已关闭：运行 OptiScaler 的帧生成"
-
-msgid "Handed back to OptiScaler"
-msgstr "已交还给 OptiScaler"
-
-msgid "Frame generation"
-msgstr "帧生成"
-
-msgid "GPU time, real / generated"
-msgstr "GPU 耗时，真实帧 / 生成帧"
-
-msgid "Sharp warp"
-msgstr "锐利变形"
-
-msgid "on, reflection guard on"
-msgstr "开启，反射保护开启"
-
-msgid "on"
-msgstr "开启"
-
-msgid "off"
-msgstr "关闭"
-
-msgid "DLSS Frame Generation"
-msgstr "DLSS 帧生成"
-
-msgid "OptiScaler's frame generation runs"
-msgstr "运行 OptiScaler 的帧生成"
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "无法写入 OptiScaler.ini，请检查文件权限。"

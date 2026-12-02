@@ -1,197 +1,143 @@
-# OpenSR / OpenFG: os textos da barra lateral em português do Brasil. Fica em <pasta do plugin>\lang (opensr\lang,
-# openfg\lang); escolha na própria barra (Barra lateral > Idioma) ou em [Overlay] Language=pt-BR no .ini do plugin.
+# OpenSR: the menu's texts in Português (Brasil). Copy it into opensr-amd\lang in the game's folder and set
+# [Plugin.opensr-amd] Language=pt-BR in OptiScaler.ini (or pick it in the menu).
 
 msgid "@language"
 msgstr "Português (Brasil)"
 
-msgid "Windows language"
-msgstr "Idioma do Windows"
-
-msgid "Language"
-msgstr "Idioma"
-
-msgid "Blue"
-msgstr "Azul"
-
-msgid "Teal"
-msgstr "Verde-azulado"
-
-msgid "Violet"
-msgstr "Violeta"
-
-msgid "Amber"
-msgstr "Âmbar"
-
-msgid "Crimson"
-msgstr "Carmim"
-
-msgid "Graphite"
-msgstr "Grafite"
-
-msgid "Theme"
-msgstr "Tema"
-
-msgid "Size"
-msgstr "Tamanho"
-
-msgid "Opens with OptiScaler's menu (%s); %s alone."
-msgstr "Abre junto com o menu do OptiScaler (%s); %s abre só ela."
-
-msgid "Enable %s"
-msgstr "Ativar %s"
-
 msgid "Status"
 msgstr "Estado"
 
-msgid "Settings"
-msgstr "Opções"
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "OptiScaler Plugin API v3 (RegisterProvider) indisponível. Atualize para o OptiScaler v0.10 nightly."
 
-msgid "Sidebar"
-msgstr "Barra lateral"
+msgid "OpenSR provider registration was disabled at startup ([Plugin.opensr-amd] Enabled = false). Enable it below and restart the game."
+msgstr "O registro do provedor OpenSR estava desativado ao iniciar ([Plugin.opensr-amd] Enabled = false). Ative abaixo e reinicie o jogo."
 
-msgid "Close"
-msgstr "Fechar"
+msgid "OpenSR could not register as an OptiScaler DLSS provider. Check opensr-amd.log."
+msgstr "O OpenSR não conseguiu se registrar como provedor DLSS do OptiScaler. Verifique opensr-amd.log."
 
-msgid "%s: %s sidebar"
-msgstr "%s: barra do %s"
+msgid "Unavailable: %s"
+msgstr "Indisponível: %s"
 
-msgid "Weights"
-msgstr "Pesos"
+msgid "Idle: select OpenSR as the DX12 upscaler in OptiScaler to activate."
+msgstr "Inativo: selecione OpenSR como upscaler DX12 no OptiScaler para ativar."
 
-msgid "State"
-msgstr "Situação"
+msgid "Weights: %s"
+msgstr "Pesos: %s"
 
-msgid "Not used: OptiScaler upscales"
-msgstr "Sem uso: o OptiScaler faz o upscale"
+msgid "Ready"
+msgstr "Pronto"
 
-msgid "Reason"
-msgstr "Motivo"
+msgid "Failed"
+msgstr "Falhou"
 
 msgid "Starting"
 msgstr "Iniciando"
 
-msgid "Applying the change"
-msgstr "Aplicando a mudança"
+msgid "State: %s"
+msgstr "Situação: %s"
 
-msgid "Active"
-msgstr "Ativo"
+msgid "State: %s (%s)"
+msgstr "Situação: %s (%s)"
+
+msgid "%s (%s)"
+msgstr "%s (%s)"
+
+msgid "fast"
+msgstr "rápido"
+
+msgid "exact"
+msgstr "exato"
+
+msgid "Preset: %s  |  %ux%u -> %ux%u (%s)"
+msgstr "Preset: %s  |  %ux%u -> %ux%u (%s)"
+
+msgid "GPU time: %.2f ms (avg %.2f ms)  |  Frames: %u"
+msgstr "Tempo de GPU: %.2f ms (média %.2f ms)  |  Quadros: %u"
+
+msgid "Copies / input / network / output: %.2f / %.2f / %.2f / %.2f ms"
+msgstr "Cópias / entrada / rede / saída: %.2f / %.2f / %.2f / %.2f ms"
+
+msgid "Frames: %u (measuring GPU time...)"
+msgstr "Quadros: %u (medindo tempo de GPU...)"
+
+msgid "Runtime: %s"
+msgstr "Runtime: %s"
+
+msgid "Super Resolution Settings"
+msgstr "Opções de Super Resolution"
+
+msgid "Enable OpenSR (Super Resolution)"
+msgstr "Ativar OpenSR (Super Resolution)"
+
+msgid "Registers OpenSR as an OptiScaler Super Resolution provider (restart required when toggling). Use OptiScaler's Upscalers -> DX12 Upscaler selector to switch providers live."
+msgstr "Registra o OpenSR como provedor de Super Resolution no OptiScaler (requer reiniciar ao alterar). Use Upscalers -> DX12 Upscaler no OptiScaler para alternar provedores ao vivo."
+
+msgid "Auto (game/OptiScaler hint)"
+msgstr "Automático (escolha do jogo / OptiScaler)"
 
 msgid "Preset"
 msgstr "Preset"
 
-msgid "Resolution"
-msgstr "Resolução"
+msgid "K is lightest; L and M are RRLite presets (sharper, more GPU time). Auto follows the game or OptiScaler preset hint."
+msgstr "K é o mais leve; L e M são presets RRLite (mais nítidos, mais tempo de GPU). Automático segue o preset indicado pelo jogo ou OptiScaler."
 
-msgid "GPU time"
-msgstr "Tempo de GPU"
+msgid "Fast Profile (Presets L / M)"
+msgstr "Perfil rápido (Presets L / M)"
 
-msgid "measuring"
-msgstr "medindo"
+msgid "Uses the faster RRLite kernel profile. Disable for the exact profile."
+msgstr "Usa o perfil de kernels RRLite mais rápido. Desative para o perfil exato."
 
-msgid "Copies / input / network / output"
-msgstr "Cópias / entrada / rede / saída"
+msgid "RTX History Filter (Presets L / M)"
+msgstr "Filtro de histórico RTX (Presets L / M)"
 
-msgid "Runtime"
-msgstr "Runtime"
+msgid "Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."
+msgstr "Executa o filtro de histórico em software medido da RTX (mais lento). Desligado usa o filtro de histórico rápido/por hardware."
 
-msgid "Auto (the game's choice)"
-msgstr "Automático (o do jogo)"
+msgid "Auto (game / InitFlags)"
+msgstr "Automático (jogo / InitFlags)"
 
-msgid "K is the lightest; L and M are sharper and cost more GPU time. Auto: the preset the game asks for, K when it asks for another one."
-msgstr "K é o mais leve; L e M são mais nítidos e custam mais tempo de GPU. Automático: o preset que o jogo pede, ou K quando ele pede outro."
+msgid "Always On"
+msgstr "Sempre ligado"
 
-msgid "Fast profile (L / M)"
-msgstr "Perfil rápido (L / M)"
+msgid "Always Off"
+msgstr "Sempre desligado"
 
-msgid "Faster and a little softer. Off: the exact profile."
-msgstr "Mais rápido e um pouco mais suave. Desligado: o perfil exato."
+msgid "Auto Exposure"
+msgstr "Exposição automática"
 
-msgid "RTX history filter (L / M)"
-msgstr "Filtro de histórico da RTX (L / M)"
+msgid "Controls DLSS auto-exposure. Auto follows the game's InitFlags."
+msgstr "Controla a exposição automática do DLSS. Automático segue os InitFlags do jogo."
 
-msgid "The history filter as the RTX runs it, slower. Off: the cheaper earlier filter."
-msgstr "O filtro de histórico como a RTX faz, mais lento. Desligado: o filtro anterior, mais barato."
+msgid "Re-init Upscaler"
+msgstr "Reinicializar upscaler"
 
-msgid "Waiting for the game's DLSS"
-msgstr "Esperando o DLSS do jogo"
+msgid "Recreates the active upscaler so preset or profile changes take effect without restarting."
+msgstr "Recria o upscaler ativo para que mudanças de preset ou perfil entrem em vigor sem reiniciar."
 
-msgid "DLSS Super Resolution"
-msgstr "DLSS Super Resolution"
+msgid "Re-init requested"
+msgstr "Reinicialização solicitada"
 
-msgid "OptiScaler upscales"
-msgstr "o OptiScaler faz o upscale"
+msgid "Language"
+msgstr "Idioma"
 
-msgid "C (FG Lite, fastest)"
-msgstr "C (FG Lite, o mais rápido)"
+msgid "Auto (Windows language)"
+msgstr "Automático (idioma do Windows)"
 
-msgid "A (quality)"
-msgstr "A (qualidade)"
+msgid "opensr-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "opensr-amd\\lang\\<name>.txt; o arquivo é recarregado automaticamente ao ser alterado."
 
-msgid "A looks better and costs about four times the GPU time of C per generated frame."
-msgstr "O A fica melhor e custa cerca de quatro vezes o tempo de GPU do C por quadro gerado."
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "OptiScaler.ini atualizado ([Menu] TTFFontPath). Reinicie o jogo para exibir caracteres não latinos."
 
-msgid "Most generated frames"
-msgstr "Máximo de quadros gerados"
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "A fonte integrada do OptiScaler contém apenas caracteres latinos. Configure [Menu] TTFFontPath no OptiScaler.ini e reinicie para exibir este idioma."
 
-msgid "Up to 3X"
-msgstr "Até 3X"
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "Configurar fonte CJK no OptiScaler.ini"
 
-msgid "Up to 2X"
-msgstr "Até 2X"
+msgid "No CJK font file found in opensr-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "Nenhum arquivo de fonte CJK encontrado em opensr-amd\\lang\\fonts ou C:\\Windows\\Fonts."
 
-msgid "The game reads it when it sets up frame generation: turn the game's frame generation off and on after a change."
-msgstr "O jogo lê isto quando liga a geração de quadros: depois de mudar, desligue e ligue a geração de quadros do jogo."
-
-msgid "3X and 2X follow Streamline's own pacing."
-msgstr "3X e 2X seguem o ritmo do próprio Streamline."
-
-msgid "Sharp warp (experimental)"
-msgstr "Sharp warp (experimental)"
-
-msgid "Sharper with a high base frame rate; can leave trails in fast motion or with a low base frame rate."
-msgstr "Mais nítido com fps base alto; pode deixar rastros em movimento rápido ou com fps base baixo."
-
-msgid "Reflection guard"
-msgstr "Proteção de reflexos"
-
-msgid "Reflections the game's motion vectors do not move (wet floors, glass) show once instead of twice. Only with Sharp warp."
-msgstr "Reflexos que os vetores de movimento do jogo não movem (chão molhado, vidro) aparecem uma vez em vez de duas. Só com o Sharp warp."
-
-msgid "Building"
-msgstr "Montando"
-
-msgid "Not used: OptiScaler's frame generation runs"
-msgstr "Sem uso: roda a geração de quadros do OptiScaler"
-
-msgid "Waiting for the game's DLSS Frame Generation"
-msgstr "Esperando o DLSS Frame Generation do jogo"
-
-msgid "Off: OptiScaler's frame generation runs"
-msgstr "Desligado: roda a geração de quadros do OptiScaler"
-
-msgid "Handed back to OptiScaler"
-msgstr "Devolvido ao OptiScaler"
-
-msgid "Frame generation"
-msgstr "Geração de quadros"
-
-msgid "GPU time, real / generated"
-msgstr "Tempo de GPU, real / gerado"
-
-msgid "Sharp warp"
-msgstr "Sharp warp"
-
-msgid "on, reflection guard on"
-msgstr "ligado, proteção de reflexos ligada"
-
-msgid "on"
-msgstr "ligado"
-
-msgid "off"
-msgstr "desligado"
-
-msgid "DLSS Frame Generation"
-msgstr "DLSS Frame Generation"
-
-msgid "OptiScaler's frame generation runs"
-msgstr "roda a geração de quadros do OptiScaler"
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "Não foi possível gravar OptiScaler.ini. Verifique as permissões do arquivo."

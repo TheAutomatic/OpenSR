@@ -95,6 +95,15 @@ inline BOOL attributes_ex(const std::string& p, WIN32_FILE_ATTRIBUTE_DATA* d) {
     return r;
 }
 
+inline HANDLE create_file(const std::string& p, DWORD access, DWORD share, SECURITY_ATTRIBUTES* sa,
+                          DWORD disposition, DWORD flags, HANDLE templ) {
+    HANDLE r;
+    DWORD e;
+    { const std::wstring w = wide(p); r = CreateFileW(w.c_str(), access, share, sa, disposition, flags, templ); e = GetLastError(); }
+    SetLastError(e);
+    return r;
+}
+
 template <class F> inline void list(const std::string& pattern, F f) {
     WIN32_FIND_DATAW fd{};
     const HANDLE h = FindFirstFileW(wide(pattern).c_str(), &fd);

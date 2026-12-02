@@ -1322,6 +1322,7 @@ LONG NTAPI hk_terminate(HANDLE process, LONG status) {
     if (self) {
         g_exiting.store(true, std::memory_order_release);
         if (!g_terminate_logged.exchange(true)) {
+            osr::plugin::flush_pending_font();
             log_msg("[opensr] process exiting via NtTerminateProcess (status=0x%08lX)", (unsigned long)status);
             flush_log();
         }
@@ -1429,6 +1430,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     } else if (reason == DLL_PROCESS_DETACH) {
         // Explicit FreeLibrary unload: cleanly wait/drain retired GPU fences and unhook.
         if (g_initialized.load(std::memory_order_relaxed)) {
+            osr::plugin::flush_pending_font();
             shutdown_devices(nullptr);
             if (g_hooked_exec_cl_target) {
                 MH_DisableHook(g_hooked_exec_cl_target);

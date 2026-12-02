@@ -14,6 +14,7 @@
 
 #include "dll_map.hpp"
 #include "gpu.hpp"
+#include "osr_lang.hpp"
 #include "osr_ngx_abi.hpp"
 #include "path_u8.hpp"
 
@@ -341,6 +342,77 @@ void test_nan_and_env_helpers() {
     _putenv_s(kVar, "");
 }
 
+void test_i18n_lang() {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / L"opensr_i18n_unit_test";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    const std::string dir_u8 = osr::u8::text(base);
+
+    // Create English.txt (must be skipped by list_files) and zh-CN.txt (with 1 intentional printf mismatch)
+    if (FILE* f = osr::u8::fopen(dir_u8 + "\\English.txt", "wb")) {
+        const char* en = "msgid \"@language\"\nmsgstr \"English\"\n";
+        std::fwrite(en, 1, std::strlen(en), f);
+        std::fclose(f);
+    }
+    if (FILE* f = osr::u8::fopen(dir_u8 + "\\zh-CN.txt", "wb")) {
+        const char* zh =
+            "msgid \"@language\"\nmsgstr \"\xe7\xae\x80\xe4\xbd\x93\xe4\xb8\xad\xe6\x96\x87\"\n\n"
+            "msgid \"@font\"\nmsgstr \"fonts/NotoSansCJKsc-Regular.ttf\"\n\n"
+            "msgid \"Status\"\nmsgstr \"\xe7\x8a\xb6\xe6\x80\x81\"\n\n"
+            "msgid \"Weights: %s\"\nmsgstr \"\xe6\x9d\x83\xe9\x87\x8d\xef\xbc\x9a%s\"\n\n"
+            "msgid \"Bad: %s\"\nmsgstr \"\xe9\x94\x99\xe8\xaf\xaf\xef\xbc\x9a%d\"\n";
+        std::fwrite(zh, 1, std::strlen(zh), f);
+        std::fclose(f);
+    }
+
+    const auto listed = osr::lang::list_files(dir_u8);
+    check_cond(listed.size() == 1 && listed[0].first == "zh-CN" &&
+               listed[0].second == "\xe7\xae\x80\xe4\xbd\x93\xe4\xb8\xad\xe6\x96\x87",
+               "osr::lang::list_files discovers zh-CN and skips English.txt");
+
+    check_cond(osr::lang::resolve_language(dir_u8, "en").empty() &&
+               osr::lang::resolve_language(dir_u8, "zh-CN") == "zh-CN",
+               "osr::lang::resolve_language handles explicit en and stem");
+
+    osr::lang::suspended() = false;
+    check_cond(osr::lang::load(dir_u8, "zh-CN"), "osr::lang::load succeeds on synthetic zh-CN.txt");
+    const auto& t = osr::lang::table();
+    const bool has_cjk = std::any_of(t.code_points.begin(), t.code_points.end(),
+                                     [](unsigned cp) { return cp > 0x00FFu; });
+    check_cond(t.entries == 2 && t.rejected == 1 && t.font == "fonts/NotoSansCJKsc-Regular.ttf" && has_cjk,
+               "osr::lang::load validates printf specifiers, reads @font, and detects non-Latin codepoints");
+    check_cond(std::strcmp(osr::lang::tr("Status"), "\xe7\x8a\xb6\xe6\x80\x81") == 0 &&
+               std::strcmp(osr::lang::tr("Bad: %s"), "Bad: %s") == 0,
+               "osr::lang::tr returns translated string and keeps rejected printf string in English");
+
+    osr::lang::suspended() = true;
+    check_cond(std::strcmp(osr::lang::tr("Status"), "Status") == 0,
+               "osr::lang::suspended() safely falls back to English");
+    osr::lang::suspended() = false;
+
+    // If real staged opensr-amd\lang folder sits next to this exe, verify all 4 real catalogs load with 0 rejected!
+    const fs::path exe_dir = fs::path(osr::u8::module_file_w(nullptr)).parent_path();
+    const fs::path staged_lang = exe_dir / L"opensr-amd" / L"lang";
+    if (fs::is_directory(staged_lang, ec)) {
+        const std::string sl_u8 = osr::u8::text(staged_lang);
+        for (const char* stem : {"zh-CN", "ja", "ko", "pt-BR"}) {
+            const bool loaded = osr::lang::load(sl_u8, stem);
+            const auto& rt = osr::lang::table();
+            const bool non_lat = std::any_of(rt.code_points.begin(), rt.code_points.end(),
+                                             [](unsigned cp) { return cp > 0x00FFu; });
+            const bool expect_nl = std::strcmp(stem, "pt-BR") != 0;
+            const std::string label = std::string("staged catalog ") + stem + ".txt loads cleanly (0 rejected)";
+            check_cond(loaded && rt.entries > 30 && rt.rejected == 0 && !rt.display.empty() && non_lat == expect_nl,
+                       label.c_str());
+        }
+    }
+
+    (void)osr::lang::load("", "");
+    fs::remove_all(base, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +422,7 @@ int main() {
     test_carrier_root_sig();
     test_ngx_vtable_abi();
     test_nan_and_env_helpers();
+    test_i18n_lang();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks failed\n", g_fail);
         return 1;

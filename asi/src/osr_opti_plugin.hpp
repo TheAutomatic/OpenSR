@@ -14,7 +14,7 @@ struct Settings {
     bool history_filter = false;        // true = RTX measured filter, false = faster earlier filter
     int auto_exposure = -1;             // -1 = auto (game/OptiScaler flag), 0 = off, 1 = on
     std::string dlss_path;              // optional explicit nvngx_dlss.dll override (UTF-8)
-    std::string language;               // "" = English, else <name>.txt in lang folder
+    std::string language = "auto";      // "auto" = Windows UI language, "en" = English, else <name>.txt
 };
 
 struct Status {
@@ -48,6 +48,9 @@ Settings current_settings();
 
 // Called from exported OptiPluginInit
 bool init(const OptiPluginApi* api, OptiPlugin* plugin, OptiGetProcFn provider_get_proc);
+
+// Re-assert pending CJK font configuration in OptiScaler.ini on clean shutdown (outside loader lock)
+void flush_pending_font();
 
 // Helper to emit a log line to OptiScaler host log if available
 void host_log(OptiLogLevel level, const char* msg);

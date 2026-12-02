@@ -1,0 +1,146 @@
+# OpenSR: the menu's texts in English, made from the code by asi/build/make_lang.py.
+# A copy with its msgstr lines translated is a new language (opensr-amd\lang\<name>.txt,
+# [Plugin.opensr-amd] Language in OptiScaler.ini); msgid "@language" names it in the menu,
+# msgid "@font" its letters (opensr-amd\lang\fonts\..., else the Windows CJK fonts, else English stays).
+
+msgid "@language"
+msgstr "English"
+
+msgid "Status"
+msgstr "Status"
+
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+
+msgid "OpenSR provider registration was disabled at startup ([Plugin.opensr-amd] Enabled = false). Enable it below and restart the game."
+msgstr "OpenSR provider registration was disabled at startup ([Plugin.opensr-amd] Enabled = false). Enable it below and restart the game."
+
+msgid "OpenSR could not register as an OptiScaler DLSS provider. Check opensr-amd.log."
+msgstr "OpenSR could not register as an OptiScaler DLSS provider. Check opensr-amd.log."
+
+msgid "Unavailable: %s"
+msgstr "Unavailable: %s"
+
+msgid "Idle: select OpenSR as the DX12 upscaler in OptiScaler to activate."
+msgstr "Idle: select OpenSR as the DX12 upscaler in OptiScaler to activate."
+
+msgid "Weights: %s"
+msgstr "Weights: %s"
+
+msgid "Ready"
+msgstr "Ready"
+
+msgid "Failed"
+msgstr "Failed"
+
+msgid "Starting"
+msgstr "Starting"
+
+msgid "State: %s"
+msgstr "State: %s"
+
+msgid "State: %s (%s)"
+msgstr "State: %s (%s)"
+
+msgid "%s (%s)"
+msgstr "%s (%s)"
+
+msgid "fast"
+msgstr "fast"
+
+msgid "exact"
+msgstr "exact"
+
+msgid "Preset: %s  |  %ux%u -> %ux%u (%s)"
+msgstr "Preset: %s  |  %ux%u -> %ux%u (%s)"
+
+msgid "GPU time: %.2f ms (avg %.2f ms)  |  Frames: %u"
+msgstr "GPU time: %.2f ms (avg %.2f ms)  |  Frames: %u"
+
+msgid "Copies / input / network / output: %.2f / %.2f / %.2f / %.2f ms"
+msgstr "Copies / input / network / output: %.2f / %.2f / %.2f / %.2f ms"
+
+msgid "Frames: %u (measuring GPU time...)"
+msgstr "Frames: %u (measuring GPU time...)"
+
+msgid "Runtime: %s"
+msgstr "Runtime: %s"
+
+msgid "Super Resolution Settings"
+msgstr "Super Resolution Settings"
+
+msgid "Enable OpenSR (Super Resolution)"
+msgstr "Enable OpenSR (Super Resolution)"
+
+msgid "Registers OpenSR as an OptiScaler Super Resolution provider (restart required when toggling). Use OptiScaler's Upscalers -> DX12 Upscaler selector to switch providers live."
+msgstr "Registers OpenSR as an OptiScaler Super Resolution provider (restart required when toggling). Use OptiScaler's Upscalers -> DX12 Upscaler selector to switch providers live."
+
+msgid "Auto (game/OptiScaler hint)"
+msgstr "Auto (game/OptiScaler hint)"
+
+msgid "Preset"
+msgstr "Preset"
+
+msgid "K is lightest; L and M are RRLite presets (sharper, more GPU time). Auto follows the game or OptiScaler preset hint."
+msgstr "K is lightest; L and M are RRLite presets (sharper, more GPU time). Auto follows the game or OptiScaler preset hint."
+
+msgid "Fast Profile (Presets L / M)"
+msgstr "Fast Profile (Presets L / M)"
+
+msgid "Uses the faster RRLite kernel profile. Disable for the exact profile."
+msgstr "Uses the faster RRLite kernel profile. Disable for the exact profile."
+
+msgid "RTX History Filter (Presets L / M)"
+msgstr "RTX History Filter (Presets L / M)"
+
+msgid "Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."
+msgstr "Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."
+
+msgid "Auto (game / InitFlags)"
+msgstr "Auto (game / InitFlags)"
+
+msgid "Always On"
+msgstr "Always On"
+
+msgid "Always Off"
+msgstr "Always Off"
+
+msgid "Auto Exposure"
+msgstr "Auto Exposure"
+
+msgid "Controls DLSS auto-exposure. Auto follows the game's InitFlags."
+msgstr "Controls DLSS auto-exposure. Auto follows the game's InitFlags."
+
+msgid "Re-init Upscaler"
+msgstr "Re-init Upscaler"
+
+msgid "Recreates the active upscaler so preset or profile changes take effect without restarting."
+msgstr "Recreates the active upscaler so preset or profile changes take effect without restarting."
+
+msgid "Re-init requested"
+msgstr "Re-init requested"
+
+msgid "Language"
+msgstr "Language"
+
+msgid "Auto (Windows language)"
+msgstr "Auto (Windows language)"
+
+msgid "opensr-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "opensr-amd\\lang\\<name>.txt; the file reloads when it changes."
+
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "Configure CJK Font in OptiScaler.ini"
+
+msgid "No CJK font file found in opensr-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "No CJK font file found in opensr-amd\\lang\\fonts or C:\\Windows\\Fonts."
+
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "Could not write OptiScaler.ini. Check file permissions."
+
