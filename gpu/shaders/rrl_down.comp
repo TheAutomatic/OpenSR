@@ -113,6 +113,19 @@ uint small_float(float f, uint mb) {
     return min(q, maxv);
 }
 
+// float -> R9G9B9E5_SHAREDEXP with round-to-zero (D3D11.3 functional spec 3.2.2 / hardware typed UAV store)
+uint e5_mant(float x, uint e) {
+    uint b = floatBitsToUint(x), be = b >> 23, sh = 126u + e - be;
+    return be == 0u || sh > 31u ? 0u : ((b & 0x7fffffu) | 0x800000u) >> sh;
+}
+uint pack_rgb9e5(vec3 c) {
+    c = vec3(c.x > 0.0 ? min(c.x, 65408.0) : 0.0,
+             c.y > 0.0 ? min(c.y, 65408.0) : 0.0,
+             c.z > 0.0 ? min(c.z, 65408.0) : 0.0);
+    uint e = max(floatBitsToUint(max(c.x, max(c.y, c.z))) >> 23, 111u) - 111u;
+    return e5_mant(c.x, e) | (e5_mant(c.y, e) << 9) | (e5_mant(c.z, e) << 18) | (e << 27);
+}
+
 #ifndef RRL_DOWN_UNROLL
 #define RRL_DOWN_UNROLL 1
 #endif
@@ -259,6 +272,8 @@ void main() {
         w = k.x | (k.y << 10) | (k.z << 20) | (uint(roundEven(clamp(oc.a, 0.0, 1.0) * 3.0)) << 30);
     } else if (ofmt == 10) {
         w = small_float(oc.r, 6u) | (small_float(oc.g, 6u) << 11) | (small_float(oc.b, 5u) << 22);
+    } else if (ofmt == 13) {
+        w = pack_rgb9e5(oc.rgb);
     } else {   // 11 RGBA32F
         RU32x4(row + uint64_t(uint(ox) << 4u)).v[0] = floatBitsToUint(oc);
         return;

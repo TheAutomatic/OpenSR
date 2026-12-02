@@ -92,6 +92,9 @@ fi
 if [[ -f asi/test/test_optiscaler_harness.cpp ]]; then
     pool_run "$cxx" "${common_cxx[@]}" -c asi/test/test_optiscaler_harness.cpp -o "$out/test_optiscaler_harness.o"
 fi
+if [[ -f asi/test/test_stage_b.cpp ]]; then
+    pool_run "$cxx" "${common_cxx[@]}" -c asi/test/test_stage_b.cpp -o "$out/test_stage_b.o"
+fi
 pool_wait
 
 objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
@@ -133,6 +136,15 @@ if [[ -f "$out/test_optiscaler_harness.o" ]]; then
     "$cxx" -std=c++20 -O2 "$out/test_optiscaler_harness.o" \
         -ld3d12 -ldxgi -lole32 -lshell32 -static -static-libgcc -static-libstdc++ \
         -o "$out/test_optiscaler_harness.exe"
+fi
+if [[ -f "$out/test_stage_b.o" ]]; then
+    sb_objs=("$out/test_stage_b.o"
+             "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
+             "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
+    mkdir -p -- "$out/test_vk_lazy"
+    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "${ldflags[@]}" >/dev/null
+    "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
+        "${ldflags[@]}" -o "$out/test_stage_b.exe"
 fi
 
 echo "[4/4] Compiling SPIR-V shaders & staging self-contained package..."

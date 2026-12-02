@@ -45,10 +45,19 @@ Fmt fmt_of(DXGI_FORMAT f) {
     case DXGI_FORMAT_R16_FLOAT: return F_R16F;
     case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS: return F_R16;
     case DXGI_FORMAT_R11G11B10_FLOAT: return F_R11G11B10F;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return F_RGB9E5;
     case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: return F_RGBA32F;
     case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: return F_D24;
     default: return F_NONE;
     }
+}
+bool probe_typed_uav_store(ID3D12Device* dev, DXGI_FORMAT f) {
+    if (!dev || f == DXGI_FORMAT_UNKNOWN) return false;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+    fs.Format = f;
+    if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs))) return false;
+    return (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0 &&
+           (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
 }
 uint32_t bpp(Fmt f) {
     switch (f) {
@@ -220,23 +229,42 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     mk("color", R * 8), mk("depth", R * 4), mk("mv", RM * 8), mk("expo", 256);
     mk("out", uint64_t(opitch) * oh * 8);
     prm = gpu->create_upload(uint64_t(D3dGpu::kSlots) * kSlotBytes);
+    rgba16f_uav_ok = probe_typed_uav_store(dev, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    rgb9e5_uav_ok = probe_typed_uav_store(dev, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
     if (model->views(flags)) {   // inputs and output through views of the game's textures, the copies as the reserve
         std::string why;
         if (const char* ev = getenv("OSR_DIRECT"); ev && !strcmp(ev, "0")) why = "turned off (OSR_DIRECT=0)";
         else if (gpu->init_views(why)) {
-            // the views' check depends on the driver, not on the context: once per adapter in the process (a game
-            // recreates the feature on every resolution or mode change)
+            // Indexed strictly by adapter LUID; invalidated on device recreation or driver/shader identity change.
+            struct ViewCacheEntry {
+                uint64_t dev_token = 0;
+                std::wstring driver_cache;
+                std::wstring spv_dir;
+                std::string verdict;
+            };
             static std::mutex vm;
-            static std::map<uint64_t, std::string> verdicts;
-            const LUID l = dev->GetAdapterLuid();
-            const uint64_t key = (uint64_t(uint32_t(l.HighPart)) << 32) | l.LowPart;
+            static std::map<uint64_t, ViewCacheEntry> verdicts;
+            const uint64_t key = luid_to_u64(dev->GetAdapterLuid());
+            const uint64_t dev_tok = device_identity_token(dev);
+            const std::wstring drv_key = gpu->cache_dir();
+            const std::wstring spv_key = spv.wstring();
             std::lock_guard<std::mutex> g(vm);
             auto it = verdicts.find(key);
-            why = it != verdicts.end() ? it->second : (verdicts[key] = check_views());
+            if (dev_tok != 0 && it != verdicts.end() && it->second.dev_token == dev_tok &&
+                it->second.driver_cache == drv_key && it->second.spv_dir == spv_key) {
+                why = it->second.verdict;
+            } else {
+                why = check_views();
+                if (dev_tok != 0) verdicts[key] = ViewCacheEntry{dev_tok, drv_key, spv_key, why};
+                else verdicts.erase(key);
+            }
         }
         views_ok = why.empty();
-        if (views_ok) log(model->views_in(flags) ? "views: colour / depth / motion read from the game's textures, output stored into it (check passed)"
-                                                 : "views: output stored into the game's texture (check passed)");
+        if (views_ok)
+            log("%s (check passed, typed UAV: RGBA16F=%d R9G9B9E5=%d)",
+                model->views_in(flags) ? "views: colour / depth / motion read from the game's textures, output stored into it"
+                                       : "views: output stored into the game's texture",
+                int(rgba16f_uav_ok), int(rgb9e5_uav_ok));
         else log("views: copies (%s)", why.c_str());
     }
     model->create(*this, ci.dlss_path);
@@ -249,8 +277,8 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     info.network_width = nw, info.network_height = nh;
     snprintf(info.message, sizeof info.message, "ready on %s (D3D12, preset %s)%s", gpu_name.c_str(), pname,
              weights_by_content ? ", weights found by content (other build of 310.9.16)" : "");
-    log("ready: %s, network %ux%u, pipelines %u cached / %u built%s, %.0f ms", gpu_name.c_str(), nw, nh, gpu->cache_hits(), gpu->cache_misses(),
-        vkc ? "" : ", no Vulkan device", ms);
+    log("ready: %s, network %ux%u, pipelines %u cached / %u built%s, upload_submits=%u, %.0f ms", gpu_name.c_str(), nw, nh, gpu->cache_hits(), gpu->cache_misses(),
+        vkc ? "" : ", no Vulkan device", gpu->upload_submits(), ms);
 }
 
 void OsrContext::ingest(const OsrTexture& t, const char* raw, const char* dst, int mode, uint32_t w, uint32_t h, float scale) {
@@ -398,7 +426,7 @@ static DXGI_FORMAT view_format(DXGI_FORMAT f, int kind) {
     switch (kind) {
     case 0:
         if (f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        if (f == DXGI_FORMAT_R11G11B10_FLOAT) return f;
+        if (f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) return f;
         break;
     case 1:
         if (f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_R32_TYPELESS || f == DXGI_FORMAT_D32_FLOAT) return DXGI_FORMAT_R32_FLOAT;
@@ -414,10 +442,25 @@ static DXGI_FORMAT view_format(DXGI_FORMAT f, int kind) {
     return DXGI_FORMAT_UNKNOWN;
 }
 
+static DXGI_FORMAT direct_uav_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+static bool valid_uav_transition_state(uint32_t st) {
+    constexpr uint32_t kForbidden = D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ |
+                                    D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+                                    D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    return (st & kForbidden) == 0;
+}
+
 // This frame's views: all inputs the model reads must have one (else everything goes through the copies); the output
-// is stored in place when it is an rgba16f texture that takes a UAV. A model without input views (views_in) has the
-// output only; one with views_out_alone keeps the output's view on a frame whose inputs are copied. The textures are
-// moved into a readable / UAV state when they are not in one; back: the moves to undo after the frame.
+// is stored in place when the device supports TYPED_UNORDERED_ACCESS_VIEW | UAV_TYPED_STORE for its format and the
+// resource allows UAV on a single 2D subresource in a valid transitionable state with no input alias.
 void OsrContext::plan_views(const OsrFrame& fr, std::vector<D3D12_RESOURCE_BARRIER>& back) {
     direct_in = direct_out = false;
     if (!views_ok) return;
@@ -454,9 +497,19 @@ void OsrContext::plan_views(const OsrFrame& fr, std::vector<D3D12_RESOURCE_BARRI
     direct_in = vin;
     auto* out = static_cast<ID3D12Resource*>(fr.output.resource);
     const D3D12_RESOURCE_DESC od = out->GetDesc();
-    if ((od.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || od.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) &&
-        od.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && od.SampleDesc.Count == 1 && (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-        gpu->uav(out, kViewSrvs, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const DXGI_FORMAT uav_fmt = direct_uav_format(od.Format);
+    const bool fmt_uav_ok = (uav_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && rgba16f_uav_ok) ||
+                            (uav_fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && rgb9e5_uav_ok);
+    bool out_alias = false;
+    if (direct_in) {
+        for (int i = 0; i < 3; ++i)
+            if (in[i] && in[i]->resource == out) out_alias = true;
+    }
+    if (fmt_uav_ok && !out_alias && valid_uav_transition_state(fr.output.state) &&
+        od.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && od.SampleDesc.Count == 1 &&
+        od.MipLevels == 1 && od.DepthOrArraySize == 1 &&
+        (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        gpu->uav(out, kViewSrvs, uav_fmt);
         if (fr.output.state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) move(out, fr.output.state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         direct_out = true;
     }
@@ -471,7 +524,7 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
         throw std::invalid_argument("colour, depth, motion and output textures are required");
     auto* out_tex = static_cast<ID3D12Resource*>(fr.output.resource);
     const Fmt fo = fmt_of(out_tex->GetDesc().Format);
-    if (fo != F_RGBA16F && fo != F_R11G11B10F && fo != F_RGBA32F && fo != F_RGBA8 && fo != F_BGRA8 && fo != F_RGB10A2)
+    if (fo != F_RGBA16F && fo != F_R11G11B10F && fo != F_RGB9E5 && fo != F_RGBA32F && fo != F_RGBA8 && fo != F_BGRA8 && fo != F_RGB10A2)
         throw std::invalid_argument("output format " + std::to_string(int(out_tex->GetDesc().Format)) + " not supported");
     // a box past its texture (wrong MVLowRes flag, sub-rect outside) fails the frame: the copies would read or write
     // past the resource and the views would read zeros
@@ -527,7 +580,11 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
     ingest(fr.exposure, "raw_expo", "expo", 3, 1, 1, es / pre);
     gpu->stamp();
     ofmt = fo, out_packed = false;
-    if (!direct_out && fo != F_RGBA16F) ensure("raw_out", uint64_t(pitch_of(ow, fo)) * oh);
+    raw_out_addr = 0;
+    if (!direct_out && fo != F_RGBA16F) {
+        ensure("raw_out", uint64_t(pitch_of(ow, fo)) * oh);
+        raw_out_addr = B("raw_out").addr;
+    }
     model->evaluate(*this, fr, reset, slot);   // two stamps inside (after its input stage, after its network)
     if (direct_out) {
         gpu->barrier();   // the stores done before the game's next use, whatever its state

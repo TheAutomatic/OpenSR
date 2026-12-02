@@ -15,7 +15,22 @@ layout(push_constant, scalar) uniform P {
     int w, h, spitch, fmt;
 } p;
 
-const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_R11G11B10F = 10, F_RGBA32F = 11;
+const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_R11G11B10F = 10, F_RGBA32F = 11, F_RGB9E5 = 13;
+
+// float -> R9G9B9E5_SHAREDEXP with round-to-zero (D3D11.3 functional spec 3.2.2 / hardware typed UAV store):
+// clamp each channel to [0, 65408] (NaN -> 0), shared exponent e = max(-16, floor(log2(max_c))) + 16,
+// mantissas = trunc(c / 2^(e - 24)). Exact for any fp32.
+uint e5_mant(float x, uint e) {
+    uint b = floatBitsToUint(x), be = b >> 23, sh = 126u + e - be;
+    return be == 0u || sh > 31u ? 0u : ((b & 0x7fffffu) | 0x800000u) >> sh;
+}
+uint pack_rgb9e5(vec3 c) {
+    c = vec3(c.x > 0.0 ? min(c.x, 65408.0) : 0.0,
+             c.y > 0.0 ? min(c.y, 65408.0) : 0.0,
+             c.z > 0.0 ? min(c.z, 65408.0) : 0.0);
+    uint e = max(floatBitsToUint(max(c.x, max(c.y, c.z))) >> 23, 111u) - 111u;
+    return e5_mant(c.x, e) | (e5_mant(c.y, e) << 9) | (e5_mant(c.z, e) << 18) | (e << 27);
+}
 
 // f32 -> unsigned small float with `mb` mantissa bits (round to nearest even, negatives and NaN to 0, clamp to max)
 uint small_float(float f, uint mb) {
@@ -55,6 +70,8 @@ void main() {
         U32(p.dst).v[o + uint(x)] = k.x | (k.y << 10) | (k.z << 20) | (a << 30);
     } else if (p.fmt == F_R11G11B10F) {
         U32(p.dst).v[o + uint(x)] = small_float(c.r, 6u) | (small_float(c.g, 6u) << 11) | (small_float(c.b, 5u) << 22);
+    } else if (p.fmt == F_RGB9E5) {
+        U32(p.dst).v[o + uint(x)] = pack_rgb9e5(c.rgb);
     } else if (p.fmt == F_RGBA32F) {
         uint q = o + 4u * uint(x);
         U32(p.dst).v[q] = floatBitsToUint(c.r);

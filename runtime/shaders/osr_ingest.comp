@@ -21,7 +21,7 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RG16F = 5, F_RG32F = 6, F_R32F = 7, F_R16F = 8,
-          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12;
+          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12, F_RGB9E5 = 13;
 
 uint ld(uint o) { return U32(p.src).v[o >> 2]; }
 // sRGB -> linear of byte k, rounded to f16 (two per word)
@@ -89,6 +89,10 @@ vec4 texel(int x, int y) {
     } else if (fmt == F_RGBA32F) {
         uint o = row + uint(x) * 16u;
         v = vec4(uintBitsToFloat(ld(o)), uintBitsToFloat(ld(o + 4u)), uintBitsToFloat(ld(o + 8u)), uintBitsToFloat(ld(o + 12u)));
+    } else if (fmt == F_RGB9E5) {
+        uint w = ld(row + uint(x) * 4u);
+        float s = uintBitsToFloat(((w >> 27) + 103u) << 23);
+        v = vec4(float(w & 511u) * s, float((w >> 9) & 511u) * s, float((w >> 18) & 511u) * s, 1.0);
     }
     return v;
 }

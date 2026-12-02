@@ -61,7 +61,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlFrame {
     uint64_t out_;       // 288
     ivec2 prev_render;   // 296 last frame's render size (= render on reset): size of hid_prev / mvd_prev
     int mv_hi;           // 304 1: mv is f32x2 [oh][ow] in output px (mvhi variants: point sample, no dilation)
-    int ofmt;            // 308 0: out is f16x4; else the Fmt of runtime/src/context.hpp (1 RGBA8, 2 BGRA8, 3 RGB10A2, 10 R11G11B10F, 11 RGBA32F)
+    int ofmt;            // 308 0: out is f16x4; else the Fmt of runtime/src/context.hpp (1 RGBA8, 2 BGRA8, 3 RGB10A2, 10 R11G11B10F, 11 RGBA32F, 13 RGB9E5)
     uint opitch_b;       // 312 output row pitch in bytes (ofmt != 0)
     ivec2 obase;         // 316 rrl_down*_v: texel of the game's output texture at output pixel (0, 0) (its subrect)
     ivec2 corg;          // 324 VIEWS: texel of the game's colour / depth / motion textures at pixel (0, 0) (subrects)
@@ -71,7 +71,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlFrame {
 #ifdef VIEWS   // the *_v variants (D3D12): set 0 = views 0..2 colour / depth / motion, binding 1 = the output UAV
 #extension GL_EXT_samplerless_texture_functions : require
 layout(set = 0, binding = 0) uniform texture2D rrl_views[16];
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D rrl_outs[2];
+layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[2];
 #endif
 
 #ifndef RRL_FRAME_NO_PUSH        // kernels with push constants of their own read the block through an address they get

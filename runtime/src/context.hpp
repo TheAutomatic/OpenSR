@@ -10,6 +10,7 @@
 
 #include "opensr_api.h"
 
+#include "cache_keys.hpp"
 #include "gpu.hpp"
 #include "path_u8.hpp"
 #include "weights.hpp"
@@ -25,9 +26,10 @@
 
 namespace osr {
 
-enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24 };
+enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24, F_RGB9E5 };
 Fmt fmt_of(DXGI_FORMAT f);
 uint32_t bpp(Fmt f);
+bool probe_typed_uav_store(ID3D12Device* dev, DXGI_FORMAT f);
 inline uint32_t pitch_of(uint32_t w, Fmt f) { return (w * bpp(f) + 255u) & ~255u; }
 inline uint32_t gdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 float half_val(double x);   // the f16 value of x (round to nearest), as a float
@@ -106,8 +108,11 @@ struct OsrContext {
     // out_packed in evaluate() and the osr_pack pass is skipped
     Fmt ofmt = F_RGBA16F;
     bool out_packed = false;
+    uint64_t raw_out_addr = 0;   // cached GPU VA of "raw_out" for the current frame (avoids map lookup in evaluate)
     bool weights_by_content = false;   // the DLL is another build of 310.9.16 (dll_find.cpp)
     bool views_ok = false;                       // the model's *_v kernels may run (create-time check passed)
+    bool rgba16f_uav_ok = false;                 // TYPED_UNORDERED_ACCESS_VIEW | UAV_TYPED_STORE for RGBA16F
+    bool rgb9e5_uav_ok = false;                  // TYPED_UNORDERED_ACCESS_VIEW | UAV_TYPED_STORE for R9G9B9E5_SHAREDEXP
     bool direct_in = false, direct_out = false;  // this frame: inputs read through views, output stored through one
     int last_path = 0;                           // logged when it changes
     std::map<std::string, Buffer> b;

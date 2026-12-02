@@ -22,20 +22,21 @@ const LayerDef kLayers[] = {{"enc0", 32, 64, 'e'},  {"enc1", 64, 64, 'e'},  {"en
                             {"dec2", 96, 64, 'd'},  {"dec1", 64, 64, 'd'},  {"dec0", 64, 32, 'd'}};
 const int kShiftT[8][2] = {{0, 2}, {5, 6}, {4, 0}, {1, 4}, {7, 5}, {2, 1}, {3, 7}, {6, 3}};
 
-// The weights blob and the filter table never change: one copy on the GPU per device, shared by the contexts on it
-// (the game recreates the feature on a resolution or mode change and OptiScaler keeps the old context two seconds,
-// so the new one finds them uploaded). Freed with the last context; that context holds the device.
+// The weights blob and the filter table never change: one copy on the GPU per
+// (owning device + instance token, preset, rdna3 variant, model content SHA-256), shared by contexts that match.
+// Freed with the last context; that context holds the device.
 struct SharedWeights {
     Buffer wblob, lut, wbt;
     int refs = 0;
 };
 std::mutex g_sw_m;
-std::map<ID3D12Device*, SharedWeights> g_sw;
+std::map<SharedWeightKey, SharedWeights> g_sw;
 
 struct ModelK : Model {
     Blob blob;
-    Buffer wblob, lut, wbt;   // g_sw's, while shared
-    ID3D12Device* wdev = nullptr;
+    Buffer wblob, lut, wbt;   // g_sw's while shared, else owned directly
+    bool weights_shared = false;
+    SharedWeightKey sw_key{};
     uint32_t ow16 = 0, oh16 = 0;
     uint32_t tok_max = 64;   // workgroups in one round of the GPU: pwin_tok.comp up to there (build_network)
     std::map<std::string, std::pair<uint32_t, uint32_t>> sz;   // block size of every layer
@@ -64,15 +65,19 @@ struct ModelK : Model {
     void destroy(OsrContext& c) override {
         for (Buffer* x : {&chroma[0], &chroma[1], &luma[0], &luma[1]})
             if (x->res) c.gpu->destroy(*x);
-        if (wdev) {
+        if (weights_shared) {
             std::lock_guard<std::mutex> l(g_sw_m);
-            SharedWeights& s = g_sw[wdev];
-            if (--s.refs == 0) {
-                c.gpu->destroy(s.wblob), c.gpu->destroy(s.lut);
-                if (s.wbt.res) c.gpu->destroy(s.wbt);
-                g_sw.erase(wdev);
+            auto it = g_sw.find(sw_key);
+            if (it != g_sw.end() && --it->second.refs == 0) {
+                c.gpu->destroy(it->second.wblob), c.gpu->destroy(it->second.lut);
+                if (it->second.wbt.res) c.gpu->destroy(it->second.wbt);
+                g_sw.erase(it);
             }
-            wdev = nullptr;
+            weights_shared = false;
+            wblob = lut = wbt = Buffer{};
+        } else {
+            for (Buffer* x : {&wblob, &lut, &wbt})
+                if (x->res) c.gpu->destroy(*x);
         }
     }
 
@@ -88,28 +93,47 @@ struct ModelK : Model {
         c.mk("x16", N * 32), c.mk("pdl", N * 80), c.mk("hidden", N * 8);
         for (int i = 0; i < 2; ++i) chroma[i] = c.gpu->create(uint64_t(ow16) * oh16 * 8), luma[i] = c.gpu->create(uint64_t(ow16) * oh16 * 8);
         static const std::vector<uint16_t> table = filter_table();   // the same for every context
-        {
+        auto upload_k_weights = [&](Buffer& wb_out, Buffer& lut_out, Buffer& wbt_out) {
+            std::vector<uint8_t> t;
+            std::vector<D3dGpu::UploadItem> batch;
+            wb_out = c.gpu->create(blob.bytes.size());
+            batch.push_back({wb_out, blob.bytes.data(), blob.bytes.size(), 0});
+            lut_out = c.gpu->create(table.size() * 2);
+            batch.push_back({lut_out, table.data(), table.size() * 2, 0});
+            if (!c.rdna3) {   // the RX 9000 kernels (pwin_reg.comp TM) read the matrices from a tile-major copy
+                t = tile_major();
+                wbt_out = c.gpu->create(t.size());
+                batch.push_back({wbt_out, t.data(), t.size(), 0});
+            }
+            c.gpu->upload_batch(batch);
+        };
+        const uint64_t dev_tok = device_identity_token(c.gpu->d3d());
+        if (dev_tok != 0) {
+            sw_key = SharedWeightKey{c.gpu->d3d(), dev_tok, OSR_PRESET_K, uint32_t(c.rdna3 ? 1u : 0u),
+                                     uint64_t(blob.bytes.size()), sha256_bytes(blob.bytes.data(), blob.bytes.size())};
             std::lock_guard<std::mutex> l(g_sw_m);
-            SharedWeights& s = g_sw[c.gpu->d3d()];
+            SharedWeights& s = g_sw[sw_key];
             if (!s.refs) {
                 try {
-                    s.wblob = c.gpu->create(blob.bytes.size());
-                    c.gpu->upload(s.wblob, blob.bytes.data(), blob.bytes.size());
-                    s.lut = c.gpu->create(table.size() * 2);
-                    c.gpu->upload(s.lut, table.data(), table.size() * 2);
-                    if (!c.rdna3) {   // the RX 9000 kernels (pwin_reg.comp TM) read the matrices from a tile-major copy
-                        const std::vector<uint8_t> t = tile_major();
-                        s.wbt = c.gpu->create(t.size());
-                        c.gpu->upload(s.wbt, t.data(), t.size());
-                    }
+                    upload_k_weights(s.wblob, s.lut, s.wbt);
                 } catch (...) {
                     for (Buffer* x : {&s.wblob, &s.lut, &s.wbt})
                         if (x->res) c.gpu->destroy(*x);
-                    g_sw.erase(c.gpu->d3d());
+                    g_sw.erase(sw_key);
                     throw;
                 }
             }
-            ++s.refs, wdev = c.gpu->d3d(), wblob = s.wblob, lut = s.lut, wbt = s.wbt;
+            ++s.refs;
+            weights_shared = true;
+            wblob = s.wblob, lut = s.lut, wbt = s.wbt;
+        } else {
+            try {
+                upload_k_weights(wblob, lut, wbt);
+            } catch (...) {
+                for (Buffer* x : {&wblob, &lut, &wbt})
+                    if (x->res) c.gpu->destroy(*x);
+                throw;
+            }
         }
         if (const char* dd = getenv("OSR_DEBUG_DUMP")) {   // development only: blob and table for tools/sr_rt_check.py
             FILE* f = _wfopen((std::filesystem::path(dd) / "blob.bin").c_str(), L"wb");

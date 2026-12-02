@@ -98,9 +98,11 @@ public:
     bool elf_cached(const std::string& spv_path, uint32_t subgroup) const;          // in the cache (no compile)
     VkCompiler& compiler();                                                         // the Vulkan device, made if missing
     ID3D12Device* d3d() const { return dev_; }
+    const std::wstring& cache_dir() const { return cache_; }
     uint64_t timestamp_frequency() const { return ts_freq_; }
     uint32_t cache_hits() const { return hits_; }
     uint32_t cache_misses() const { return misses_; }
+    uint32_t upload_submits() const { return upload_submits_; }
     // compute units of the adapter, 0 unknown: once per adapter in the process, kept in the ELF cache
     uint32_t compute_units();
 
@@ -120,7 +122,14 @@ public:
     Buffer create(uint64_t size);
     Buffer create_upload(uint64_t size);   // CPU-written, read by the kernels through its address (parameter rings)
     void destroy(Buffer& b);
+    struct UploadItem {
+        Buffer dst;
+        const void* src = nullptr;
+        uint64_t size = 0;
+        uint64_t dst_off = 0;
+    };
     void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0);   // own list, waits
+    void upload_batch(const std::vector<UploadItem>& items);                           // coalesced single staging + submit_own
     void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0);       // own list, waits
     Kernel load(const std::string& spv_path, uint32_t subgroup = 0);
     void destroy(Kernel& k);
@@ -171,7 +180,7 @@ private:
     bool dirty_ = false;
     const Kernel* bound_ = nullptr;
     std::mutex own_m_;
-    uint32_t hits_ = 0, misses_ = 0;
+    uint32_t hits_ = 0, misses_ = 0, upload_submits_ = 0;
     struct GraveItem {
         uint64_t own_fv = 0;       // retired on own queue when fence_->GetCompletedValue() >= own_fv
         uint64_t ext_fv = 0;       // retired on external queue when ext_fence_->GetCompletedValue() >= ext_fv

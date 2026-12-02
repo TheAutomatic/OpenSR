@@ -50,7 +50,7 @@ int hl_mul16(int a, int b) { return int((uint(a) & 0xFFFFu) * (uint(b) & 0xFFFFu
 #ifdef VIEWS
 #extension GL_EXT_samplerless_texture_functions : require
 layout(set = 0, binding = 0) uniform texture2D hl_views[16];
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D hl_outs[2];
+layout(set = 0, binding = 1) uniform writeonly image2D hl_outs[2];
 const int HL_V_COLOR = 0, HL_V_DEPTH = 1, HL_V_MV = 2;
 #endif
 

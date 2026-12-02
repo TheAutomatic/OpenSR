@@ -705,24 +705,61 @@ void D3dGpu::destroy(Buffer& b) {
 }
 
 void D3dGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t off) {
-    ID3D12Resource* up = buffer(dev_, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
-    void* p = nullptr;
-    up->Map(0, nullptr, &p);
-    memcpy(p, src, size_t(size));
+    upload_batch({UploadItem{b, src, size, off}});
+}
+
+void D3dGpu::upload_batch(const std::vector<UploadItem>& items) {
+    uint64_t total = 0;
+    std::vector<uint64_t> offsets;
+    offsets.reserve(items.size());
+    std::vector<ID3D12Resource*> uniq;
+    uniq.reserve(items.size());
+    for (const auto& it : items) {
+        if (!it.size || !it.dst.res || !it.src) {
+            offsets.push_back(0);
+            continue;
+        }
+        const uint64_t aligned = (total + 255ull) & ~255ull;
+        offsets.push_back(aligned);
+        total = aligned + it.size;
+        auto* r = static_cast<ID3D12Resource*>(it.dst.res);
+        if (std::find(uniq.begin(), uniq.end(), r) == uniq.end()) uniq.push_back(r);
+    }
+    if (total == 0 || uniq.empty()) return;
+
+    ID3D12Resource* up = buffer(dev_, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+    uint8_t* p = nullptr;
+    HRESULT mhr = up->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    if (FAILED(mhr) || !p) {
+        up->Release();
+        check(FAILED(mhr) ? mhr : E_FAIL, "Map (upload_batch)");
+    }
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!items[i].size || !items[i].dst.res || !items[i].src) continue;
+        memcpy(p + offsets[i], items[i].src, size_t(items[i].size));
+    }
     up->Unmap(0, nullptr);
+
+    std::vector<D3D12_RESOURCE_BARRIER> bars;
+    bars.reserve(uniq.size());
+    for (ID3D12Resource* r : uniq) bars.push_back(transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+
     begin_own();
-    auto* r = static_cast<ID3D12Resource*>(b.res);
-    D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    own_->ResourceBarrier(1, &t);
-    own_->CopyBufferRegion(r, off, up, 0, size);
-    std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
-    own_->ResourceBarrier(1, &t);
+    own_->ResourceBarrier(UINT(bars.size()), bars.data());
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!items[i].size || !items[i].dst.res || !items[i].src) continue;
+        auto* r = static_cast<ID3D12Resource*>(items[i].dst.res);
+        own_->CopyBufferRegion(r, items[i].dst_off, up, offsets[i], items[i].size);
+    }
+    for (auto& b : bars) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    own_->ResourceBarrier(UINT(bars.size()), bars.data());
     try {
         submit_own();
     } catch (...) {
         up->Release();
         throw;
     }
+    ++upload_submits_;
     up->Release();
 }
 
@@ -840,7 +877,9 @@ std::string D3dGpu::rs_check(const std::string& pack_spv) {
             want[i] = 0xff000000u | (i & 1 ? 0xffu : 0) | (i & 2 ? 0xff00u : 0) | (i & 4 ? 0xff0000u : 0);
         }
         src = create(sizeof px), dst = create(sizeof want);
+        const uint32_t saved_submits = upload_submits_;
         upload(src, px, sizeof px);
+        upload_submits_ = saved_submits;
         const struct { uint64_t src, dst; uint32_t pitch; int32_t w, h, spitch, fmt; } pc{src.addr, dst.addr, 32, 8, 8, 8, 1};
         begin_own();
         dispatch(k, &pc, sizeof pc, 1);
