@@ -2,8 +2,13 @@
 // Copied from OpenFG runtime/src/vkc.cpp (ours, commit d6d22ad). VkCompiler: device pick by LUID and the feature chain from gpu_fg/src/vk.cpp; pipeline_elf as OpenRR
 // (OpenNR-Denoiser gpu/src/vk.cpp Device::pipeline_elf, ours, commit 3d36ea5).
 #include "gpu.hpp"
+#include "path_u8.hpp"
 
 #include <vulkan/vulkan.h>
+
+#ifdef OPENSR_VK_LAZY
+extern "C" void osr_vk_load(void);
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -47,6 +52,9 @@ static uint32_t active_cus(VkPhysicalDevice d) {
 }
 
 bool vk_compute_units(const uint8_t luid[8], uint32_t& n) {
+#ifdef OPENSR_VK_LAZY
+    osr_vk_load();
+#endif
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "opensr";
     app.apiVersion = VK_API_VERSION_1_3;
@@ -83,6 +91,9 @@ VkCompiler::~VkCompiler() {
 
 bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
     try {
+#ifdef OPENSR_VK_LAZY
+        osr_vk_load();
+#endif
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "opensr";
         app.apiVersion = VK_API_VERSION_1_3;
@@ -192,7 +203,8 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
 }
 
 uint32_t elf_mach(const std::vector<uint8_t>& elf) {
-    if (elf.size() < 64 || memcmp(elf.data(), "" "ELF", 4) || elf[4] != 2) return 0;
+    static const uint8_t kElfMagic[4] = {0x7f, 'E', 'L', 'F'};
+    if (elf.size() < 64 || memcmp(elf.data(), kElfMagic, 4) || elf[4] != 2) return 0;
     uint16_t machine = 0;
     uint32_t flags = 0;
     memcpy(&machine, elf.data() + 18, 2);
@@ -201,9 +213,11 @@ uint32_t elf_mach(const std::vector<uint8_t>& elf) {
 }
 
 std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t subgroup) {
-    std::ifstream f(path, std::ios::binary);
+    const std::filesystem::path sp = osr::u8::path(path);
+    std::ifstream f(sp, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + path);
     std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
+    if (code.empty() || (code.size() % 4) != 0) throw std::runtime_error("invalid SPIR-V size: " + path);
     VkShaderModule mod = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     sci.codeSize = code.size();
@@ -220,7 +234,7 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t 
         cpi.stage.pNext = &rss;
         cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
-    cpi.layout = views_kernel(std::filesystem::path(path).stem().string()) ? p_->vlayout : p_->layout;
+    cpi.layout = views_kernel(osr::u8::text(sp.stem())) ? p_->vlayout : p_->layout;
     cpi.flags = VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateComputePipelines(p_->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);

@@ -87,6 +87,9 @@ void set_err(const std::string& e) {
 }
 
 std::wstring default_cache() {
+    wchar_t env_buf[1024] = {};
+    if (const DWORD n = GetEnvironmentVariableW(L"OSR_CACHE_DIR", env_buf, 1024); n > 0 && n < 1024)
+        return std::wstring(env_buf, n);
     std::wstring cache;
     PWSTR la = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &la))) cache = std::wstring(la) + L"\\OpenNR\\sr";
@@ -101,6 +104,14 @@ fs::path module_dir() {
     wchar_t mp[MAX_PATH] = {};
     GetModuleFileNameW(self, mp, MAX_PATH);
     return fs::path(mp).parent_path();
+}
+
+fs::path resolve_spv_dir(const fs::path& base) {
+    if (!osr::embed::data_dir.empty()) return osr::embed::data_dir;
+    std::error_code ec;
+    const fs::path p1 = base / L"opensr-amd" / L"shaders";
+    if (fs::exists(p1 / L"osr_pack.spv", ec)) return p1;
+    return base / L"opensr";
 }
 
 // The GPU family from the EF_AMDGPU_MACH of the driver's ELF: RDNA4 (gfx1200 / gfx1201) runs the opensr kernels; RDNA3 and
@@ -121,7 +132,7 @@ bool rdna3_set(const fs::path& d) { return fs::exists(d / L"rdna3.txt"); }
 fs::path rdna3_dir(const fs::path& d) {
     if (rdna3_set(d)) return d;
     const fs::path g = d.parent_path() / (d.filename().wstring() + L"-gfx11");
-    if (!rdna3_set(g)) throw std::invalid_argument("RX 7000 (RDNA3) GPU: the RX 7000 kernels (" + g.filename().string() + ") are not installed");
+    if (!rdna3_set(g)) throw std::invalid_argument("RX 7000 (RDNA3) GPU: the RX 7000 kernels (" + osr::u8::text(g.filename()) + ") are not installed");
     return g;
 }
 
@@ -131,7 +142,14 @@ namespace osr {
 
 namespace embed {
 std::filesystem::path root;
+std::filesystem::path data_dir;
 bool (*adapter_ids)(const void*, AdapterIds&) = nullptr;
+void set_retirement_fence(void* context, void* d3d12_fence, uint64_t submitted_val) {
+    auto* c = static_cast<OsrContext*>(context);
+    if (!c) return;
+    std::lock_guard<std::mutex> l(c->m);
+    if (c->gpu) c->gpu->set_retirement_fence(static_cast<ID3D12Fence*>(d3d12_fence), submitted_val);
+}
 }  // namespace embed
 
 OsrContext::~OsrContext() {
@@ -174,7 +192,7 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     const fs::path dir = module_dir();
     const fs::path logp = ci.log_path && *ci.log_path ? fs::path(ci.log_path) : dir / L"opensr.log";
     logf = _wfopen(logp.c_str(), L"a");
-    spv = ci.data_dir && *ci.data_dir ? fs::path(ci.data_dir) : dir / L"opensr";
+    spv = ci.data_dir && *ci.data_dir ? fs::path(ci.data_dir) : resolve_spv_dir(dir);
     const std::wstring cache = ci.cache_dir && *ci.cache_dir ? std::wstring(ci.cache_dir) : default_cache();
     cache_root = cache;
     const char* pname = ci.preset == OSR_PRESET_K ? "K" : ci.preset == OSR_PRESET_L ? "L" : "M";
@@ -189,9 +207,9 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     std::string e;
     gpu = std::make_unique<D3dGpu>();
     if (!gpu->init(dev, &vkc, ad.cache, e)) throw std::invalid_argument("D3D12 path: " + e);
-    if (gpu_family(gpu->elf_of((spv / L"osr_pack.spv").string(), 32), gpu_name)) {   // the ELF the context loads anyway
+    if (gpu_family(gpu->elf_of(osr::u8::text(spv / L"osr_pack.spv"), 32), gpu_name)) {   // the ELF the context loads anyway
         spv = rdna3_dir(spv);
-        log("RX 7000 (RDNA3) GPU: kernels from %s", spv.string().c_str());
+        log("RX 7000 (RDNA3) GPU: kernels from %s", osr::u8::text(spv).c_str());
     }
     rdna3 = rdna3_set(spv);
     if (!ci.dlss_path || !*ci.dlss_path) throw std::invalid_argument("no nvngx_dlss.dll given (the weights come from it)");
@@ -556,7 +574,8 @@ int32_t api_check(const void* luid, const wchar_t* dlss) {
         // a warm ELF cache answers without a Vulkan device (the cached osr_pack ELF carries the gfx target)
         const AdapterInfo ad = adapter_info(luid, default_cache());
         if (ad.ok && ad.vendor != 0x1002) throw std::invalid_argument("GPU " + ad.name + " is not an AMD Radeon");
-        const std::string pack = (module_dir() / L"opensr" / L"osr_pack.spv").string();
+        const fs::path spv_base = resolve_spv_dir(module_dir());
+        const std::string pack = osr::u8::text(spv_base / L"osr_pack.spv");
         std::vector<uint8_t> elf = ad.ok ? cached_elf(ad.cache, pack, 32) : std::vector<uint8_t>();
         std::string name = ad.name;
         if (elf.empty()) {
@@ -567,7 +586,7 @@ int32_t api_check(const void* luid, const wchar_t* dlss) {
             name = vc.name;
             if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
         }
-        if (gpu_family(elf, name)) rdna3_dir(module_dir() / L"opensr");
+        if (gpu_family(elf, name)) rdna3_dir(spv_base);
         if (dlss && *dlss) {
             Blob b;
             std::string l;

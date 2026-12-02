@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Unit tests for Stage A P0/P1 fixes:
+// 1. UTF-8 wide path handling (CP_UTF8 -> WCHAR + GetFileAttributesExW on non-ASCII/Chinese directory)
+// 2. vkc.cpp elf_mach() "\x7fELF" validation
+// 3. patch_elf() and elf_threads() truncated/malformed ELF bounds checks
+// 4. DllSections PE header & section table bounds checks
+// 5. create_carrier_root_signature() on live D3D12 device
+// 6. MinGW <-> MSVC NVSDK_NGX_ParameterVtbl 17-slot ABI dispatch
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+
+#include "dll_map.hpp"
+#include "gpu.hpp"
+#include "osr_ngx_abi.hpp"
+#include "path_u8.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+
+void check_cond(bool ok, const char* what) {
+    if (ok) {
+        std::printf("[PASS] %s\n", what);
+    } else {
+        std::fprintf(stderr, "[FAIL] %s\n", what);
+        ++g_fail;
+    }
+}
+
+void test_utf8_paths() {
+    namespace fs = std::filesystem;
+    // UTF-8 Chinese path: "测试_中文_opensr"
+    const std::string sub_u8 = "\xe6\xb5\x8b\xe8\xaf\x95_\xe4\xb8\xad\xe6\x96\x87_opensr";
+    const fs::path base = fs::temp_directory_path() / osr::u8::path(sub_u8);
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    const fs::path file = base / osr::u8::path("\xe6\xa0\xb8\xe5\xbf\x83.spv");
+    const std::string file_u8 = osr::u8::text(file);
+
+    FILE* f = osr::u8::fopen(file_u8, "wb");
+    check_cond(f != nullptr, "osr::u8::fopen creates non-ASCII UTF-8 file");
+    if (f) {
+        const char payload[12] = "OpenSR_UTF8";
+        std::fwrite(payload, 1, sizeof(payload), f);
+        std::fclose(f);
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    const BOOL ok = osr::u8::attributes_ex(file_u8, &fa);
+    check_cond(ok && fa.nFileSizeLow == 12, "osr::u8::attributes_ex (GetFileAttributesExW) reads non-ASCII UTF-8 file");
+
+    const std::string roundtrip = osr::u8::narrow(osr::u8::wide(file_u8));
+    check_cond(roundtrip == file_u8, "osr::u8::wide/narrow UTF-8 roundtrip lossless");
+
+    fs::remove_all(base, ec);
+}
+
+void test_elf_mach_and_bounds() {
+    // 1. Space-ELF bug must be rejected
+    std::vector<uint8_t> bad_space(64, 0);
+    std::memcpy(bad_space.data(), " ELF", 4);
+    bad_space[4] = 2;
+    bad_space[18] = 224;
+    bad_space[48] = 0x4e;
+    check_cond(osr::elf_mach(bad_space) == 0, "elf_mach rejects ' ELF' (old bug)");
+
+    // 2. Valid \x7fELF AMDGPU gfx1201 (0x4e) must be accepted
+    std::vector<uint8_t> good = bad_space;
+    good[0] = 0x7f;
+    check_cond(osr::elf_mach(good) == 0x4e, "elf_mach accepts \\x7fELF AMDGPU gfx1201 (0x4e)");
+
+    // 3. Truncated ELF (<64 bytes)
+    std::vector<uint8_t> tiny = {0x7f, 'E', 'L', 'F'};
+    check_cond(osr::elf_mach(tiny) == 0, "elf_mach rejects truncated ELF");
+
+    // 4. patch_elf on truncated spill_threshold must throw, not crash
+    auto expect_throw = [](auto&& fn, const char* name) {
+        try {
+            fn();
+            check_cond(false, name);
+        } catch (const std::exception&) {
+            check_cond(true, name);
+        }
+    };
+    {
+        const char key[] = "\xb0.spill_threshold";
+        std::vector<uint8_t> trunc(key, key + 17);
+        expect_throw([&] { (void)osr::patch_elf(trunc); }, "patch_elf throws on truncated spill_threshold");
+    }
+    {
+        // spill_threshold=0 with bogus section table offset
+        std::vector<uint8_t> bogus(64, 0);
+        bogus[0] = 0x7f; bogus[1] = 'E'; bogus[2] = 'L'; bogus[3] = 'F'; bogus[4] = 2;
+        uint64_t shoff = 0xFFFFFFFF00000000ull;
+        std::memcpy(bogus.data() + 0x28, &shoff, 8);
+        uint16_t shsize = 64, shnum = 4, shstr = 1;
+        std::memcpy(bogus.data() + 0x3a, &shsize, 2);
+        std::memcpy(bogus.data() + 0x3c, &shnum, 2);
+        std::memcpy(bogus.data() + 0x3e, &shstr, 2);
+        const char key[] = "\xb0.spill_threshold\x00";
+        bogus.insert(bogus.end(), key, key + 18);
+        expect_throw([&] { (void)osr::patch_elf(bogus); }, "patch_elf throws on out-of-bounds shoff");
+    }
+    {
+        const char key[] = "\xb7.threadgroup_dimensions\x93\xcd\x01";
+        std::vector<uint8_t> trunc(key, key + sizeof(key) - 1);
+        uint32_t t[3] = {};
+        expect_throw([&] { osr::elf_threads(trunc, t); }, "elf_threads throws on truncated uint16 encoding");
+    }
+}
+
+void test_pe_bounds() {
+    auto expect_throw = [](auto&& fn, const char* name) {
+        try {
+            fn();
+            check_cond(false, name);
+        } catch (const std::exception&) {
+            check_cond(true, name);
+        }
+    };
+    std::vector<uint8_t> non_mz(128, 0);
+    expect_throw([&] { osr::DllSections s(non_mz); }, "DllSections rejects non-MZ header");
+
+    std::vector<uint8_t> bad_pe(128, 0);
+    bad_pe[0] = 'M'; bad_pe[1] = 'Z';
+    uint32_t pe_off = 0xFFFFFFF0u;
+    std::memcpy(bad_pe.data() + 0x3c, &pe_off, 4);
+    expect_throw([&] { osr::DllSections s(bad_pe); }, "DllSections rejects overflow e_lfanew");
+
+    // Valid MZ+PE with overflow section count
+    std::vector<uint8_t> bad_nsec(256, 0);
+    bad_nsec[0] = 'M'; bad_nsec[1] = 'Z';
+    uint32_t pe = 0x40;
+    std::memcpy(bad_nsec.data() + 0x3c, &pe, 4);
+    bad_nsec[pe] = 'P'; bad_nsec[pe + 1] = 'E';
+    uint16_t nsec = 5000;
+    std::memcpy(bad_nsec.data() + pe + 6, &nsec, 2);
+    expect_throw([&] { osr::DllSections s(bad_nsec); }, "DllSections rejects out-of-bounds nsec");
+}
+
+void test_carrier_root_sig() {
+    ID3D12RootSignature* rs = nullptr;
+    std::string err;
+    check_cond(!osr::create_carrier_root_signature(nullptr, osr::kRootDwords, &rs, &err) && rs == nullptr,
+               "create_carrier_root_signature rejects null device");
+
+    IDXGIFactory4* fac = nullptr;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac))) || !fac) {
+        check_cond(false, "CreateDXGIFactory2 for carrier root signature test");
+        return;
+    }
+    IDXGIAdapter1* ad = nullptr;
+    for (UINT i = 0; fac->EnumAdapters1(i, &ad) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        ad->GetDesc1(&d);
+        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) break;
+        ad->Release();
+        ad = nullptr;
+    }
+    fac->Release();
+    if (!ad) {
+        check_cond(false, "no hardware adapter for carrier root signature test");
+        return;
+    }
+    ID3D12Device* dev = nullptr;
+    HRESULT hr = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+    ad->Release();
+    if (FAILED(hr) || !dev) {
+        check_cond(false, "D3D12CreateDevice for carrier root signature test");
+        return;
+    }
+
+    check_cond(!osr::create_carrier_root_signature(dev, 0, &rs, &err) && rs == nullptr,
+               "create_carrier_root_signature rejects 0 dwords");
+
+    const bool ok = osr::create_carrier_root_signature(dev, osr::kRootDwords, &rs, &err);
+    check_cond(ok && rs != nullptr, "create_carrier_root_signature succeeds on live D3D12 device");
+    if (rs) rs->Release();
+    dev->Release();
+}
+
+// Mock MSVC-layout NVSDK_NGX_Parameter to verify all 17 vtable slots
+struct MockParam {
+    const NVSDK_NGX_ParameterVtbl* vtbl;
+    std::map<std::string, uint64_t> u64s;
+    std::map<std::string, float> flts;
+    std::map<std::string, void*> ptrs;
+    int resets = 0;
+};
+
+static void OSR_NGX_MSABI mp_set_vp(NVSDK_NGX_Parameter* p, const char* k, void* v) { reinterpret_cast<MockParam*>(p)->ptrs[k] = v; }
+static void OSR_NGX_MSABI mp_set_d12(NVSDK_NGX_Parameter* p, const char* k, ID3D12Resource* v) { reinterpret_cast<MockParam*>(p)->ptrs[k] = v; }
+static void OSR_NGX_MSABI mp_set_d11(NVSDK_NGX_Parameter* p, const char* k, ID3D11Resource* v) { reinterpret_cast<MockParam*>(p)->ptrs[k] = v; }
+static void OSR_NGX_MSABI mp_set_i(NVSDK_NGX_Parameter* p, const char* k, int v) { reinterpret_cast<MockParam*>(p)->u64s[k] = uint64_t(int64_t(v)); }
+static void OSR_NGX_MSABI mp_set_u(NVSDK_NGX_Parameter* p, const char* k, unsigned int v) { reinterpret_cast<MockParam*>(p)->u64s[k] = v; }
+static void OSR_NGX_MSABI mp_set_d(NVSDK_NGX_Parameter* p, const char* k, double v) { reinterpret_cast<MockParam*>(p)->flts[k] = float(v); }
+static void OSR_NGX_MSABI mp_set_f(NVSDK_NGX_Parameter* p, const char* k, float v) { reinterpret_cast<MockParam*>(p)->flts[k] = v; }
+static void OSR_NGX_MSABI mp_set_ull(NVSDK_NGX_Parameter* p, const char* k, unsigned long long v) { reinterpret_cast<MockParam*>(p)->u64s[k] = v; }
+
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_vp(const NVSDK_NGX_Parameter* p, const char* k, void** v) {
+    auto* m = reinterpret_cast<const MockParam*>(p);
+    auto it = m->ptrs.find(k);
+    if (it == m->ptrs.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second;
+    return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_d12(const NVSDK_NGX_Parameter* p, const char* k, ID3D12Resource** v) {
+    void* vp = nullptr;
+    if (mp_get_vp(p, k, &vp) != NVSDK_NGX_Result_Success) return NVSDK_NGX_Result_Fail;
+    *v = static_cast<ID3D12Resource*>(vp);
+    return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_d11(const NVSDK_NGX_Parameter* p, const char* k, ID3D11Resource** v) {
+    void* vp = nullptr;
+    if (mp_get_vp(p, k, &vp) != NVSDK_NGX_Result_Success) return NVSDK_NGX_Result_Fail;
+    *v = static_cast<ID3D11Resource*>(vp);
+    return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_i(const NVSDK_NGX_Parameter* p, const char* k, int* v) {
+    auto* m = reinterpret_cast<const MockParam*>(p);
+    auto it = m->u64s.find(k);
+    if (it == m->u64s.end()) return NVSDK_NGX_Result_Fail;
+    *v = int(it->second);
+    return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_u(const NVSDK_NGX_Parameter* p, const char* k, unsigned int* v) {
+    auto* m = reinterpret_cast<const MockParam*>(p);
+    auto it = m->u64s.find(k);
+    if (it == m->u64s.end()) return NVSDK_NGX_Result_Fail;
+    *v = static_cast<unsigned int>(it->second);
+    return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_d(const NVSDK_NGX_Parameter* p, const char* k, double* v) {
+    auto* m = reinterpret_cast<const MockParam*>(p);
+    auto it = m->flts.find(k);
+    if (it == m->flts.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second;
+    return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_f(const NVSDK_NGX_Parameter* p, const char* k, float* v) {
+    auto* m = reinterpret_cast<const MockParam*>(p);
+    auto it = m->flts.find(k);
+    if (it == m->flts.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second;
+    return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_ull(const NVSDK_NGX_Parameter* p, const char* k, unsigned long long* v) {
+    auto* m = reinterpret_cast<const MockParam*>(p);
+    auto it = m->u64s.find(k);
+    if (it == m->u64s.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second;
+    return NVSDK_NGX_Result_Success;
+}
+static void OSR_NGX_MSABI mp_reset(NVSDK_NGX_Parameter* p) { ++reinterpret_cast<MockParam*>(p)->resets; }
+
+void test_ngx_vtable_abi() {
+    static const NVSDK_NGX_ParameterVtbl kVtbl = {
+        mp_set_vp, mp_set_d12, mp_set_d11, mp_set_i, mp_set_u, mp_set_d, mp_set_f, mp_set_ull,
+        mp_get_vp, mp_get_d12, mp_get_d11, mp_get_i, mp_get_u, mp_get_d, mp_get_f, mp_get_ull,
+        mp_reset
+    };
+    MockParam mp{};
+    mp.vtbl = &kVtbl;
+    auto* p = reinterpret_cast<NVSDK_NGX_Parameter*>(&mp);
+
+    p->Set("Width", 1280u);
+    p->Set("Height", 720u);
+    p->Set("Jitter.Offset.X", 0.25f);
+    p->Set("Color", reinterpret_cast<ID3D12Resource*>(uintptr_t(0x12340000)));
+    unsigned int w = 0, h = 0;
+    float jx = 0.0f;
+    check_cond(osr::ngx::get_uint(p, "Width", w) && w == 1280u &&
+               osr::ngx::get_uint(p, "Height", h) && h == 720u &&
+               osr::ngx::get_float(p, "Jitter.Offset.X", jx) && jx == 0.25f &&
+               osr::ngx::get_d3d12(p, "Color") == reinterpret_cast<ID3D12Resource*>(uintptr_t(0x12340000)),
+               "NVSDK_NGX_ParameterVtbl 17-slot MSVC ABI dispatch matches");
+}
+
+}  // namespace
+
+int main() {
+    test_utf8_paths();
+    test_elf_mach_and_bounds();
+    test_pe_bounds();
+    test_carrier_root_sig();
+    test_ngx_vtable_abi();
+    if (g_fail) {
+        std::fprintf(stderr, "FAILED: %d checks failed\n", g_fail);
+        return 1;
+    }
+    std::printf("ALL UNIT TESTS PASSED\n");
+    return 0;
+}

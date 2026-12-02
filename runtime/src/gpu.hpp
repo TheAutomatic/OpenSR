@@ -83,6 +83,8 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk_elf);
 void elf_threads(const std::vector<uint8_t>& elf, uint32_t t[3]);
 // EF_AMDGPU_MACH of the driver's pipeline ELF (0x48 gfx1200, 0x4e gfx1201); 0 when it is not an AMDGPU ELF
 uint32_t elf_mach(const std::vector<uint8_t>& elf);
+// Carrier root signature creation bypassing D3D12 device wrappers (ported from OpenRR gpu/src/d3d12.cpp).
+bool create_carrier_root_signature(ID3D12Device* dev, uint32_t dwords, ID3D12RootSignature** out_rs, std::string* err = nullptr);
 
 class D3dGpu {
 public:
@@ -105,6 +107,10 @@ public:
     // recording into cl until unbind() (ring slot for uploads and timestamps)
     void bind(ID3D12GraphicsCommandList* cl, uint32_t slot);
     void unbind();
+    // Optional real GPU retirement fence (owned by the host/ASI queue tracker) so deferred resource releases
+    // in grave_ wait for actual GPU fence completion rather than a fixed bind count.
+    void set_retirement_fence(ID3D12Fence* fence, uint64_t submitted_val);
+    void reap_retired();
     ID3D12GraphicsCommandList* list() const { return cl_; }
     bool read_stamps(uint32_t slot, std::vector<uint64_t>& ts);
     // a list of its own (create-time work, tests): begin_own(), recording, submit_own() waits
@@ -166,8 +172,15 @@ private:
     const Kernel* bound_ = nullptr;
     std::mutex own_m_;
     uint32_t hits_ = 0, misses_ = 0;
-    std::vector<std::pair<uint64_t, IUnknown*>> grave_;
-    uint64_t binds_ = 0;
+    struct GraveItem {
+        uint64_t own_fv = 0;       // retired on own queue when fence_->GetCompletedValue() >= own_fv
+        uint64_t ext_fv = 0;       // retired on external queue when ext_fence_->GetCompletedValue() >= ext_fv
+        bool needs_ext = false;
+        IUnknown* obj = nullptr;
+    };
+    std::vector<GraveItem> grave_;
+    ID3D12Fence* ext_fence_ = nullptr;
+    uint64_t ext_fv_ = 0;
     int rs_pso_ = -1;   // the PSOs carry our root signature (load, rs_check): -1 not decided yet
 };
 

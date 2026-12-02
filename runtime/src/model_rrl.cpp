@@ -120,7 +120,7 @@ struct ModelRrl : Model {
         // the Vulkan device exists only when an ELF was missing from the cache: with a warm cache the E4M3 support
         // follows from an FP8 kernel ELF being there (the cache is per adapter and driver), else the device is made
         fp8 = !c.rdna3 && !getenv("OSR_NO_FP8") && (c.vkc ? c.vkc->fp8
-                                              : c.gpu->elf_cached((c.spv / "rrl_blk64_0f8.spv").string(), 32) || c.gpu->compiler().fp8);
+                                              : c.gpu->elf_cached(osr::u8::text(c.spv / L"rrl_blk64_0f8.spv"), 32) || c.gpu->compiler().fp8);
         if (fp8) {   // byte i = E4M3 code of blob half i (the block kernels read the matrices from here)
             std::vector<uint8_t> w8((blob.bytes.size() / 2 + 255) & ~size_t(255), 0);
             for (size_t i = 0; i < blob.bytes.size() / 2; ++i) w8[i] = e4m3_code(uint16_t(blob.bytes[2 * i] | (blob.bytes[2 * i + 1] << 8)));
@@ -576,7 +576,8 @@ struct ModelRrl : Model {
     // half the instruction stream per pixel, the same results (measured M 1080p Q: -0,009 feat, -0,018 post, -0,009 down).
     // OSR_RRL_WAVE32=1 keeps wave32.
     void run64(OsrContext& c, const std::string& n, uint32_t gx, uint32_t gy, const PC& pc) {
-        if (!getenv("OSR_RRL_WAVE32") && (n.rfind("rrl_feat", 0) == 0 || getenv("OSR_RRL_WAVE64_ALL")) && !c.k.count(n)) c.k[n] = c.gpu->load((c.spv / (n + ".spv")).string(), 64);
+        if (!getenv("OSR_RRL_WAVE32") && (n.rfind("rrl_feat", 0) == 0 || getenv("OSR_RRL_WAVE64_ALL")) && !c.k.count(n))
+            c.k[n] = c.gpu->load(osr::u8::text(c.spv / osr::u8::path(n + ".spv")), 64);
         c.run(n, gx, gy, pc);
     }
     // geometry of the front / back kernels (gpu/shaders/rrl_expo.comp, rrl_post.comp, rrl_down.comp headers)

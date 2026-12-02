@@ -150,7 +150,9 @@ typedef struct OsrApi {
 } OsrApi;
 
 typedef int32_t (*PFN_OsrGetApi)(uint32_t abi_version, OsrApi* api);
-#if defined(OPENSR_BUILD)
+#if defined(OPENSR_STATIC)
+#define OSR_EXPORT
+#elif defined(OPENSR_BUILD)
 #define OSR_EXPORT __declspec(dllexport)
 #else
 #define OSR_EXPORT __declspec(dllimport)

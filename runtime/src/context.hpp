@@ -11,6 +11,7 @@
 #include "opensr_api.h"
 
 #include "gpu.hpp"
+#include "path_u8.hpp"
 #include "weights.hpp"
 
 #include <cstdio>
@@ -134,7 +135,7 @@ struct OsrContext {
     const Kernel& K(const std::string& n) {
         auto it = k.find(n);
         if (it != k.end()) return it->second;
-        Kernel& x = k[n] = gpu->load((spv / (n + ".spv")).string(), 32);
+        Kernel& x = k[n] = gpu->load(osr::u8::text(spv / osr::u8::path(n + ".spv")), 32);
         if (!x.compiler.empty()) log("kernel %s: %s", n.c_str(), x.compiler.c_str());
         return x;
     }

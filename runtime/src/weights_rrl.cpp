@@ -176,7 +176,7 @@ static void build_from(const std::vector<uint8_t>& d, bool L, const std::vector<
     std::vector<uint8_t> all;
     for (size_t i = 0; i < ntab; ++i) {
         const RrlSlot& s = tab[i];
-        if (at[i] + 2ull * s.count > d.size()) throw std::runtime_error("nvngx_dlss.dll: truncated");
+        if (at[i] > d.size() || 2ull * s.count > d.size() - at[i]) throw std::runtime_error("nvngx_dlss.dll: truncated");
         Vec v(s.count);
         memcpy(v.data(), d.data() + at[i], 2 * s.count);
         all.insert(all.end(), d.data() + at[i], d.data() + at[i] + 2 * s.count);
@@ -184,7 +184,7 @@ static void build_from(const std::vector<uint8_t>& d, bool L, const std::vector<
     }
     if (sha256(all.data(), all.size()) != (L ? kRrlDigestL : kRrlDigestM))
         throw std::runtime_error(std::string("nvngx_dlss.dll: its preset ") + (L ? "L" : "M") + " tensors are not the ones of 310.9.16 (not a mapped version)");
-    if (lut + 4096 > d.size()) throw std::runtime_error("nvngx_dlss.dll: truncated");
+    if (lut > d.size() || 4096 > d.size() - lut) throw std::runtime_error("nvngx_dlss.dll: truncated");
     if (sha256(d.data() + lut, 4096) != kRrlNoiseDigest) throw std::runtime_error("nvngx_dlss.dll: its noise table is not the one of 310.9.16 (not a mapped version)");
     auto g = [&](int slot) -> const Vec& {
         auto it = T.find(slot);

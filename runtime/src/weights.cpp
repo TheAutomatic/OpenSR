@@ -233,6 +233,7 @@ uint16_t f16_rne(double x) {
 // The span of the file that holds the 134 base64 strings (from the map: the first string to the end of the last one,
 // 4.3 MB of the 59 MB), in one ReadFile
 static std::vector<uint8_t> read_span(const std::wstring& path, uint64_t lo, uint64_t hi) {
+    if (hi < lo || hi - lo > (1ull << 30)) throw std::runtime_error("nvngx_dlss.dll: invalid read span");
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open nvngx_dlss.dll");
     std::vector<uint8_t> d(size_t(hi - lo));

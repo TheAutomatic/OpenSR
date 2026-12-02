@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds standalone opensr-amd.asi (OptiScaler Plugin API v3 provider + embedded OpenSR runtime) via MinGW-w64.
+# Adapted from OpenRR (asi/build/build_asi.sh).
+# Usage: bash asi/build/build_asi.sh [build_dir]
+set -euo pipefail
+cd -- "$(dirname -- "$0")/../.."
+
+out=$(realpath -m -- "${1:-build/asi}")
+stage="$out/stage"
+if [[ "${OPENSR_CLEAN_STAGE:-0}" == "1" ]]; then
+    rm -rf -- "$stage"
+fi
+mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/opensr-amd/shaders" "$stage/opensr-amd/shaders/aco" "$stage/opensr-amd/lang"
+
+jobs=${OPENSR_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}
+cxx=${OPENSR_MINGW:-x86_64-w64-mingw32-g++}
+cc=${OPENSR_MINGW_CC:-x86_64-w64-mingw32-gcc}
+objdump=${OPENSR_OBJDUMP:-x86_64-w64-mingw32-objdump}
+objcopy=${OPENSR_OBJCOPY:-x86_64-w64-mingw32-objcopy}
+strip=${OPENSR_STRIP:-x86_64-w64-mingw32-strip}
+glslang=${OPENSR_GLSLANG:-$(command -v glslangValidator || command -v glslang)}
+
+command -v "$cxx" >/dev/null || { echo "missing mingw cross compiler ($cxx)" >&2; exit 1; }
+[[ -n "$glslang" ]] || { echo "missing glslangValidator / glslang" >&2; exit 1; }
+
+stamp=${OPENSR_STAMP:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}
+
+pool_pids=()
+pool_failed=0
+pool_cleanup() {
+    local p
+    for p in "${pool_pids[@]}"; do kill "$p" 2>/dev/null || true; done
+    wait "${pool_pids[@]}" 2>/dev/null || true
+}
+trap pool_cleanup INT TERM
+pool_reap_one() {
+    local rc=0 done_pid=""
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        wait -n -p done_pid -- "${pool_pids[@]}" || rc=$?
+        local next=() p
+        for p in "${pool_pids[@]}"; do [[ "$p" == "$done_pid" ]] || next+=("$p"); done
+        pool_pids=(${next[@]+"${next[@]}"})
+    else
+        wait "${pool_pids[0]}" || rc=$?
+        unset 'pool_pids[0]'
+        pool_pids=(${pool_pids[@]+"${pool_pids[@]}"})
+    fi
+    (( rc == 0 )) || pool_failed=1
+}
+pool_run() {
+    (( pool_failed == 0 )) || return 0
+    while (( ${#pool_pids[@]} >= jobs )); do
+        pool_reap_one
+        (( pool_failed == 0 )) || return 0
+    done
+    "$@" &
+    pool_pids+=($!)
+}
+pool_wait() {
+    while (( ${#pool_pids[@]} > 0 )); do pool_reap_one; done
+    if (( pool_failed != 0 )); then pool_failed=0; return 1; fi
+    return 0
+}
+
+minhook="asi/third_party/minhook"
+vk_inc="asi/third_party/vulkan/include"
+
+common_cxx=(-std=c++20 -O2 -fno-strict-aliasing -DNDEBUG
+            -DOPENSR_BUILD_STAMP="\"$stamp\""
+            -DOPENSR_STATIC -DOPENSR_VK_LAZY
+            -I"$vk_inc" -Iruntime/include -Iruntime/src -Iasi/src -Iasi/build -I"$minhook/include")
+
+echo "[1/4] Compiling OpenSR runtime, ASI plugin, and MinHook (jobs=$jobs)..."
+pool_run "$cxx" "${common_cxx[@]}" -c asi/src/osr_asi_main.cpp -o "$out/osr_asi_main.o"
+pool_run "$cxx" "${common_cxx[@]}" -c asi/src/osr_opti_plugin.cpp -o "$out/osr_opti_plugin.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/runtime.cpp -o "$out/rt_runtime.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_k.cpp -o "$out/rt_model_k.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_rrl.cpp -o "$out/rt_model_rrl.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/d3d12.cpp -o "$out/rt_d3d12.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkc.cpp -o "$out/rt_vkc.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights.cpp -o "$out/rt_weights.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights_rrl.cpp -o "$out/rt_weights_rrl.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/dll_find.cpp -o "$out/rt_dll_find.o"
+pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hook.c" -o "$out/mh_hook.o"
+pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/trampoline.c" -o "$out/mh_trampoline.o"
+pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/buffer.c" -o "$out/mh_buffer.o"
+pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hde/hde64.c" -o "$out/mh_hde.o"
+if [[ -f asi/test/test_opensr_units.cpp ]]; then
+    pool_run "$cxx" "${common_cxx[@]}" -c asi/test/test_opensr_units.cpp -o "$out/test_opensr_units.o"
+fi
+if [[ -f asi/test/test_optiscaler_harness.cpp ]]; then
+    pool_run "$cxx" "${common_cxx[@]}" -c asi/test/test_optiscaler_harness.cpp -o "$out/test_optiscaler_harness.o"
+fi
+pool_wait
+
+objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
+      "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
+      "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
+      "$out/mh_hook.o" "$out/mh_trampoline.o" "$out/mh_buffer.o" "$out/mh_hde.o")
+
+ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -static -static-libgcc -static-libstdc++)
+
+cat > "$out/opensr.def" << 'EOF'
+LIBRARY "opensr-amd.asi"
+EXPORTS
+    InitializeASI
+    OptiPluginInit
+    OsrGetApi
+EOF
+
+echo "[2/4] Generating Vulkan lazy loader..."
+count=$(bash asi/build/vulkan_lazy.sh "$out" "$cxx" -shared "${objs[@]}" "${ldflags[@]}" | grep -o '[0-9]*$')
+
+echo "[3/4] Linking opensr-amd.asi & tests..."
+"$cxx" -shared -o "$stage/OptiScaler/plugins/opensr-amd.asi" "$out/opensr.def" \
+    "${objs[@]}" "$out/vulkan_lazy_s.o" "$out/vulkan_lazy_c.o" "${ldflags[@]}"
+rm -f "$out/opensr-amd.debug"
+"$objcopy" --only-keep-debug "$stage/OptiScaler/plugins/opensr-amd.asi" "$out/opensr-amd.debug"
+"$strip" --strip-unneeded "$stage/OptiScaler/plugins/opensr-amd.asi"
+"$objcopy" --add-gnu-debuglink="$out/opensr-amd.debug" "$stage/OptiScaler/plugins/opensr-amd.asi"
+
+if [[ -f "$out/test_opensr_units.o" ]]; then
+    test_objs=("$out/test_opensr_units.o"
+               "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
+               "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
+    mkdir -p -- "$out/test_vk_lazy"
+    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" "${ldflags[@]}" >/dev/null
+    "$cxx" -std=c++20 -O2 "${test_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
+        "${ldflags[@]}" -o "$out/test_opensr_units.exe"
+fi
+if [[ -f "$out/test_optiscaler_harness.o" ]]; then
+    "$cxx" -std=c++20 -O2 "$out/test_optiscaler_harness.o" \
+        -ld3d12 -ldxgi -lole32 -lshell32 -static -static-libgcc -static-libstdc++ \
+        -o "$out/test_optiscaler_harness.exe"
+fi
+
+echo "[4/4] Compiling SPIR-V shaders & staging self-contained package..."
+python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders" --jobs "$jobs"
+if [[ "${OPENSR_BUILD_GFX11:-0}" == "1" ]]; then
+    python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx11" --gfx11 --jobs "$jobs"
+fi
+cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders/aco/aco.txt"
+python3 asi/build/make_lang.py "$stage/opensr-amd/lang/English.txt" asi/src/osr_opti_plugin.cpp
+cp -- asi/lang/zh-CN.txt asi/lang/pt-BR.txt "$stage/opensr-amd/lang/"
+cp -- LICENSE "$stage/opensr-amd/OpenSR_LICENSE.txt"
+cp -- NOTICE "$stage/opensr-amd/OpenSR_NOTICE.txt"
+cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
+cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
+
+asi_bin="$stage/OptiScaler/plugins/opensr-amd.asi"
+imports=$("$objdump" -p "$asi_bin" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')
+export_count=$("$objdump" -p "$asi_bin" | grep -Ec '[[:space:]](InitializeASI|OptiPluginInit|OsrGetApi)$')
+echo "Built $asi_bin ($(stat -c %s "$asi_bin") bytes, $count Vulkan entry points resolved lazily)"
+echo "Exports: $export_count  Imports: $imports"
+if [[ "$export_count" -ne 3 ]]; then
+    echo "FATAL: expected InitializeASI, OptiPluginInit, OsrGetApi exports (found $export_count)" >&2
+    exit 1
+fi
+if echo "$imports" | grep -iqE '(vulkan-1|OpenSrRuntime)'; then
+    echo "FATAL: forbidden static import detected in opensr-amd.asi: $imports" >&2
+    exit 1
+fi

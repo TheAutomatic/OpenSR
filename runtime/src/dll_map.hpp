@@ -19,15 +19,23 @@ class DllSections {
 public:
     // the PE headers at the start of the file (the first 4 KB are enough)
     explicit DllSections(const std::vector<uint8_t>& head) {
-        auto u16 = [&](size_t o) { return o + 2 <= head.size() ? uint16_t(head[o] | head[o + 1] << 8) : throw bad(); };
-        auto u32 = [&](size_t o) { return uint32_t(u16(o)) | uint32_t(u16(o + 2)) << 16; };
+        auto u16 = [&](size_t o) {
+            if (o > head.size() || head.size() - o < 2) throw bad();
+            return uint16_t(head[o] | (uint16_t(head[o + 1]) << 8));
+        };
+        auto u32 = [&](size_t o) { return uint32_t(u16(o)) | (uint32_t(u16(o + 2)) << 16); };
+        if (u16(0) != 0x5A4Du) throw bad();   // "MZ"
         const size_t pe = u32(0x3c);
-        if (u32(pe) != 0x4550) throw bad();
-        const size_t first = pe + 24 + u16(pe + 20);
-        for (size_t i = 0, n = u16(pe + 6); i < n; ++i) {
+        if (pe > head.size() || head.size() - pe < 24 || u32(pe) != 0x4550u) throw bad();   // "PE\0\0"
+        const size_t nsec = u16(pe + 6);
+        const size_t opt_size = u16(pe + 20);
+        if (opt_size > head.size() - pe - 24) throw bad();
+        const size_t first = pe + 24 + opt_size;
+        if (nsec > (head.size() - first) / 40) throw bad();
+        sec_.reserve(nsec);
+        for (size_t i = 0; i < nsec; ++i) {
             const size_t o = first + 40 * i;
             Sec s{};
-            if (o + 40 > head.size()) throw bad();
             memcpy(s.name, &head[o], 8);
             s.vsize = u32(o + 8), s.rsize = u32(o + 16), s.raw = u32(o + 20), s.ch = u32(o + 36);
             sec_.push_back(s);
@@ -37,7 +45,7 @@ public:
     std::vector<std::pair<uint64_t, uint64_t>> data_ranges() const {
         std::vector<std::pair<uint64_t, uint64_t>> r;
         for (const Sec& s : sec_)
-            if (!(s.ch & 0x20000000) && s.rsize) r.push_back({s.raw, uint64_t(s.raw) + s.rsize});
+            if (!(s.ch & 0x20000000) && s.rsize) r.push_back({uint64_t(s.raw), uint64_t(s.raw) + uint64_t(s.rsize)});
         return r;
     }
     // which section of the mapped copy holds the map offset ref (-1: none)
@@ -53,8 +61,9 @@ public:
             for (const Sec& s : sec_) {
                 if (memcmp(s.name, r.name, 8)) continue;
                 if (s.vsize != r.vsize) throw std::runtime_error("nvngx_dlss.dll: not the 310.9.16 build the weights are mapped from (section " + std::string(r.name) + " differs)");
-                if (ref - r.raw + n > s.rsize) throw std::runtime_error("nvngx_dlss.dll: truncated");
-                return s.raw + (ref - r.raw);
+                const uint64_t rel = ref - r.raw;
+                if (n > s.rsize || rel > uint64_t(s.rsize) - n) throw std::runtime_error("nvngx_dlss.dll: truncated");
+                return uint64_t(s.raw) + rel;
             }
             throw std::runtime_error("nvngx_dlss.dll: no section " + std::string(r.name));
         }
