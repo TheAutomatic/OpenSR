@@ -77,6 +77,7 @@ struct Model {
         if (!(flags & OSR_CREATE_MV_LOW_RES)) throw std::invalid_argument("display-resolution motion vectors are not supported yet (mvhi kernel variants not ported)");
     }
     virtual bool needs_depth(uint32_t) const { return true; }
+    virtual bool needs_host_exposure() const { return true; }
     // whether its kernels have *_v variants that read colour / depth / motion through views and store the output
     // (OsrContext::direct_in / direct_out per frame); by default the copies only
     virtual bool views(uint32_t) const { return false; }
@@ -108,7 +109,8 @@ struct OsrContext {
     // out_packed in evaluate() and the osr_pack pass is skipped
     Fmt ofmt = F_RGBA16F;
     bool out_packed = false;
-    uint64_t raw_out_addr = 0;   // cached GPU VA of "raw_out" for the current frame (avoids map lookup in evaluate)
+    uint64_t raw_out_addr = 0;          // cached GPU VA of "raw_out" for the current frame (avoids map lookup in evaluate)
+    ID3D12Resource* raw_out_res = nullptr;
     bool weights_by_content = false;   // the DLL is another build of 310.9.16 (dll_find.cpp)
     bool views_ok = false;                       // the model's *_v kernels may run (create-time check passed)
     bool rgba16f_uav_ok = false;                 // TYPED_UNORDERED_ACCESS_VIEW | UAV_TYPED_STORE for RGBA16F

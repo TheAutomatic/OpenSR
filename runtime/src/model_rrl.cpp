@@ -72,6 +72,11 @@ std::string env_str(const char* name) {
     return v ? std::string(v) : std::string();
 }
 
+bool env_flag_on(const char* name) {
+    const char* v = getenv(name);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
 std::string spv_file_stamp(const std::string& path) {
     WIN32_FILE_ATTRIBUTE_DATA st{};
     if (!osr::u8::attributes_ex(path, &st)) return "missing";
@@ -133,6 +138,33 @@ struct ModelRrl : Model {
         uint64_t tA = 0, tB = 0, u2 = 0, d2 = 0, u1 = 0, d1 = 0;
         uint64_t wb = 0, wb8 = 0, wb8p = 0, wb8t = 0, wb32 = 0, wb16t = 0, bf32 = 0, bu32 = 0, hu = 0;
     } ba;
+    // Pre-resolved mutable ID3D12Resource* handles for per-resource AccessTracker (zero map lookups in evaluate())
+    struct BufRes {
+        ID3D12Resource* color = nullptr, *depth = nullptr, *mv = nullptr, *expo2 = nullptr, *lum = nullptr;
+        ID3D12Resource* mvd[2] = {}, *mve = nullptr, *mvn = nullptr, *dsh = nullptr, *hid[2] = {}, *feat = nullptr, *hidp = nullptr;
+        ID3D12Resource* u0 = nullptr, *aniso = nullptr, *ajab = nullptr, *mvec = nullptr, *ih[2] = {}, *ohr = nullptr, *out = nullptr;
+        ID3D12Resource* e0 = nullptr, *e1 = nullptr, *e2 = nullptr, *p0 = nullptr, *p1 = nullptr, *p2 = nullptr;
+        ID3D12Resource* tA = nullptr, *tB = nullptr, *u2 = nullptr, *d2 = nullptr, *u1 = nullptr, *d1 = nullptr;
+    } br;
+
+    ID3D12Resource* res_for_addr(uint64_t a) const {
+        if (!a) return nullptr;
+        if (a == ba.feat) return br.feat;
+        if (a == ba.e0) return br.e0;
+        if (a == ba.p0) return br.p0;
+        if (a == ba.p1) return br.p1;
+        if (a == ba.p2) return br.p2;
+        if (a == ba.e1) return br.e1;
+        if (a == ba.e2) return br.e2;
+        if (a == ba.tA) return br.tA;
+        if (a == ba.tB) return br.tB;
+        if (a == ba.u2) return br.u2;
+        if (a == ba.d2) return br.d2;
+        if (a == ba.u1) return br.u1;
+        if (a == ba.d1) return br.d1;
+        if (a == ba.u0) return br.u0;
+        throw std::runtime_error("RRLite: unknown activation buffer address in dependency tracker");
+    }
 
     // Pre-resolved front/back kernels (zero std::string or std::map lookups in evaluate())
     const Kernel* k_expo[2] = {};   // [0] = buffer, [1] = _v
@@ -147,6 +179,7 @@ struct ModelRrl : Model {
         enum Kind : uint8_t { Block, Fc, Head1u, Head1 } kind = Block;
         const Kernel* k = nullptr;
         uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        ID3D12Resource* r_src = nullptr, *r_skip = nullptr, *r_dst = nullptr;
         uint64_t aux[4] = {};
         uint8_t aux_n = 0;
         int32_t i0 = 0, i1 = 0, i2 = 0;   // Block: g1, o_emb, fstride; Fc: w_off, b_off, kind; Head1u: wu, bu, 0
@@ -163,6 +196,9 @@ struct ModelRrl : Model {
         PC pc;
         uint32_t gx = 0, gy = 0;
         int8_t slot_pc_off = -1;
+        ID3D12Resource* reads[4] = {};
+        ID3D12Resource* writes[4] = {};
+        uint8_t nreads = 0, nwrites = 0;
     };
     std::vector<NetNode> net_nodes;
     std::vector<RrlStep> net_plan[2];
@@ -200,6 +236,7 @@ struct ModelRrl : Model {
 
     explicit ModelRrl(uint32_t p) : P(p) {}
     uint32_t preset() const override { return P == 1 ? OSR_PRESET_L : OSR_PRESET_M; }
+    bool needs_host_exposure() const override { return false; }
 
     static void destroy_weight_set(D3dGpu& gpu, RrlSharedWeights& s) {
         for (Buffer* x : {&s.wb, &s.wb8, &s.wb8p, &s.wb8t, &s.wb32, &s.wb16t, &s.bf32, &s.bu32, &s.hu, &s.noise})
@@ -513,6 +550,9 @@ struct ModelRrl : Model {
         nd.a1 = skip_addr;
         nd.a2 = dst_addr;
         nd.a3 = ba.wb;
+        nd.r_src = res_for_addr(src_addr);
+        nd.r_skip = res_for_addr(skip_addr);
+        nd.r_dst = slot_dst ? nullptr : res_for_addr(dst_addr);
         nd.i0 = int32_t(blob.at(st + ".g1"));
         nd.i1 = st == "enc0" ? int32_t(blob.at("enc0.we1"))
                              : up ? int32_t(blob.at("dec0.wu"))
@@ -563,6 +603,8 @@ struct ModelRrl : Model {
         nd.a0 = src_addr;
         nd.a1 = dst_addr;
         nd.a2 = b32 ? ba.bu32 : ba.wb;
+        nd.r_src = res_for_addr(src_addr);
+        nd.r_dst = res_for_addr(dst_addr);
         nd.aux[0] = fp8 ? ba.wb8 : h8 ? ba.wb : 0;
         nd.aux_n = 1;
         nd.i0 = int32_t(blob.at(wk));
@@ -607,6 +649,17 @@ struct ModelRrl : Model {
                     else if (nd.wpg == 4) st.gx = gdiv(nwx, 2u * nd.nw), st.gy = gdiv(nwy, 2);
                     else st.gx = gdiv(nwx, uint32_t(nd.wpg) * nd.nw), st.gy = nwy;
                     st.slot_pc_off = nd.slot_dst ? int8_t(16) : int8_t(-1);
+                    if (nd.r_src) st.reads[st.nreads++] = nd.r_src;
+                    if (nd.r_skip) st.reads[st.nreads++] = nd.r_skip;
+                    if (nd.slot_dst) {
+                        if (P == 2) st.reads[st.nreads++] = br.hidp;
+                        st.writes[st.nwrites++] = br.aniso;
+                        st.writes[st.nwrites++] = br.ajab;
+                        st.writes[st.nwrites++] = br.mvec;
+                        st.writes[st.nwrites++] = br.hid[parity];
+                    } else if (nd.r_dst) {
+                        st.writes[st.nwrites++] = nd.r_dst;
+                    }
                 } else if (nd.kind == NetNode::Fc) {
                     const uint32_t iw = (Wn >> nd.sh_in) + (nd.in_plus2 ? 2u : 0u);
                     const uint32_t ih = (Hn >> nd.sh_in) + (nd.in_plus2 ? 2u : 0u);
@@ -617,16 +670,30 @@ struct ModelRrl : Model {
                     st.pc.a(nd.aux[0]);
                     st.gx = gdiv(nx, nd.b32 ? 32u : 16u);
                     st.gy = gdiv(ny, 2u);
+                    if (nd.r_src) st.reads[st.nreads++] = nd.r_src;
+                    if (nd.r_dst) st.writes[st.nwrites++] = nd.r_dst;
                 } else if (nd.kind == NetNode::Head1u) {
                     st.pc.a(0).a(nd.a0).a(nd.a1).a(nd.a2).i(nd.i0).i(nd.i1);
                     st.gx = gdiv(rw, 16u);
                     st.gy = gdiv(rh, 16u);
                     st.slot_pc_off = 0;
+                    if (br.d1) st.reads[st.nreads++] = br.d1;
+                    if (P == 2) st.reads[st.nreads++] = br.hidp;
+                    st.writes[st.nwrites++] = br.aniso;
+                    st.writes[st.nwrites++] = br.ajab;
+                    st.writes[st.nwrites++] = br.mvec;
+                    st.writes[st.nwrites++] = br.hid[parity];
                 } else {   // Head1
                     st.pc.a(0);
                     st.gx = gdiv(rw, 16u);
                     st.gy = gdiv(rh, 16u);
                     st.slot_pc_off = 0;
+                    if (br.u0) st.reads[st.nreads++] = br.u0;
+                    if (P == 2) st.reads[st.nreads++] = br.hidp;
+                    st.writes[st.nwrites++] = br.aniso;
+                    st.writes[st.nwrites++] = br.ajab;
+                    st.writes[st.nwrites++] = br.mvec;
+                    st.writes[st.nwrites++] = br.hid[parity];
                 }
                 plan.push_back(st);
             }
@@ -637,13 +704,13 @@ struct ModelRrl : Model {
 
     void create(OsrContext& c, const std::wstring& dlss) override {
         // Resolve all process env flags ONCE here (zero getenv() in evaluate()).
-        opt_drs_reset = getenv("OSR_RRL_DRS_RESET") != nullptr;
-        opt_no_k80 = getenv("OSR_RRL_NO_K80") != nullptr;
-        opt_t1 = getenv("OSR_RRL_T1") != nullptr;
-        opt_ks = getenv("OSR_RRL_KS") != nullptr;
-        opt_wave32 = getenv("OSR_RRL_WAVE32") != nullptr;
-        opt_wave64_all = getenv("OSR_RRL_WAVE64_ALL") != nullptr;
-        opt_no_c32x = getenv("OSR_RRL_NO_C32X") != nullptr;
+        opt_drs_reset = env_flag_on("OSR_RRL_DRS_RESET");
+        opt_no_k80 = env_flag_on("OSR_RRL_NO_K80");
+        opt_t1 = env_flag_on("OSR_RRL_T1");
+        opt_ks = env_flag_on("OSR_RRL_KS");
+        opt_wave32 = env_flag_on("OSR_RRL_WAVE32");
+        opt_wave64_all = env_flag_on("OSR_RRL_WAVE64_ALL");
+        opt_no_c32x = env_flag_on("OSR_RRL_NO_C32X");
         opt_skip = env_str("OSR_RRL_SKIP");
         opt_fastonly = env_str("OSR_RRL_FASTONLY");
         opt_hm_sfx = env_str("OSR_RRL_HM_SFX");
@@ -664,7 +731,7 @@ struct ModelRrl : Model {
 
         // Determine FP8 / tlay / fast / RDNA3 profile BEFORE preparing & uploading weight buffers so ALL uploads
         // coalesce into a single upload_batch() call!
-        fp8 = !c.rdna3 && !getenv("OSR_NO_FP8") &&
+        fp8 = !c.rdna3 && !env_flag_on("OSR_NO_FP8") &&
               (c.vkc ? c.vkc->fp8
                      : c.gpu->elf_cached(osr::u8::text(c.spv / L"rrl_tlay_probe.spv"), 32) ||
                            c.gpu->elf_cached(osr::u8::text(c.spv / L"rrl_blk64_0f8.spv"), 32) ||
@@ -676,12 +743,12 @@ struct ModelRrl : Model {
         char fv[8] = {};
         const bool fast_opt = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FAST) != 0
                                                              : GetEnvironmentVariableA("OSR_RRL_FAST", fv, sizeof fv) && fv[0] && fv[0] != '0';
-        const bool exact_opt = getenv("OSR_RRL_EXACT") != nullptr;
-        const bool clamp_opt = getenv("OSR_RRL_CLAMP") != nullptr;
-        const bool no_hm_opt = getenv("OSR_RRL_NO_HM") != nullptr;
+        const bool exact_opt = env_flag_on("OSR_RRL_EXACT");
+        const bool clamp_opt = env_flag_on("OSR_RRL_CLAMP");
+        const bool no_hm_opt = env_flag_on("OSR_RRL_NO_HM");
 
         if (fp8) {
-            const bool off = getenv("OSR_RRL_NO_TLAY") != nullptr;
+            const bool off = env_flag_on("OSR_RRL_NO_TLAY");
             tlay = !off && tlay_probe(c);
             fx = !tlay || exact_opt ? "" : fast_opt ? "xf" : "x";
             nocl = fx == "xf" && bounded() && !clamp_opt;
@@ -766,46 +833,53 @@ struct ModelRrl : Model {
         for (const char* n : {"hidp", "aniso"}) c.mk(n, R * 8);
         c.mk("dsh", uint64_t(Wd) * Hd * 4), c.mk("ih0", I * 8), c.mk("ih1", I * 8), c.mk("ohr", I * 4);
 
-        // Cache all GPU virtual addresses up front (zero std::map lookups in evaluate()).
+        // Cache all GPU virtual addresses & ID3D12Resource* handles up front (zero std::map lookups in evaluate()).
         auto addr_opt = [&](const char* n) -> uint64_t {
             auto it = c.b.find(n);
             return it != c.b.end() ? it->second.addr : 0;
         };
-        ba.color = c.B("color").addr;
-        ba.depth = c.B("depth").addr;
-        ba.mv = c.B("mv").addr;
+        auto res_req = [&](const char* n) -> ID3D12Resource* {
+            return static_cast<ID3D12Resource*>(c.B(n).res);
+        };
+        auto res_opt = [&](const char* n) -> ID3D12Resource* {
+            auto it = c.b.find(n);
+            return it != c.b.end() ? static_cast<ID3D12Resource*>(it->second.res) : nullptr;
+        };
+        ba.color = c.B("color").addr;   br.color = res_req("color");
+        ba.depth = c.B("depth").addr;   br.depth = res_req("depth");
+        ba.mv = c.B("mv").addr;         br.mv = res_req("mv");
         ba.noise = wbufs.noise.addr;
-        ba.expo2 = c.B("expo2").addr;
-        ba.lum = c.B("lum").addr;
-        ba.mvd[0] = c.B("mvd0").addr;
-        ba.mvd[1] = c.B("mvd1").addr;
-        ba.mve = c.B("mve").addr;
-        ba.mvn = c.B("mvn").addr;
-        ba.dsh = c.B("dsh").addr;
-        ba.hid[0] = c.B("hid0").addr;
-        ba.hid[1] = c.B("hid1").addr;
-        ba.feat = c.B("feat").addr;
-        ba.hidp = c.B("hidp").addr;
-        ba.u0 = addr_opt("u0");
-        ba.aniso = c.B("aniso").addr;
-        ba.ajab = c.B("ajab").addr;
-        ba.mvec = c.B("mvec").addr;
-        ba.ih[0] = c.B("ih0").addr;
-        ba.ih[1] = c.B("ih1").addr;
-        ba.ohr = c.B("ohr").addr;
-        ba.out = c.B("out").addr;
-        ba.e0 = addr_opt("e0");
-        ba.e1 = c.B("e1").addr;
-        ba.e2 = c.B("e2").addr;
-        ba.p0 = addr_opt("p0");
-        ba.p1 = addr_opt("p1");
-        ba.p2 = addr_opt("p2");
-        ba.tA = c.B("tA").addr;
-        ba.tB = c.B("tB").addr;
-        ba.u2 = c.B("u2").addr;
-        ba.d2 = c.B("d2").addr;
-        ba.u1 = c.B("u1").addr;
-        ba.d1 = addr_opt("d1");
+        ba.expo2 = c.B("expo2").addr;   br.expo2 = res_req("expo2");
+        ba.lum = c.B("lum").addr;       br.lum = res_req("lum");
+        ba.mvd[0] = c.B("mvd0").addr;   br.mvd[0] = res_req("mvd0");
+        ba.mvd[1] = c.B("mvd1").addr;   br.mvd[1] = res_req("mvd1");
+        ba.mve = c.B("mve").addr;       br.mve = res_req("mve");
+        ba.mvn = c.B("mvn").addr;       br.mvn = res_req("mvn");
+        ba.dsh = c.B("dsh").addr;       br.dsh = res_req("dsh");
+        ba.hid[0] = c.B("hid0").addr;   br.hid[0] = res_req("hid0");
+        ba.hid[1] = c.B("hid1").addr;   br.hid[1] = res_req("hid1");
+        ba.feat = c.B("feat").addr;     br.feat = res_req("feat");
+        ba.hidp = c.B("hidp").addr;     br.hidp = res_req("hidp");
+        ba.u0 = addr_opt("u0");         br.u0 = res_opt("u0");
+        ba.aniso = c.B("aniso").addr;   br.aniso = res_req("aniso");
+        ba.ajab = c.B("ajab").addr;     br.ajab = res_req("ajab");
+        ba.mvec = c.B("mvec").addr;     br.mvec = res_req("mvec");
+        ba.ih[0] = c.B("ih0").addr;     br.ih[0] = res_req("ih0");
+        ba.ih[1] = c.B("ih1").addr;     br.ih[1] = res_req("ih1");
+        ba.ohr = c.B("ohr").addr;       br.ohr = res_req("ohr");
+        ba.out = c.B("out").addr;       br.out = res_req("out");
+        ba.e0 = addr_opt("e0");         br.e0 = res_opt("e0");
+        ba.e1 = c.B("e1").addr;         br.e1 = res_req("e1");
+        ba.e2 = c.B("e2").addr;         br.e2 = res_req("e2");
+        ba.p0 = addr_opt("p0");         br.p0 = res_opt("p0");
+        ba.p1 = addr_opt("p1");         br.p1 = res_opt("p1");
+        ba.p2 = addr_opt("p2");         br.p2 = res_opt("p2");
+        ba.tA = c.B("tA").addr;         br.tA = res_req("tA");
+        ba.tB = c.B("tB").addr;         br.tB = res_req("tB");
+        ba.u2 = c.B("u2").addr;         br.u2 = res_req("u2");
+        ba.d2 = c.B("d2").addr;         br.d2 = res_req("d2");
+        ba.u1 = c.B("u1").addr;         br.u1 = res_req("u1");
+        ba.d1 = addr_opt("d1");         br.d1 = res_opt("d1");
         ba.wb = wbufs.wb.addr;
         ba.wb8 = wbufs.wb8.addr;
         ba.wb8p = wbufs.wb8p.addr;
@@ -825,19 +899,21 @@ struct ModelRrl : Model {
             blf = earlier ? "_b0" : "";
             c.log("history filter: %s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)");
         }
-        l8 = fp8 && !getenv("OSR_RRL_NOFP8") ? "_f8" : "";
+        l8 = fp8 && !env_flag_on("OSR_RRL_NOFP8") ? "_f8" : "";
         if (P == 1) c.log("L C=32 kernels: %s E4M3 conversions", l8.empty() ? "integer" : "native");
         featx = fx == "xf" ? "x" : "";
-        feat8 = fp8 && tlay && !h8 && fx == "xf" && !is_ldr && !getenv("OSR_RRL_NO_FEAT8") &&
+        feat8 = fp8 && tlay && !h8 && fx == "xf" && !is_ldr && !env_flag_on("OSR_RRL_NO_FEAT8") &&
                 (P == 2 ? fxs("rrl_blk64_0mf8t").rfind("xf", 0) == 0 : kname("rrl_blk32_1").find("txf") != std::string::npos);
         if (feat8) c.log("features as E4M3 codes (24 bytes per point)");
 
-        // Preload and cache pointers for front / back kernels (using exact wave64/wave32 subgroup size!).
+        // Preload and cache pointers for front / back kernels (RDNA4 defaults post/down to Wave64 unless OSR_RRL_WAVE32=1).
         const uint32_t feat_sg = !opt_wave32 ? 64u : 32u;
-        const uint32_t post_down_sg = (!opt_wave32 && opt_wave64_all) ? 64u : 32u;
+        const uint32_t post_down_sg = (!opt_wave32 && (!c.rdna3 || opt_wave64_all)) ? 64u : 32u;
         const std::string feat_base = "rrl_feat" + ldr + (feat8 ? "_f8" : "") + blf + featx;
         const std::string post_base = std::string(P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx;
         const std::string down_base = "rrl_down" + ldr + featx;
+        c.log("RRLite front/back: feat=%s(wave%u) post=%s(wave%u) down=%s(wave%u)",
+              feat_base.c_str(), feat_sg, post_base.c_str(), post_down_sg, down_base.c_str(), post_down_sg);
 
         if (!is_ldr) k_expo[0] = load_k(c, "rrl_expo", 32);
         k_feat[0] = load_k(c, feat_base, feat_sg);
@@ -955,31 +1031,78 @@ struct ModelRrl : Model {
         const int din = c.direct_in ? 1 : 0;
         const int dout = c.direct_out ? 2 : 0;
 
-        // Input stage: exposure, enc0 front
+        // Input stage: exposure, enc0 front (per-resource tracked UAV barriers)
         if (!is_ldr) {
             const uint32_t G = gdiv(960 * 540, 512);
             const Kernel& ke = *k_expo[din];
-            c.gpu->dispatch(ke, fb.b, fb.n, G, 1, 1);
-            c.gpu->dispatch(ke, fb.b, fb.n, 1, 2, 1);
+            ID3D12Resource* r1[1];
+            uint32_t nr1 = 0;
+            if (!c.direct_in) r1[nr1++] = br.color;
+            ID3D12Resource* w1[1] = {br.lum};
+            c.gpu->dispatch_tracked(ke, fb.b, fb.n, G, 1, 1, r1, nr1, w1, 1);
+
+            ID3D12Resource* r2[1] = {br.lum};
+            ID3D12Resource* w2[2] = {br.lum, br.expo2};
+            c.gpu->dispatch_tracked(ke, fb.b, fb.n, 1, 2, 1, r2, 1, w2, 2);
         }
-        if (!skip_feat) c.gpu->dispatch(*k_feat[din], fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1);
+        if (!skip_feat) {
+            ID3D12Resource* rf[8];
+            uint32_t nrf = 0;
+            if (!c.direct_in) {
+                rf[nrf++] = br.color;
+                rf[nrf++] = br.depth;
+                rf[nrf++] = br.mv;
+            }
+            if (!is_ldr) rf[nrf++] = br.expo2;
+            rf[nrf++] = br.mvd[prv];
+            rf[nrf++] = br.dsh;
+            rf[nrf++] = br.hid[prv];
+            ID3D12Resource* wf[5] = {br.mvd[cur], br.mve, br.mvn, br.hidp, br.feat};
+            c.gpu->dispatch_tracked(*k_feat[din], fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1, rf, nrf, wf, 5);
+        }
         c.gpu->stamp();
 
-        // Network stage: execute cached per-parity dispatch plan
+        // Network stage: execute cached per-parity dispatch plan with per-resource tracked barriers
         for (const RrlStep& s : net_plan[f & 1]) {
             if (s.slot_pc_off >= 0) {
                 PC pc = s.pc;
                 memcpy(pc.b + s.slot_pc_off, &saddr, 8);
-                c.gpu->dispatch(*s.k, pc.b, pc.n, s.gx, s.gy, 1);
+                c.gpu->dispatch_tracked(*s.k, pc.b, pc.n, s.gx, s.gy, 1, s.reads, s.nreads, s.writes, s.nwrites);
             } else {
-                c.gpu->dispatch(*s.k, s.pc.b, s.pc.n, s.gx, s.gy, 1);
+                c.gpu->dispatch_tracked(*s.k, s.pc.b, s.pc.n, s.gx, s.gy, 1, s.reads, s.nreads, s.writes, s.nwrites);
             }
         }
         c.gpu->stamp();
 
         // Post + downsample into output texture (UAV) or buffer ("out" / "raw_out")
-        if (!skip_post) c.gpu->dispatch(*k_post[din], fb.b, fb.n, gdiv(Wi, 16), gdiv(Hi, 32), 1);
-        if (!skip_down) c.gpu->dispatch(*k_down[din | dout], fb.b, fb.n, gdiv(c.ow, 16), gdiv(c.oh, 16), 1);
+        if (!skip_post) {
+            ID3D12Resource* rp[11];
+            uint32_t nrp = 0;
+            if (!c.direct_in) {
+                rp[nrp++] = br.color;
+                rp[nrp++] = br.mv;
+            }
+            if (!is_ldr) rp[nrp++] = br.expo2;
+            rp[nrp++] = br.aniso;
+            rp[nrp++] = br.ajab;
+            rp[nrp++] = br.mvec;
+            rp[nrp++] = br.mvd[cur];
+            rp[nrp++] = br.mve;
+            rp[nrp++] = br.mvn;
+            rp[nrp++] = br.ih[prv];
+            ID3D12Resource* wp[3] = {br.ih[cur], br.ohr, br.dsh};
+            c.gpu->dispatch_tracked(*k_post[din], fb.b, fb.n, gdiv(Wi, 16), gdiv(Hi, 32), 1, rp, nrp, wp, 3);
+        }
+        if (!skip_down) {
+            ID3D12Resource* rd[3];
+            uint32_t nrd = 0;
+            if (!c.direct_in) rd[nrd++] = br.color;
+            if (!is_ldr) rd[nrd++] = br.expo2;
+            rd[nrd++] = br.ohr;
+            ID3D12Resource* wd[1] = {c.direct_out ? static_cast<ID3D12Resource*>(fr.output.resource)
+                                                  : c.out_packed ? c.raw_out_res : br.out};
+            c.gpu->dispatch_tracked(*k_down[din | dout], fb.b, fb.n, gdiv(c.ow, 16), gdiv(c.oh, 16), 1, rd, nrd, wd, 1);
+        }
         pjx = fr.jitter_x, pjy = fr.jitter_y;
     }
 };

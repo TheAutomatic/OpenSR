@@ -131,18 +131,38 @@ void hm_px(int wx, int wy, HM_U) {
     float c0[17], c1[17];
     hm_cf(u, 0, c0);
     hm_cf(u, 1, c1);
-    if ((rw & 1) == 0) {   // even width: both pixels inside, one 16-byte / 8-byte access per surface
-        const uvec4 pq = F.reset != 0 ? uvec4(0u) : RU32x4(F.hidp).v[pix >> 1];
-        uint a0, a1;
-        const uvec4 r0 = head_m_v(c0, vec4(unpackFloat2x16(pq.x), unpackFloat2x16(pq.y)), F.k_scale, F.k_tanh, a0);
-        const uvec4 r1 = head_m_v(c1, vec4(unpackFloat2x16(pq.z), unpackFloat2x16(pq.w)), F.k_scale, F.k_tanh, a1);
+    const bool even = (rw & 1) == 0;
+    const bool has1 = even || (2 * Xi + 1 < rw);
+    vec4 prev0 = vec4(0.0), prev1 = vec4(0.0);
+    if (F.reset == 0) {
+        if (even) {
+            const uvec4 pq = RU32x4(F.hidp).v[pix >> 1];
+            prev0 = vec4(unpackFloat2x16(pq.x), unpackFloat2x16(pq.y));
+            prev1 = vec4(unpackFloat2x16(pq.z), unpackFloat2x16(pq.w));
+        } else {
+            prev0 = vec4(RF16x4(F.hidp).v[pix]);
+            if (has1) prev1 = vec4(RF16x4(F.hidp).v[pix + 1u]);
+        }
+    }
+    uint a0, a1;
+    const uvec4 r0 = head_m_v(c0, prev0, F.k_scale, F.k_tanh, a0);
+    const uvec4 r1 = head_m_v(c1, prev1, F.k_scale, F.k_tanh, a1);
+    if (even) {   // even width: both pixels inside, one 16-byte / 8-byte access per surface
         RU32x4(F.aniso).v[pix >> 1] = uvec4(r0.x, a0, r1.x, a1);
         RHU2(F.ajab).v[pix >> 1] = uvec2(r0.y, r1.y);
         RHU2(F.mvec).v[pix >> 1] = uvec2(r0.z, r1.z);
         RHU2(F.hid_cur).v[pix >> 1] = uvec2(r0.w, r1.w);
     } else {
-        head_m_px(c0, pix, F);
-        if (2 * Xi + 1 < rw) head_m_px(c1, pix + 1u, F);
+        RHU2(F.aniso).v[pix] = uvec2(r0.x, a0);
+        RU32(F.ajab).v[pix] = r0.y;
+        RU32(F.mvec).v[pix] = r0.z;
+        RU32(F.hid_cur).v[pix] = r0.w;
+        if (has1) {
+            RHU2(F.aniso).v[pix + 1u] = uvec2(r1.x, a1);
+            RU32(F.ajab).v[pix + 1u] = r1.y;
+            RU32(F.mvec).v[pix + 1u] = r1.z;
+            RU32(F.hid_cur).v[pix + 1u] = r1.w;
+        }
     }
 }
 #ifdef RRL_H8   // RDNA3 (NW = 1): one window, the up tiles read in row order

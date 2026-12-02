@@ -351,9 +351,9 @@ void main() {
 #ifdef FEAT_E8
     // The features as the E4M3 codes the first block makes of these f16 values (f32 -> E4M3 in pairs, rrl_block.comp stage_xf
     // MFUSE 2): the values are within +-448 and finite (clamped above), 20 codes + 4 zero bytes = 24 bytes per point (8-byte
-    // aligned), 40 % fewer bytes than the f16 features for the block to read
+    // aligned, 100% contiguous full cacheline stores — zero L2 read-for-ownership holes, 40% fewer bytes than f16)
     const uint ix = uint(rowi(Y, Wn + 2, X));
-    const uint64_t ob0 = Ffeat + uint64_t((ix << 4) + (ix << 3));   // x 24 by shifts
+    const uint64_t ob0 = Ffeat + uint64_t((ix << 4) + (ix << 3));   // x 24 by shifts (keeps saddr addressing)
     uint cw[5];
     for (int i = 0; i < 5; ++i) {
         const fe4m3vec2 c0 = fe4m3vec2(unpackHalf2x16(ob[2 * i])), c1 = fe4m3vec2(unpackHalf2x16(ob[2 * i + 1]));

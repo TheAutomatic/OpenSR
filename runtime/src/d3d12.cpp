@@ -656,13 +656,21 @@ void D3dGpu::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
     desc_lo_ = heap_ ? uint32_t(heap_gpu_ + uint64_t(slot_) * kViews * 32) : 0;
     bound_ = nullptr;
     dirty_ = false;
+    ntracked_ = 0;
     cl_->SetComputeRootSignature(rs_);
 }
 
 void D3dGpu::unbind() {
-    if (cl_ && nquery_) cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, nquery_, qrb_, uint64_t(slot_) * kSlotQueries * 8);
+    if (cl_) {
+        // Same-queue / same-command-list cross-frame hazard guard: ensure all pending tracked UAV reads/writes
+        // (e.g. ohr/dsh/ih/mvd/hid/expo2/output) complete before a subsequent frame or caller uses them.
+        if (dirty_ || ntracked_ > 0) barrier();
+        if (nquery_) cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, nquery_, qrb_, uint64_t(slot_) * kSlotQueries * 8);
+    }
     cl_ = nullptr;
     bound_ = nullptr;
+    dirty_ = false;
+    ntracked_ = 0;
 }
 
 bool D3dGpu::read_stamps(uint32_t slot, std::vector<uint64_t>& ts) {
@@ -788,7 +796,7 @@ void D3dGpu::download(const Buffer& b, void* dst, uint64_t size, uint64_t off) {
 void D3dGpu::copy_texture_to_buffer(ID3D12Resource* tex, uint32_t state, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w,
                                     uint32_t h, uint32_t x0, uint32_t y0) {
     auto* d = static_cast<ID3D12Resource*>(dst.res);
-    if (dirty_) barrier();
+    flush_tracked_resource(d);
     D3D12_RESOURCE_BARRIER bar[2] = {transition(d, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
                                      transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_SOURCE)};
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
@@ -810,7 +818,7 @@ void D3dGpu::copy_texture_to_buffer(ID3D12Resource* tex, uint32_t state, const B
 void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, ID3D12Resource* tex, uint32_t state, uint32_t w, uint32_t h,
                                     uint32_t x0, uint32_t y0) {
     auto* s = static_cast<ID3D12Resource*>(src.res);
-    if (dirty_) barrier();
+    flush_tracked_resource(s);
     D3D12_RESOURCE_BARRIER bar[2] = {transition(s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                      transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_DEST)};
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2;
@@ -968,9 +976,27 @@ void D3dGpu::destroy(Kernel& k) {
     k = Kernel{};
 }
 
+void D3dGpu::flush_tracked_resource(ID3D12Resource* res) {
+    if (dirty_) {
+        barrier();
+        return;
+    }
+    if (!cl_ || !res || ntracked_ == 0) return;
+    for (uint32_t i = 0; i < ntracked_; ++i) {
+        if (tracked_[i].res == res) {
+            D3D12_RESOURCE_BARRIER u{};
+            u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            u.UAV.pResource = res;
+            cl_->ResourceBarrier(1, &u);
+            tracked_[i] = tracked_[--ntracked_];
+            return;
+        }
+    }
+}
+
 void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
-    if (dirty_) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
+    if (dirty_ || ntracked_ > 0) barrier();   // every legacy dispatch sees all previous ones
     if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
     uint32_t rc[kRootDwords];
     root_constants(push, push_size, rc, k.aco);
@@ -980,12 +1006,78 @@ void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uin
     dirty_ = true;
 }
 
+void D3dGpu::dispatch_tracked(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz,
+                              ID3D12Resource* const* reads, uint32_t nreads, ID3D12Resource* const* writes, uint32_t nwrites) {
+    if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
+    if (dirty_) barrier();
+
+    // Detect RAW (read after pending write) and WAR/WAW (write after pending read or write).
+    D3D12_RESOURCE_BARRIER bars[kTrackerCap];
+    uint32_t nbars = 0;
+    auto check_flush = [&](ID3D12Resource* r, uint8_t conflict_mask) {
+        if (!r) return;
+        for (uint32_t i = 0; i < ntracked_; ++i) {
+            if (tracked_[i].res == r) {
+                if (tracked_[i].flags & conflict_mask) {
+                    D3D12_RESOURCE_BARRIER& b = bars[nbars++];
+                    b = {};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    b.UAV.pResource = r;
+                    tracked_[i].flags = 0;   // deduplicate & clear both read/write pending bits
+                }
+                return;
+            }
+        }
+    };
+    for (uint32_t i = 0; i < nreads; ++i) check_flush(reads[i], kPendingWrite);
+    for (uint32_t i = 0; i < nwrites; ++i) check_flush(writes[i], kPendingRead | kPendingWrite);
+
+    if (nbars > 0) {
+        uint32_t dst = 0;
+        for (uint32_t i = 0; i < ntracked_; ++i) {
+            if (tracked_[i].flags != 0) tracked_[dst++] = tracked_[i];
+        }
+        ntracked_ = dst;
+        cl_->ResourceBarrier(nbars, bars);
+    }
+
+    // Record reads & writes into inline tracker; conservative global UAV(nullptr) fallback if capacity would overflow.
+    auto try_record = [&](ID3D12Resource* r, uint8_t bit) -> bool {
+        if (!r) return true;
+        for (uint32_t i = 0; i < ntracked_; ++i) {
+            if (tracked_[i].res == r) {
+                tracked_[i].flags |= bit;
+                return true;
+            }
+        }
+        if (ntracked_ >= kTrackerCap) return false;
+        tracked_[ntracked_++] = TrackedRes{r, bit};
+        return true;
+    };
+    bool ok = true;
+    for (uint32_t i = 0; i < nreads && ok; ++i) ok = try_record(reads[i], kPendingRead);
+    for (uint32_t i = 0; i < nwrites && ok; ++i) ok = try_record(writes[i], kPendingWrite);
+    if (!ok) {
+        barrier();   // conservative UAV(nullptr) + clear table
+        for (uint32_t i = 0; i < nreads; ++i) try_record(reads[i], kPendingRead);
+        for (uint32_t i = 0; i < nwrites; ++i) try_record(writes[i], kPendingWrite);
+    }
+
+    if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
+    uint32_t rc[kRootDwords];
+    root_constants(push, push_size, rc, k.aco);
+    if (k.views) rc[61] = desc_lo_;
+    cl_->SetComputeRoot32BitConstants(0, kRootDwords, rc, 0);
+    if (gx && gy && gz) cl_->Dispatch(gx, gy, gz);
+}
+
 void D3dGpu::barrier() {
     if (!cl_) return;
     D3D12_RESOURCE_BARRIER u{};
     u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     cl_->ResourceBarrier(1, &u);
     dirty_ = false;
+    ntracked_ = 0;
 }
 
 void D3dGpu::stamp() {

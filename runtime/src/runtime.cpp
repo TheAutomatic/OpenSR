@@ -300,10 +300,18 @@ void OsrContext::ingest(const OsrTexture& t, const char* raw, const char* dst, i
         // Motion vectors at output size (MVLowRes off) come in at ow x oh, past the render maximum
         const uint32_t xw = mode == 3 ? w : std::max(w, mw), xh = mode == 3 ? h : std::max(h, mh);
         ensure(raw, uint64_t(pitch_of(xw, f)) * xh);
-        gpu->copy_texture_to_buffer(tex, t.state, B(raw), 0, pitch, w, h, t.x, t.y);
-        run("osr_ingest", gdiv(w, 16), gdiv(h, 16), PC().a(B(raw)).a(B(dst)).u(pitch).i(int(w)).i(int(h)).i(mode).i(int(f) | fmt_bits(d.Format)).i(1).f(scale));
+        const Buffer& br = B(raw);
+        const Buffer& bd = B(dst);
+        gpu->copy_texture_to_buffer(tex, t.state, br, 0, pitch, w, h, t.x, t.y);
+        ID3D12Resource* r_in[1] = {static_cast<ID3D12Resource*>(br.res)};
+        ID3D12Resource* r_out[1] = {static_cast<ID3D12Resource*>(bd.res)};
+        const PC pc = PC().a(br).a(bd).u(pitch).i(int(w)).i(int(h)).i(mode).i(int(f) | fmt_bits(d.Format)).i(1).f(scale);
+        gpu->dispatch_tracked(K("osr_ingest"), pc.b, pc.n, gdiv(w, 16), gdiv(h, 16), 1, r_in, 1, r_out, 1);
     } else {   // exposure absent
-        run("osr_ingest", 1, 1, PC().a(B(dst)).a(B(dst)).u(0).i(1).i(1).i(mode).i(0).i(0).f(scale));
+        const Buffer& bd = B(dst);
+        ID3D12Resource* r_out[1] = {static_cast<ID3D12Resource*>(bd.res)};
+        const PC pc = PC().a(bd).a(bd).u(0).i(1).i(1).i(mode).i(0).i(0).f(scale);
+        gpu->dispatch_tracked(K("osr_ingest"), pc.b, pc.n, 1, 1, 1, nullptr, 0, r_out, 1);
     }
 }
 
@@ -576,14 +584,19 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
         if (flags & OSR_CREATE_MV_LOW_RES) ingest(fr.motion, "raw_mv", "mv", 2, rw, rh);
         else ingest(fr.motion, "raw_mv", "mv", 2, ow, oh);
     }
-    const float pre = fr.pre_exposure != 0 ? fr.pre_exposure : 1.0f, es = fr.exposure_scale != 0 ? fr.exposure_scale : 1.0f;
-    ingest(fr.exposure, "raw_expo", "expo", 3, 1, 1, es / pre);
+    if (model->needs_host_exposure()) {
+        const float pre = fr.pre_exposure != 0 ? fr.pre_exposure : 1.0f, es = fr.exposure_scale != 0 ? fr.exposure_scale : 1.0f;
+        ingest(fr.exposure, "raw_expo", "expo", 3, 1, 1, es / pre);
+    }
     gpu->stamp();
     ofmt = fo, out_packed = false;
     raw_out_addr = 0;
+    raw_out_res = nullptr;
     if (!direct_out && fo != F_RGBA16F) {
         ensure("raw_out", uint64_t(pitch_of(ow, fo)) * oh);
-        raw_out_addr = B("raw_out").addr;
+        const Buffer& bro = B("raw_out");
+        raw_out_addr = bro.addr;
+        raw_out_res = static_cast<ID3D12Resource*>(bro.res);
     }
     model->evaluate(*this, fr, reset, slot);   // two stamps inside (after its input stage, after its network)
     if (direct_out) {
@@ -592,7 +605,14 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
         gpu->copy_buffer_to_texture(B("out"), opitch * 8, out_tex, fr.output.state, ow, oh, fr.output.x, fr.output.y);
     } else {
         const uint32_t pitch = pitch_of(ow, fo);
-        if (!out_packed) run("osr_pack", gdiv(ow, 16), gdiv(oh, 16), PC().a(B("out")).a(B("raw_out")).u(pitch).i(int(ow)).i(int(oh)).i(int(opitch)).i(int(fo)));
+        if (!out_packed) {
+            const Buffer& bo = B("out");
+            const Buffer& bro = B("raw_out");
+            ID3D12Resource* r_in[1] = {static_cast<ID3D12Resource*>(bo.res)};
+            ID3D12Resource* r_out[1] = {static_cast<ID3D12Resource*>(bro.res)};
+            const PC pc = PC().a(bo).a(bro).u(pitch).i(int(ow)).i(int(oh)).i(int(opitch)).i(int(fo));
+            gpu->dispatch_tracked(K("osr_pack"), pc.b, pc.n, gdiv(ow, 16), gdiv(oh, 16), 1, r_in, 1, r_out, 1);
+        }
         gpu->copy_buffer_to_texture(B("raw_out"), pitch, out_tex, fr.output.state, ow, oh, fr.output.x, fr.output.y);
     }
     if (!back.empty()) cl->ResourceBarrier(UINT(back.size()), back.data());

@@ -431,7 +431,7 @@ void stage(int wx, int wy, out MC xf[2]) {
     // past the end (NW > 1) reads inside the grid and stores nothing
     const int Xi = min(abs(4 * wx + (t & 3) - p.sx), p.w + 1), Yi = abs(4 * wy + (t >> 2) - p.sy);
     MBB fb8[2];
-#ifdef FEAT_E8   // the features as rrl_feat.comp FEAT_E8 wrote them: 20 E4M3 codes + 4 zero bytes per grid point, the same codes
+#ifdef FEAT_E8   // the features as rrl_feat.comp FEAT_E8 wrote them: 20 E4M3 codes + 4 zero bytes = 24 bytes per grid point, the same codes
                  // q4 makes of the f16 values (finite, within +-448); lane half hb: bytes 8 hb .. + 7 (k tile 0) and 16 + 4 hb .. + 3
                  // (k tile 1: features 16..19, or the zero bytes)
     {

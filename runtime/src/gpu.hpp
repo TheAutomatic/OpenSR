@@ -134,6 +134,8 @@ public:
     Kernel load(const std::string& spv_path, uint32_t subgroup = 0);
     void destroy(Kernel& k);
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
+    void dispatch_tracked(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz,
+                          ID3D12Resource* const* reads, uint32_t nreads, ID3D12Resource* const* writes, uint32_t nwrites);
     void barrier();   // UAV barrier (all buffers)
     void stamp();
     uint32_t queries() const { return nquery_; }
@@ -157,7 +159,18 @@ public:
 private:
     void wait_own();
     void bury(IUnknown* u);
+    void flush_tracked_resource(ID3D12Resource* res);
     std::string rs_check(const std::string& pack_spv);
+
+    static constexpr uint32_t kTrackerCap = 64;
+    static constexpr uint8_t kPendingRead = 1;
+    static constexpr uint8_t kPendingWrite = 2;
+    struct TrackedRes {
+        ID3D12Resource* res = nullptr;
+        uint8_t flags = 0;
+    };
+    TrackedRes tracked_[kTrackerCap] = {};
+    uint32_t ntracked_ = 0;
 
     ID3D12Device* dev_ = nullptr;
     void* ext_ = nullptr;   // IAmdExtD3DDevice5
