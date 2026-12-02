@@ -1,0 +1,69 @@
+Required Notice: Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenSR)
+Required Notice: This software (original works, modifications, standalone ASI plugin opensr-amd.asi, packaging tooling, and compiled binaries by TheAutomatic in this repository) is completely free for noncommercial use under PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0). Commercial resale, paid redistribution, paid bundles, paid downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!
+Required Notice: Noncommercial modifications and derivative works may credit their own authors, but MUST keep original author attribution (TheAutomatic), the official repository URL, all upstream copyright notices (including OpenNeuralRendering/OpenSR, TheAutomatic/OpenRR-ASI, and mochizuki0323/DLSSNR-AMD), and all "Required Notice:" lines intact. Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.
+
+================================================================================
+License Scope & Upstream / Third-Party Attributions
+================================================================================
+
+1. OpenSR-ASI Modifications, Standalone ASI Plugin, Build/Packaging Tooling &
+   Compiled Release Binaries (opensr-amd.asi, precompiled SPIR-V shaders & ACO assets)
+   Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenSR)
+   License: PolyForm Noncommercial License 1.0.0 (see LICENSE)
+
+2. Upstream OpenSR (core GPU kernels, runtime & RRLite/Preset K/L/M inference engine)
+   Source: https://github.com/OpenNeuralRendering/OpenSR (Matheus Ferreira / OpenNR)
+   Copyright (c) 2026 OpenNR
+   License & Grant: Used, modified, and sublicensed by TheAutomatic under MIT
+   terms pursuant to the explicit named MIT permission grant in MIT-PERMISSION.md
+   (preserved unmodified alongside LICENSE and in THIRD_PARTY.md). That named MIT
+   grant applies solely to TheAutomatic and mochizuki0323 and does NOT grant any
+   separate MIT or commercial rights to third parties from this repository;
+   everyone else receives unmodified upstream OpenSR under upstream's
+   GPL-3.0-or-later license.
+
+3. Ported / Adapted ASI Shell & Helpers from OpenRR-ASI and DLSSNR-AMD
+   (asi/src/osr_*.cpp, asi/src/osr_*.hpp, asi/build/, runtime/src/path_u8.hpp,
+   runtime/src/aco_pal.hpp, create_carrier_root_signature() in runtime/src/d3d12.cpp)
+   - TheAutomatic/OpenRR-ASI (https://github.com/TheAutomatic/OpenRR-ASI) —
+     Copyright (c) 2026 TheAutomatic
+   - mochizuki0323/DLSSNR-AMD (https://gitlab.com/mochizuki0323/DLSSNR-AMD) —
+     Copyright (c) 2026 mochizuki0323, MIT License (full text preserved in
+     THIRD_PARTY.md and runtime/THIRD_PARTY.md)
+   Upstream DLSSNR-AMD helpers retain their MIT License notice (full text
+   preserved in THIRD_PARTY.md and runtime/THIRD_PARTY.md); OpenRR-ASI /
+   OpenSR-ASI additions and adaptations by TheAutomatic are licensed under
+   PolyForm Noncommercial License 1.0.0 (see LICENSE).
+
+4. Bundled & Referenced Third-Party Components
+   - OptiScaler Plugin SDK (asi/src/optiscaler_plugin.h) — MIT License
+     (Copyright (c) 2026 OptiScaler contributors)
+   - MinHook 1.3.4 (asi/third_party/minhook/, with Hacker Disassembler Engine
+     by Vyacheslav Patkov) — BSD 2-Clause License (Copyright (C) 2009-2017 Tsuda Kageyu)
+   - Khronos Vulkan-Headers (asi/third_party/vulkan/include/) — Apache License 2.0 OR MIT License
+   - Mesa RADV / ACO (build-time ACO machine-code records beside kernels; no Mesa
+     source is in this repository) — MIT License
+   - Google Noto Sans CJK SC (optional opensr-amd/lang/fonts/NotoSansCJKsc-Regular.ttf) — SIL OFL 1.1
+   Full license texts and notices are preserved in THIRD_PARTY.md.
+
+5. Proprietary Exclusions
+   This repository and its release archives exclude proprietary NVIDIA binaries
+   (such as nvngx_dlss.dll), extracted NVIDIA neural network weights, and
+   OptiScaler binaries. Users supply required third-party files (such as
+   nvngx_dlss.dll 310.5.3+) separately from their own legitimate copies under
+   their applicable licenses.
+
+6. Upstream Contributions & Relicensing Note
+   Contributions submitted directly by TheAutomatic via pull requests to
+   upstream open-source projects (such as OpenNeuralRendering/OpenSR or
+   mochizuki0323/DLSSNR-AMD), or explicitly relicensed in writing by
+   TheAutomatic for upstream integration, may be incorporated under those
+   upstream projects' original licenses. This exception applies solely to such
+   direct upstream submissions or written grants and does not grant MIT, GPL,
+   or commercial rights to any other third party.
+
+7. Trademark & Unofficial Project Notice
+   This is an independent, unofficial community plugin and is not affiliated
+   with, endorsed by, or sponsored by NVIDIA Corporation, Advanced Micro
+   Devices, Inc. (AMD), or the OptiScaler project. All trademarks belong to
+   their respective owners.
