@@ -1,0 +1,119 @@
+name: Package OpenSR OptiScaler Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: 'Optional custom zip stem (leave empty for OpenSR-<tag>-OptiScaler)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: ubuntu:26.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENSR_BUILD_JOBS: '4'
+
+    steps:
+      - name: Install build & SPIR-V validation toolchain
+        timeout-minutes: 6
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          cat > /etc/apt/apt.conf.d/99ci-network <<'EOF'
+          Acquire::ForceIPv4 "true";
+          Acquire::Retries "5";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          EOF
+          for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            if [ -f "$f" ]; then
+              sed -i -E \
+                -e 's|https?://([a-z0-9-]+\.)?archive\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
+                -e 's|https?://security\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
+                "$f"
+            fi
+          done
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git python3 \
+            g++-mingw-w64-x86-64-win32 gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 \
+            glslang-tools spirv-tools
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure git safe.directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build OpenSR ASI, RDNA4 & RDNA3 shaders, and release zip
+        env:
+          OPENSR_CLEAN_STAGE: '1'
+          OPENSR_BUILD_GFX11: '1'
+          OPENSR_PACKAGE_ZIP: '1'
+          OPENSR_PACKAGE_NAME: ${{ inputs.package_name }}
+        run: |
+          bash asi/build/build_asi.sh build/asi
+
+      - name: Validate all SPIR-V shaders and verify release zip
+        run: |
+          set -euo pipefail
+          printf '%s\0' \
+            build/asi/stage/opensr-amd/shaders/*.spv \
+            build/asi/stage/opensr-amd/shaders-gfx11/*.spv | \
+            xargs -0 -n 1 -P "${OPENSR_BUILD_JOBS:-4}" \
+              spirv-val --target-env vulkan1.3 --scalar-block-layout
+          (cd dist && sha256sum -c *.sha256)
+
+      - name: Upload release package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenSR-OptiScaler-Package
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload separated debug symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenSR-Debug-Symbols
+          path: build/asi/opensr-amd.debug
+          if-no-files-found: error
+          retention-days: 30
+
+  github-release:
+    needs: build-and-package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download packaged release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: OpenSR-OptiScaler-Package
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: OpenSR ${{ github.ref_name }} (OptiScaler Plugin)
+          files: |
+            dist/*.zip
+            dist/*.sha256
+          generate_release_notes: true
+          prerelease: true

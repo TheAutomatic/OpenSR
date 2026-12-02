@@ -19,6 +19,7 @@ out/
 # Build
 /build/
 /build-*/
+/dist/
 capture/build/
 
 # Python

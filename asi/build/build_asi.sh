@@ -171,9 +171,11 @@ cp -- LICENSE "$stage/opensr-amd/OpenSR_LICENSE.txt"
 cp -- NOTICE "$stage/opensr-amd/OpenSR_NOTICE.txt"
 cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
 cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
+cp -- asi/package/README_OpenSR.txt "$stage/README_OpenSR.txt"
 
 # Post-stage completeness checks for RDNA4 + RDNA3 (rdna3_dir() contract: shaders-gfx11/ + rdna3.txt) + i18n + legal assets
 for req in \
+    "$stage/README_OpenSR.txt" \
     "$stage/opensr-amd/shaders/osr_pack.spv" \
     "$stage/opensr-amd/shaders/osr_scheck_tv.spv" \
     "$stage/opensr-amd/shaders/rrl_post3_b0x_tv.spv" \
@@ -220,4 +222,53 @@ fi
 if echo "$imports" | grep -iqE '(vulkan-1|OpenSrRuntime)'; then
     echo "FATAL: forbidden static import detected in opensr-amd.asi: $imports" >&2
     exit 1
+fi
+
+if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
+    pkg_name="${OPENSR_PACKAGE_NAME:-}"
+    if [[ -z "$pkg_name" ]]; then
+        exact_tag=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+        if [[ -z "$exact_tag" && "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+            exact_tag="$GITHUB_REF_NAME"
+        fi
+        if [[ "$exact_tag" == v* ]]; then
+            pkg_name="OpenSR-${exact_tag}-OptiScaler"
+        else
+            pkg_name="OpenSR-v0.1.0-${stamp}-OptiScaler"
+        fi
+    fi
+    mkdir -p -- dist
+    zip_path="dist/${pkg_name}.zip"
+    sha_path="dist/${pkg_name}.zip.sha256"
+    python3 - "$stage" "$zip_path" "$sha_path" "${OPENSR_BUILD_GFX11:-1}" <<'PY'
+import hashlib, pathlib, sys, zipfile
+
+stage = pathlib.Path(sys.argv[1])
+zip_path = pathlib.Path(sys.argv[2])
+sha_path = pathlib.Path(sys.argv[3])
+build_gfx11 = sys.argv[4] == "1"
+
+files = sorted(p for p in stage.rglob("*") if p.is_file())
+forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib")
+bad = [p.relative_to(stage).as_posix() for p in files if any(tok in p.name.lower() for tok in forbidden_tokens)]
+if bad:
+    raise SystemExit(f"FATAL: forbidden files in stage before zipping: {bad}")
+
+with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for p in files:
+        zf.write(p, p.relative_to(stage).as_posix())
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    names = zf.namelist()
+    rdna4_spv = [n for n in names if n.startswith("opensr-amd/shaders/") and n.endswith(".spv")]
+    rdna3_spv = [n for n in names if n.startswith("opensr-amd/shaders-gfx11/") and n.endswith(".spv")]
+    assert len(rdna4_spv) > 0, "no RDNA4 SPVs in package"
+    if build_gfx11:
+        assert len(rdna3_spv) > 0, "no RDNA3 SPVs in package"
+
+digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+sha_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
+print(f"Packaged {zip_path} ({zip_path.stat().st_size} bytes, {len(files)} files, RDNA4={len(rdna4_spv)} SPVs, RDNA3={len(rdna3_spv)} SPVs)")
+print(f"SHA-256: {digest} -> {sha_path}")
+PY
 fi
