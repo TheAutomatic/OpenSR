@@ -159,8 +159,11 @@ float alpha_at(RrlFrame F, int ox, int oy) {
 #endif
 
 #define TS 28
-shared f16vec4 s_in[TS * TS];       // decoded texels (clamped as ohr_at)
-shared f16vec4 s_h[TS * 16];        // horizontal filter: tile row r, output column lx
+// 6 bytes/texel (f16vec2 RG + float16_t B, dropping unused .w padding): 7,392 B -> 7,680 B LDS (<= 8 KiB, 8 WG/CU on RDNA4)
+shared f16vec2 s_in_rg[TS * TS];    // decoded texels RG (clamped as ohr_at)
+shared float16_t s_in_b[TS * TS];   // decoded texels B
+shared f16vec2 s_h_rg[TS * 16];     // horizontal filter RG: tile row r, output column lx
+shared float16_t s_h_b[TS * 16];    // horizontal filter B
 
 void main() {
     RrlFrame F = RRL_F;
@@ -179,7 +182,8 @@ void main() {
             uint u = RU32(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
             const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
             precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
-            s_in[ty * TS + tx] = f16vec4(r, g, b, 0.0);
+            s_in_rg[ty * TS + tx] = f16vec2(r, g);
+            s_in_b[ty * TS + tx] = float16_t(b);
         }
     }
 #else
@@ -188,7 +192,8 @@ void main() {
         uint u = RU32(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
         const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
         precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
-        s_in[i] = f16vec4(r, g, b, 0.0);
+        s_in_rg[i] = f16vec2(r, g);
+        s_in_b[i] = float16_t(b);
     }
 #endif
     barrier();
@@ -199,15 +204,25 @@ void main() {
             const int r = ly + 16 * n;
             if (r < TS) {
                 f16vec3 v[5];
-                [[unroll]] for (int k = 0; k < 5; ++k) v[k] = s_in[r * TS + cxl + k - 2].xyz;
-                s_h[r * 16 + lx] = f16vec4(filt5(v, lx & 1), 0.0);
+                [[unroll]] for (int k = 0; k < 5; ++k) {
+                    const int idx = r * TS + cxl + k - 2;
+                    v[k] = f16vec3(s_in_rg[idx], s_in_b[idx]);
+                }
+                const f16vec3 hv = filt5(v, lx & 1);
+                s_h_rg[r * 16 + lx] = hv.xy;
+                s_h_b[r * 16 + lx] = hv.z;
             }
         }
 #else
         for (int r = ly; r < TS; r += 16) {
             f16vec3 v[5];
-            [[unroll]] for (int k = 0; k < 5; ++k) v[k] = s_in[r * TS + cxl + k - 2].xyz;
-            s_h[r * 16 + lx] = f16vec4(filt5(v, lx & 1), 0.0);
+            [[unroll]] for (int k = 0; k < 5; ++k) {
+                const int idx = r * TS + cxl + k - 2;
+                v[k] = f16vec3(s_in_rg[idx], s_in_b[idx]);
+            }
+            const f16vec3 hv = filt5(v, lx & 1);
+            s_h_rg[r * 16 + lx] = hv.xy;
+            s_h_b[r * 16 + lx] = hv.z;
         }
 #endif
     }
@@ -216,7 +231,10 @@ void main() {
     if (ox >= F.outsz.x || oy >= F.outsz.y) return;
     const int cy = int(floor((float(oy) + 0.5) * 1.5)) - Y0;
     f16vec3 rows[5];
-    [[unroll]] for (int j = 0; j < 5; ++j) rows[j] = s_h[(cy + j - 2) * 16 + lx].xyz;
+    [[unroll]] for (int j = 0; j < 5; ++j) {
+        const int idx = (cy + j - 2) * 16 + lx;
+        rows[j] = f16vec3(s_h_rg[idx], s_h_b[idx]);
+    }
     f16vec3 c = filt5(rows, oy & 1);
 #if defined(FAST) && defined(VOUT) && !defined(RRL_LDR)
     float e = RF32(F.expo_cur).v[0];

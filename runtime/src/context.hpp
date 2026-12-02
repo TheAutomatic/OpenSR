@@ -113,6 +113,7 @@ struct OsrContext {
     ID3D12Resource* raw_out_res = nullptr;
     bool weights_by_content = false;   // the DLL is another build of 310.9.16 (dll_find.cpp)
     bool views_ok = false;                       // the model's *_v kernels may run (create-time check passed)
+    bool tex_hist_ok = false;                    // T2-a: Texture2D + HW immutable linear sampler probe passed
     bool rgba16f_uav_ok = false;                 // TYPED_UNORDERED_ACCESS_VIEW | UAV_TYPED_STORE for RGBA16F
     bool rgb9e5_uav_ok = false;                  // TYPED_UNORDERED_ACCESS_VIEW | UAV_TYPED_STORE for R9G9B9E5_SHAREDEXP
     bool direct_in = false, direct_out = false;  // this frame: inputs read through views, output stored through one
@@ -154,6 +155,7 @@ struct OsrContext {
     void evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl);
     void ingest(const OsrTexture& t, const char* raw, const char* dst, int mode, uint32_t w, uint32_t h, float scale = 1.0f);
     std::string check_views();
+    std::string check_sampler_views();
     void plan_views(const OsrFrame& fr, std::vector<D3D12_RESOURCE_BARRIER>& back);
 };
 

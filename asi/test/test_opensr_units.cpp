@@ -18,9 +18,11 @@
 #include "path_u8.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -289,6 +291,56 @@ void test_ngx_vtable_abi() {
                "NVSDK_NGX_ParameterVtbl 17-slot MSVC ABI dispatch matches");
 }
 
+void test_nan_and_env_helpers() {
+    // [P2-1] accum_finite_abs_err must NEVER swallow NaN or +/-Inf (unlike std::max(err, NaN))
+    float max_e = 0.0f;
+    check_cond(osr::accum_finite_abs_err(max_e, 1.0005f, 1.0f) && std::abs(max_e - 0.0005f) < 1e-6f,
+               "accum_finite_abs_err accumulates finite error");
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    check_cond(!osr::accum_finite_abs_err(max_e, qnan, 1.0f),
+               "accum_finite_abs_err rejects NaN in got");
+    check_cond(!osr::accum_finite_abs_err(max_e, 1.0f, qnan),
+               "accum_finite_abs_err rejects NaN in ref");
+    check_cond(!osr::accum_finite_abs_err(max_e, inf, 1.0f) && !osr::accum_finite_abs_err(max_e, -inf, 1.0f),
+               "accum_finite_abs_err rejects +/-Inf");
+
+    // [P3] half_to_float must decode FP16 NaN (0x7e00) and +/-Inf (0x7c00/0xfc00) as non-finite
+    //      and fail accum_finite_abs_err() directly (plus preserve normals & subnormals)
+    check_cond(osr::half_to_float(0x3c00u) == 1.0f && osr::half_to_float(0xbc00u) == -1.0f &&
+               osr::half_to_float(0x0000u) == 0.0f && osr::half_to_float(0x0001u) == std::ldexp(1.0f, -24),
+               "half_to_float decodes normal, zero, and subnormal values");
+    const float h_nan = osr::half_to_float(0x7e00u);
+    const float h_pinf = osr::half_to_float(0x7c00u);
+    const float h_ninf = osr::half_to_float(0xfc00u);
+    check_cond(std::isnan(h_nan) && !osr::accum_finite_abs_err(max_e, h_nan, 1.0f),
+               "half_to_float(0x7e00) decodes to NaN and fails accum_finite_abs_err");
+    check_cond(std::isinf(h_pinf) && h_pinf > 0.0f && !osr::accum_finite_abs_err(max_e, h_pinf, 1.0f),
+               "half_to_float(0x7c00) decodes to +Inf and fails accum_finite_abs_err");
+    check_cond(std::isinf(h_ninf) && h_ninf < 0.0f && !osr::accum_finite_abs_err(max_e, h_ninf, 1.0f),
+               "half_to_float(0xfc00) decodes to -Inf and fails accum_finite_abs_err");
+
+    // [P2-2] env_flag_on uses Win32 GetEnvironmentVariableA as single source of truth
+    //        (never falls back to stale CRT getenv() after SetEnvironmentVariableA(k, nullptr))
+    const char* kVar = "OSR_TEST_BOOL_FLAG_UNIT";
+    SetEnvironmentVariableA(kVar, nullptr);
+    _putenv_s(kVar, "");
+    check_cond(!osr::env_flag_on(kVar), "env_flag_on false when unset/empty");
+    _putenv_s(kVar, "0");
+    check_cond(!osr::env_flag_on(kVar), "env_flag_on false for _putenv_s(\"0\")");
+    _putenv_s(kVar, "1");
+    check_cond(osr::env_flag_on(kVar), "env_flag_on true for _putenv_s(\"1\")");
+    // Delete via Win32 API ONLY (CRT getenv() still holds stale "1") -> must return false!
+    SetEnvironmentVariableA(kVar, nullptr);
+    check_cond(!osr::env_flag_on(kVar), "env_flag_on false after Win32-only delete (ignores stale CRT getenv)");
+    SetEnvironmentVariableA(kVar, "0");
+    check_cond(!osr::env_flag_on(kVar), "env_flag_on false for SetEnvironmentVariableA(\"0\")");
+    SetEnvironmentVariableA(kVar, "true");
+    check_cond(osr::env_flag_on(kVar), "env_flag_on true for SetEnvironmentVariableA(\"true\")");
+    SetEnvironmentVariableA(kVar, nullptr);
+    _putenv_s(kVar, "");
+}
+
 }  // namespace
 
 int main() {
@@ -297,6 +349,7 @@ int main() {
     test_pe_bounds();
     test_carrier_root_sig();
     test_ngx_vtable_abi();
+    test_nan_and_env_helpers();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks failed\n", g_fail);
         return 1;

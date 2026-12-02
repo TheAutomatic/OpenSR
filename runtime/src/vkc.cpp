@@ -23,8 +23,11 @@ struct VkCompiler::Impl {
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout vset = VK_NULL_HANDLE;   // set 0 of the *_v kernels
+    VkDescriptorSetLayout vset = VK_NULL_HANDLE;      // set 0 of the legacy *_v kernels (16 SRV + 2 UAV, untouched)
     VkPipelineLayout vlayout = VK_NULL_HANDLE;
+    VkSampler lin_clamp_sampler = VK_NULL_HANDLE;     // immutable linear-clamp sampler for *_tv / *_tbv kernels
+    VkDescriptorSetLayout vset_tex = VK_NULL_HANDLE;  // set 0 of *_tv / *_tbv kernels (16 SRV + 8 UAV + immutable sampler)
+    VkPipelineLayout vlayout_tex = VK_NULL_HANDLE;
     PFN_vkGetPipelineExecutableInternalRepresentationsKHR ir = nullptr;
 };
 
@@ -82,6 +85,9 @@ VkCompiler::VkCompiler() : p_(std::make_unique<Impl>()) {}
 VkCompiler::~VkCompiler() {
     if (p_->dev) {
         vkDestroyPipelineLayout(p_->dev, p_->layout, nullptr);
+        if (p_->vlayout_tex) vkDestroyPipelineLayout(p_->dev, p_->vlayout_tex, nullptr);
+        if (p_->vset_tex) vkDestroyDescriptorSetLayout(p_->dev, p_->vset_tex, nullptr);
+        if (p_->lin_clamp_sampler) vkDestroySampler(p_->dev, p_->lin_clamp_sampler, nullptr);
         if (p_->vlayout) vkDestroyPipelineLayout(p_->dev, p_->vlayout, nullptr);
         if (p_->vset) vkDestroyDescriptorSetLayout(p_->dev, p_->vset, nullptr);
         vkDestroyDevice(p_->dev, nullptr);
@@ -139,13 +145,13 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
             pe.pNext = &cm;
         }
         VkPhysicalDeviceShaderFloat8FeaturesEXT f8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
-        if (has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) && !getenv("OSR_NO_FP8")) {   // RDNA4: E4M3 WMMA for the RRLite blocks
+        if (has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) && !env_flag_on("OSR_NO_FP8")) {   // RDNA4: E4M3 WMMA for the RRLite blocks
             want.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
             f8.pNext = v13.pNext, v13.pNext = &f8;
         }
         // the FP8 blocks alias their per-window LDS (GL_EXT_shared_memory_block: x / RMSNorm output / O / V / P in one region)
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wx{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
-        if (has(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME) && !getenv("OSR_NO_FP8")) {
+        if (has(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME) && !env_flag_on("OSR_NO_FP8")) {
             want.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
             wx.pNext = v13.pNext, v13.pNext = &wx;
         }
@@ -178,9 +184,9 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         lci.pushConstantRangeCount = 1;
         lci.pPushConstantRanges = &pcr;
         check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &p_->layout), "vkCreatePipelineLayout");
-        // the *_v kernels: kViewSrvs sampled images then 2 storage images (OpenRR's d3d_layout_)
+        // the legacy *_v kernels: kViewSrvs sampled images then 2 storage images (OpenRR's d3d_layout_, untouched)
         VkDescriptorSetLayoutBinding db[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT},
-                                              {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kViews - kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT}};
+                                              {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u, VK_SHADER_STAGE_COMPUTE_BIT}};
         VkDescriptorBindingFlags dflags[2] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
         VkDescriptorSetLayoutBindingFlagsCreateInfo dfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
         dfi.bindingCount = 2;
@@ -192,6 +198,35 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         lci.setLayoutCount = 1;
         lci.pSetLayouts = &p_->vset;
         check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &p_->vlayout), "vkCreatePipelineLayout");
+
+        // the *_tv / *_tbv kernels: 16 sampled images, 8 storage images, plus 1 immutable linear-clamp sampler
+        // (inlined as a static S# in LLPC ISA — zero descriptor heap memory, zero extra user-data DWORDs).
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = 0.0f;
+        sci.unnormalizedCoordinates = VK_FALSE;
+        check(vkCreateSampler(p_->dev, &sci, nullptr, &p_->lin_clamp_sampler), "vkCreateSampler");
+        VkDescriptorSetLayoutBinding db_tex[3] = {
+            {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kViewUavs, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, &p_->lin_clamp_sampler},
+        };
+        VkDescriptorBindingFlags dflags_tex[3] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0};
+        VkDescriptorSetLayoutBindingFlagsCreateInfo dfi_tex{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+        dfi_tex.bindingCount = 3;
+        dfi_tex.pBindingFlags = dflags_tex;
+        VkDescriptorSetLayoutCreateInfo ddi_tex{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dfi_tex};
+        ddi_tex.bindingCount = 3;
+        ddi_tex.pBindings = db_tex;
+        check(vkCreateDescriptorSetLayout(p_->dev, &ddi_tex, nullptr, &p_->vset_tex), "vkCreateDescriptorSetLayout(tex)");
+        lci.setLayoutCount = 1;
+        lci.pSetLayouts = &p_->vset_tex;
+        check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &p_->vlayout_tex), "vkCreatePipelineLayout(tex)");
         p_->ir = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
             vkGetDeviceProcAddr(p_->dev, "vkGetPipelineExecutableInternalRepresentationsKHR"));
         if (!p_->ir) throw std::runtime_error("no vkGetPipelineExecutableInternalRepresentationsKHR");
@@ -234,7 +269,8 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t 
         cpi.stage.pNext = &rss;
         cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
-    cpi.layout = views_kernel(osr::u8::text(sp.stem())) ? p_->vlayout : p_->layout;
+    const std::string stem = osr::u8::text(sp.stem());
+    cpi.layout = tex_views_kernel(stem) ? p_->vlayout_tex : views_kernel(stem) ? p_->vlayout : p_->layout;
     cpi.flags = VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateComputePipelines(p_->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);

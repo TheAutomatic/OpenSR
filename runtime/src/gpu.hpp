@@ -5,7 +5,9 @@
 // with the push constants moved to root constants; buffers are reached by GPU virtual address, no descriptor heap.
 // Trimmed here: no image views, no sampler table, no indirect dispatch.
 #pragma once
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +33,13 @@ struct Buffer {
     void* map = nullptr;   // upload buffers: persistently mapped
 };
 
+struct Tex2D {
+    void* res = nullptr;   // ID3D12Resource*
+    uint32_t w = 0, h = 0;
+    uint32_t fmt = 0;      // DXGI_FORMAT
+    uint32_t state = 0;    // current D3D12_RESOURCE_STATES (initial COMMON = 0)
+};
+
 struct Kernel {
     void* pso = nullptr;   // ID3D12PipelineState*
     std::string name;
@@ -39,10 +48,40 @@ struct Kernel {
     std::string compiler;  // for the log when ACO was asked for: "ACO <record>" or "LLPC (<why>)"; empty otherwise
 };
 
-// Kernels named *_v read set 0: kViewSrvs sampled images (binding 0), then 2 storage images (binding 1), 32 bytes a
-// descriptor, the layout of OpenRR's d3d_ kernels (OpenNR-Denoiser gpu/src/vk.cpp d3d_layout_, ours).
-constexpr uint32_t kViewSrvs = 16, kViews = kViewSrvs + 2;
-inline bool views_kernel(const std::string& stem) { return stem.size() > 2 && !stem.compare(stem.size() - 2, 2, "_v"); }
+// Kernels named *_v read set 0: kViewSrvs sampled images (binding 0), then 2 storage images (binding 1, legacy
+// OpenRR layout); kernels named *_tv / *_tbv extend binding 1 to kViewUavs (8) storage images and bind an immutable
+// linear-clamp sampler at binding 2. Every descriptor is 32 bytes; slots 0..17 share identical offsets across both.
+constexpr uint32_t kViewSrvs = 16, kViewUavs = 8, kViews = kViewSrvs + kViewUavs;
+inline bool tex_views_kernel(const std::string& stem) {
+    return (stem.size() > 3 && !stem.compare(stem.size() - 3, 3, "_tv")) ||
+           (stem.size() > 4 && !stem.compare(stem.size() - 4, 4, "_tbv"));
+}
+inline bool views_kernel(const std::string& stem) {
+    return (stem.size() > 2 && !stem.compare(stem.size() - 2, 2, "_v")) || tex_views_kernel(stem);
+}
+
+// Unified boolean environment flag helper: unset, empty, or "0" -> false; any other non-empty value -> true.
+bool env_flag_on(const char* name);
+
+// Accumulate |got - ref| into max_err, returning false immediately on any non-finite value
+// (prevents std::max(max_err, NaN) from silently swallowing NaN).
+inline bool accum_finite_abs_err(float& max_err, float got, float ref) {
+    if (!std::isfinite(got) || !std::isfinite(ref)) return false;
+    const float err = std::abs(got - ref);
+    if (!std::isfinite(err)) return false;
+    if (err > max_err) max_err = err;
+    return true;
+}
+
+// Exact IEEE-754 binary16 -> binary32 decode (preserves subnormals, +/-Inf, and NaN).
+inline float half_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 31 ? (m ? std::numeric_limits<float>::quiet_NaN()
+                                 : std::numeric_limits<float>::infinity())
+                    : e     ? std::ldexp(float(m | 1024), e - 25)
+                            : std::ldexp(float(m), -24);
+    return (h & 0x8000u) ? -v : v;
+}
 
 // A Vulkan device on the same adapter that only compiles: SPIR-V -> the driver's pipeline ELF.
 class VkCompiler {
@@ -122,6 +161,9 @@ public:
     Buffer create(uint64_t size);
     Buffer create_upload(uint64_t size);   // CPU-written, read by the kernels through its address (parameter rings)
     void destroy(Buffer& b);
+    Tex2D create_tex2d(uint32_t w, uint32_t h, uint32_t dxgi_format);
+    void destroy(Tex2D& t);
+    void transition_batch(Tex2D* const* texs, const uint32_t* want_states, uint32_t count);
     struct UploadItem {
         Buffer dst;
         const void* src = nullptr;

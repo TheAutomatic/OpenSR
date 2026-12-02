@@ -72,11 +72,6 @@ std::string env_str(const char* name) {
     return v ? std::string(v) : std::string();
 }
 
-bool env_flag_on(const char* name) {
-    const char* v = getenv(name);
-    return v && v[0] && strcmp(v, "0") != 0;
-}
-
 std::string spv_file_stamp(const std::string& path) {
     WIN32_FILE_ATTRIBUTE_DATA st{};
     if (!osr::u8::attributes_ex(path, &st)) return "missing";
@@ -124,10 +119,18 @@ struct ModelRrl : Model {
     bool opt_wave32 = false;
     bool opt_wave64_all = false;
     bool opt_no_c32x = false;
+    bool opt_no_texhist = false;
+    bool use_tex_hist = false;
     std::string opt_skip;
     std::string opt_fastonly;
     std::string opt_hm_sfx;
     std::string opt_c32_sfx;
+
+    // T2-b: swizzled Texture2D history surfaces (mutually exclusive with linear buffers ih0/ih1/dsh/mvd0/mvd1/mvn)
+    Tex2D tex_ih[2]{};
+    Tex2D tex_dsh{};
+    Tex2D tex_mvd[2]{};
+    Tex2D tex_mvn{};
 
     // Pre-resolved GPU buffer addresses (zero std::map lookups in evaluate())
     struct BufAddrs {
@@ -215,21 +218,30 @@ struct ModelRrl : Model {
             const uint32_t wqv = al(C), wo = wqv + al(2 * X * C), bo = wo + al(C * X), pb = bo + al(C), g2 = pb + al(X / 32 * 256),
                            w1 = g2 + al(C), b1 = w1 + al(HID * C);
             double worst = 0;
+            bool ok_finite = true;
             auto rows = [&](uint32_t w, uint32_t g, uint32_t bias, uint32_t n) {
-                for (uint32_t r = 0; r < n; ++r) {
+                for (uint32_t r = 0; r < n && ok_finite; ++r) {
                     double s2 = 0;
                     for (uint32_t i = 0; i < C; ++i) {
                         const double v = h(b + 2 * (w + r * C + i)) * h(b + 2 * (g + i));
                         s2 += v * v;
                     }
-                    worst = std::max(worst, std::sqrt(double(C) * s2) + (bias ? std::abs(h(b + 2 * (bias + r))) : 0.0));
+                    const double bnd = std::sqrt(double(C) * s2) + (bias ? std::abs(h(b + 2 * (bias + r))) : 0.0);
+                    if (!std::isfinite(bnd)) { ok_finite = false; return; }
+                    if (bnd > worst) worst = bnd;
                 }
             };
             rows(wqv, 0, 0, 2 * X);   // Q and V (O stays within max |V|)
             rows(w1, g2, b1, HID);
-            for (uint32_t i = 0; i < C; ++i)
-                worst = std::max({worst, std::sqrt(double(C)) * std::abs(h(b + 2 * i)), std::sqrt(double(C)) * std::abs(h(b + 2 * (g2 + i)))});
-            if (worst * 1.0625 * 1.05 >= 448.0) return false;
+            if (!ok_finite) return false;
+            for (uint32_t i = 0; i < C; ++i) {
+                const double b1_ = std::sqrt(double(C)) * std::abs(h(b + 2 * i));
+                const double b2_ = std::sqrt(double(C)) * std::abs(h(b + 2 * (g2 + i)));
+                if (!std::isfinite(b1_) || !std::isfinite(b2_)) return false;
+                if (b1_ > worst) worst = b1_;
+                if (b2_ > worst) worst = b2_;
+            }
+            if (!std::isfinite(worst) || worst * 1.0625 * 1.05 >= 448.0) return false;
         }
         return true;
     }
@@ -244,6 +256,8 @@ struct ModelRrl : Model {
     }
 
     void destroy(OsrContext& c) override {
+        for (Tex2D* t : {&tex_ih[0], &tex_ih[1], &tex_dsh, &tex_mvd[0], &tex_mvd[1], &tex_mvn})
+            if (t->res) c.gpu->destroy(*t);
         if (weights_shared) {
             std::lock_guard<std::mutex> l(g_rrl_sw_m);
             auto it = g_rrl_sw.find(sw_key);
@@ -711,6 +725,7 @@ struct ModelRrl : Model {
         opt_wave32 = env_flag_on("OSR_RRL_WAVE32");
         opt_wave64_all = env_flag_on("OSR_RRL_WAVE64_ALL");
         opt_no_c32x = env_flag_on("OSR_RRL_NO_C32X");
+        opt_no_texhist = env_flag_on("OSR_RRL_NO_TEXHIST");
         opt_skip = env_str("OSR_RRL_SKIP");
         opt_fastonly = env_str("OSR_RRL_FASTONLY");
         opt_hm_sfx = env_str("OSR_RRL_HM_SFX");
@@ -729,8 +744,10 @@ struct ModelRrl : Model {
         Wi = (3 * c.ow + 1) / 2, Hi = (3 * c.oh + 1) / 2, Wd = (Wi + 1) / 2, Hd = (Hi + 1) / 2;
         const uint64_t R = uint64_t(c.mw) * c.mh, N = uint64_t(Wn) * Hn, I = uint64_t(Wi) * Hi;
 
-        // Determine FP8 / tlay / fast / RDNA3 profile BEFORE preparing & uploading weight buffers so ALL uploads
-        // coalesce into a single upload_batch() call!
+        // Step 1 (Rev 5 §5.3): Resolve HDR/LDR, capability probes (fp8 -> tlay_probe -> fx/h8/hm/l8/featx/feat8),
+        // and upload immutable weights before allocating history resources.
+        is_ldr = !(c.flags & OSR_CREATE_HDR);
+        ldr = is_ldr ? "_ldr" : "";
         fp8 = !c.rdna3 && !env_flag_on("OSR_NO_FP8") &&
               (c.vkc ? c.vkc->fp8
                      : c.gpu->elf_cached(osr::u8::text(c.spv / L"rrl_tlay_probe.spv"), 32) ||
@@ -740,9 +757,8 @@ struct ModelRrl : Model {
                            c.gpu->elf_cached(osr::u8::text(c.spv / L"rrl_blk64_0m32f8txf.spv"), 32) ||
                            c.gpu->compiler().fp8);
 
-        char fv[8] = {};
         const bool fast_opt = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FAST) != 0
-                                                             : GetEnvironmentVariableA("OSR_RRL_FAST", fv, sizeof fv) && fv[0] && fv[0] != '0';
+                                                             : env_flag_on("OSR_RRL_FAST");
         const bool exact_opt = env_flag_on("OSR_RRL_EXACT");
         const bool clamp_opt = env_flag_on("OSR_RRL_CLAMP");
         const bool no_hm_opt = env_flag_on("OSR_RRL_NO_HM");
@@ -819,7 +835,26 @@ struct ModelRrl : Model {
             }
         }
 
-        // Activations (per-context)
+        // Step 2 (Rev 5 §5.3): Resolve history filter & Texture2D + HW sampler policy BEFORE allocating the 6 history resources.
+        {
+            char v[8] = {};
+            const bool earlier = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FILTER_FAST) != 0
+                                                                : GetEnvironmentVariableA("OSR_RRL_FILTER", v, sizeof v) && v[0] == '0';
+            blf = earlier ? "_b0" : "";
+            c.log("history filter: %s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)");
+        }
+        l8 = fp8 && !env_flag_on("OSR_RRL_NOFP8") ? "_f8" : "";
+        if (P == 1) c.log("L C=32 kernels: %s E4M3 conversions", l8.empty() ? "integer" : "native");
+        featx = fx == "xf" ? "x" : "";
+        feat8 = fp8 && tlay && !h8 && fx == "xf" && !is_ldr && !env_flag_on("OSR_RRL_NO_FEAT8") &&
+                (P == 2 ? fxs("rrl_blk64_0mf8t").rfind("xf", 0) == 0 : kname("rrl_blk32_1").find("txf") != std::string::npos);
+        if (feat8) c.log("features as E4M3 codes (24 bytes per point)");
+        // Gate Texture2D + HW linear sampler strictly to fast history filter (_b0);
+        // HistoryFilter=1 (blf.empty()) preserves the exact RTX measured software filter.
+        use_tex_hist = c.tex_hist_ok && !opt_no_texhist && blf == "_b0";
+
+        // Step 3 (Rev 5 §5.3): Activations + mutually exclusive allocation of the 6 migrated history resources
+        // (ih0/ih1, dsh, mvd0/mvd1, mvn): either swizzled Texture2D OR linear buffers — never both!
         if (P == 1) c.mk("e0", N * 32);
         if (!tlay && !h8) c.mk("p0", N / 4 * 64), c.mk("p1", N / 16 * 96), c.mk("p2", N / 64 * 128);
         c.mk("e1", N / 4 * 64), c.mk("e2", N / 16 * 96);
@@ -827,13 +862,25 @@ struct ModelRrl : Model {
         if (!hm) c.mk("d1", N / 4 * 64);
         if (P == 2 && !fp8) c.mk("u0", N * 32);
         c.mk("feat", uint64_t(Wn + 2) * (Hn + 2) * 20 * 2);
-        // Frame state
+        // Frame state (always linear buffers)
         c.mk("expo2", 256), c.mk("lum", 4 * (gdiv(960 * 540, 512) + 16));
-        for (const char* n : {"mvd0", "mvd1", "mve", "mvn", "hid0", "hid1", "ajab", "mvec"}) c.mk(n, R * 4);
+        for (const char* n : {"mve", "hid0", "hid1", "ajab", "mvec"}) c.mk(n, R * 4);
         for (const char* n : {"hidp", "aniso"}) c.mk(n, R * 8);
-        c.mk("dsh", uint64_t(Wd) * Hd * 4), c.mk("ih0", I * 8), c.mk("ih1", I * 8), c.mk("ohr", I * 4);
+        c.mk("ohr", I * 4);
+        if (use_tex_hist) {
+            tex_ih[0] = c.gpu->create_tex2d(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            tex_ih[1] = c.gpu->create_tex2d(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            tex_dsh = c.gpu->create_tex2d(Wd, Hd, DXGI_FORMAT_R10G10B10A2_UNORM);
+            tex_mvd[0] = c.gpu->create_tex2d(c.mw, c.mh, DXGI_FORMAT_R16G16_FLOAT);
+            tex_mvd[1] = c.gpu->create_tex2d(c.mw, c.mh, DXGI_FORMAT_R16G16_FLOAT);
+            tex_mvn = c.gpu->create_tex2d(c.mw, c.mh, DXGI_FORMAT_R16G16_FLOAT);
+        } else {
+            for (const char* n : {"mvd0", "mvd1", "mvn"}) c.mk(n, R * 4);
+            c.mk("dsh", uint64_t(Wd) * Hd * 4), c.mk("ih0", I * 8), c.mk("ih1", I * 8);
+        }
 
-        // Cache all GPU virtual addresses & ID3D12Resource* handles up front (zero std::map lookups in evaluate()).
+        // Step 4 (Rev 5 §5.3): Cache all GPU virtual addresses & ID3D12Resource* handles up front
+        // (zero std::map lookups in evaluate(), using addr_opt/res_opt for all 6 mutually exclusive history resources).
         auto addr_opt = [&](const char* n) -> uint64_t {
             auto it = c.b.find(n);
             return it != c.b.end() ? it->second.addr : 0;
@@ -851,11 +898,11 @@ struct ModelRrl : Model {
         ba.noise = wbufs.noise.addr;
         ba.expo2 = c.B("expo2").addr;   br.expo2 = res_req("expo2");
         ba.lum = c.B("lum").addr;       br.lum = res_req("lum");
-        ba.mvd[0] = c.B("mvd0").addr;   br.mvd[0] = res_req("mvd0");
-        ba.mvd[1] = c.B("mvd1").addr;   br.mvd[1] = res_req("mvd1");
+        ba.mvd[0] = addr_opt("mvd0");   br.mvd[0] = use_tex_hist ? static_cast<ID3D12Resource*>(tex_mvd[0].res) : res_opt("mvd0");
+        ba.mvd[1] = addr_opt("mvd1");   br.mvd[1] = use_tex_hist ? static_cast<ID3D12Resource*>(tex_mvd[1].res) : res_opt("mvd1");
         ba.mve = c.B("mve").addr;       br.mve = res_req("mve");
-        ba.mvn = c.B("mvn").addr;       br.mvn = res_req("mvn");
-        ba.dsh = c.B("dsh").addr;       br.dsh = res_req("dsh");
+        ba.mvn = addr_opt("mvn");       br.mvn = use_tex_hist ? static_cast<ID3D12Resource*>(tex_mvn.res) : res_opt("mvn");
+        ba.dsh = addr_opt("dsh");       br.dsh = use_tex_hist ? static_cast<ID3D12Resource*>(tex_dsh.res) : res_opt("dsh");
         ba.hid[0] = c.B("hid0").addr;   br.hid[0] = res_req("hid0");
         ba.hid[1] = c.B("hid1").addr;   br.hid[1] = res_req("hid1");
         ba.feat = c.B("feat").addr;     br.feat = res_req("feat");
@@ -864,8 +911,8 @@ struct ModelRrl : Model {
         ba.aniso = c.B("aniso").addr;   br.aniso = res_req("aniso");
         ba.ajab = c.B("ajab").addr;     br.ajab = res_req("ajab");
         ba.mvec = c.B("mvec").addr;     br.mvec = res_req("mvec");
-        ba.ih[0] = c.B("ih0").addr;     br.ih[0] = res_req("ih0");
-        ba.ih[1] = c.B("ih1").addr;     br.ih[1] = res_req("ih1");
+        ba.ih[0] = addr_opt("ih0");     br.ih[0] = use_tex_hist ? static_cast<ID3D12Resource*>(tex_ih[0].res) : res_opt("ih0");
+        ba.ih[1] = addr_opt("ih1");     br.ih[1] = use_tex_hist ? static_cast<ID3D12Resource*>(tex_ih[1].res) : res_opt("ih1");
         ba.ohr = c.B("ohr").addr;       br.ohr = res_req("ohr");
         ba.out = c.B("out").addr;       br.out = res_req("out");
         ba.e0 = addr_opt("e0");         br.e0 = res_opt("e0");
@@ -890,39 +937,44 @@ struct ModelRrl : Model {
         ba.bu32 = wbufs.bu32.addr;
         ba.hu = wbufs.hu.addr;
 
-        is_ldr = !(c.flags & OSR_CREATE_HDR);
-        ldr = is_ldr ? "_ldr" : "";
-        {
-            char v[8] = {};
-            const bool earlier = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FILTER_FAST) != 0
-                                                                : GetEnvironmentVariableA("OSR_RRL_FILTER", v, sizeof v) && v[0] == '0';
-            blf = earlier ? "_b0" : "";
-            c.log("history filter: %s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)");
-        }
-        l8 = fp8 && !env_flag_on("OSR_RRL_NOFP8") ? "_f8" : "";
-        if (P == 1) c.log("L C=32 kernels: %s E4M3 conversions", l8.empty() ? "integer" : "native");
-        featx = fx == "xf" ? "x" : "";
-        feat8 = fp8 && tlay && !h8 && fx == "xf" && !is_ldr && !env_flag_on("OSR_RRL_NO_FEAT8") &&
-                (P == 2 ? fxs("rrl_blk64_0mf8t").rfind("xf", 0) == 0 : kname("rrl_blk32_1").find("txf") != std::string::npos);
-        if (feat8) c.log("features as E4M3 codes (24 bytes per point)");
-
-        // Preload and cache pointers for front / back kernels (RDNA4 defaults post/down to Wave64 unless OSR_RRL_WAVE32=1).
+        // Step 5 (Rev 5 §5.3): Consistent kernel loading & explicit history-path logging.
         const uint32_t feat_sg = !opt_wave32 ? 64u : 32u;
         const uint32_t post_down_sg = (!opt_wave32 && (!c.rdna3 || opt_wave64_all)) ? 64u : 32u;
         const std::string feat_base = "rrl_feat" + ldr + (feat8 ? "_f8" : "") + blf + featx;
         const std::string post_base = std::string(P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx;
         const std::string down_base = "rrl_down" + ldr + featx;
-        c.log("RRLite front/back: feat=%s(wave%u) post=%s(wave%u) down=%s(wave%u)",
-              feat_base.c_str(), feat_sg, post_base.c_str(), post_down_sg, down_base.c_str(), post_down_sg);
+        if (use_tex_hist) {
+            c.log("RRLite history: Texture2D + HW sampler (ih=RGBA16F %ux%u, dsh=R10G10B10A2 %ux%u, mv=RG16F %ux%u)",
+                  Wi, Hi, Wd, Hd, c.mw, c.mh);
+        } else {
+            const char* why_fb = opt_no_texhist ? "OSR_RRL_NO_TEXHIST=1"
+                                 : blf.empty()  ? "HistoryFilter=1 (RTX measured)"
+                                 : !c.views_ok  ? "views disabled"
+                                                : "hw_sampler unavailable";
+            c.log("RRLite history: buffer fallback (%s)", why_fb);
+        }
+        c.log("RRLite front/back: feat=%s%s(wave%u) post=%s%s(wave%u) down=%s(wave%u)",
+              feat_base.c_str(), use_tex_hist ? "_tv/_tbv" : "", feat_sg,
+              post_base.c_str(), use_tex_hist ? "_tv/_tbv" : "", post_down_sg,
+              down_base.c_str(), post_down_sg);
 
         if (!is_ldr) k_expo[0] = load_k(c, "rrl_expo", 32);
-        k_feat[0] = load_k(c, feat_base, feat_sg);
-        k_post[0] = load_k(c, post_base, post_down_sg);
         k_down[0] = load_k(c, down_base, post_down_sg);
+        if (use_tex_hist) {
+            k_feat[0] = load_k(c, feat_base + "_tbv", feat_sg);
+            k_feat[1] = load_k(c, feat_base + "_tv", feat_sg);
+            k_post[0] = load_k(c, post_base + "_tbv", post_down_sg);
+            k_post[1] = load_k(c, post_base + "_tv", post_down_sg);
+        } else {
+            k_feat[0] = load_k(c, feat_base, feat_sg);
+            k_post[0] = load_k(c, post_base, post_down_sg);
+            if (c.views_ok) {
+                k_feat[1] = load_k(c, feat_base + "_v", feat_sg);
+                k_post[1] = load_k(c, post_base + "_v", post_down_sg);
+            }
+        }
         if (c.views_ok) {
             if (!is_ldr) k_expo[1] = load_k(c, "rrl_expo_v", 32);
-            k_feat[1] = load_k(c, feat_base + "_v", feat_sg);
-            k_post[1] = load_k(c, post_base + "_v", post_down_sg);
             k_down[1] = load_k(c, down_base + "_i_v", post_down_sg);
             k_down[2] = load_k(c, down_base + "_v", post_down_sg);
             k_down[3] = load_k(c, down_base + "_io_v", post_down_sg);
@@ -1007,6 +1059,10 @@ struct ModelRrl : Model {
             p.f2(352, float(rw) / float(c.ow), float(rh) / float(c.oh));
             p.f2(360, float(rw) / float(Wi), float(rh) / float(Hi));
             p.f2(368, 1.0f / float(rw), 1.0f / float(rh));
+            constexpr uint32_t kOffTexInvMaxR = 376, kOffTexInvInt = 384;
+            static_assert(kOffTexInvInt + 8 <= 512, "RrlTexX must fit inside 512B frame block");
+            p.f2(kOffTexInvMaxR, 1.0 / double(c.mw), 1.0 / double(c.mh));
+            p.f2(kOffTexInvInt, 1.0 / double(Wi), 1.0 / double(Hi));
             p.i(64, {reset ? 1 : 0, int(f & 0x7fffffff), (c.flags & OSR_CREATE_DEPTH_INVERTED) ? 1 : 0, int(P)});
             if (P == 1) p.f2(80, 5.137703895568848, 0.08225890249013901);
             else p.f2(80, 9.045065879821777, 0.22356849908828735);
@@ -1031,7 +1087,20 @@ struct ModelRrl : Model {
         const int din = c.direct_in ? 1 : 0;
         const int dout = c.direct_out ? 2 : 0;
 
-        // Input stage: exposure, enc0 front (per-resource tracked UAV barriers)
+        // Bind static non-conflicting Texture2D history descriptors for this frame's ring slot (SRV [3..7], UAV [17..20]).
+        if (use_tex_hist) {
+            c.gpu->srv(static_cast<ID3D12Resource*>(tex_ih[prv].res), 3, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            c.gpu->srv(static_cast<ID3D12Resource*>(tex_dsh.res), 4, DXGI_FORMAT_R10G10B10A2_UNORM);
+            c.gpu->srv(static_cast<ID3D12Resource*>(tex_mvd[prv].res), 5, DXGI_FORMAT_R16G16_FLOAT);
+            c.gpu->srv(static_cast<ID3D12Resource*>(tex_mvd[cur].res), 6, DXGI_FORMAT_R16G16_FLOAT);
+            c.gpu->srv(static_cast<ID3D12Resource*>(tex_mvn.res), 7, DXGI_FORMAT_R16G16_FLOAT);
+            c.gpu->uav(static_cast<ID3D12Resource*>(tex_ih[cur].res), kViewSrvs + 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            c.gpu->uav(static_cast<ID3D12Resource*>(tex_dsh.res), kViewSrvs + 2, DXGI_FORMAT_R10G10B10A2_UNORM);
+            c.gpu->uav(static_cast<ID3D12Resource*>(tex_mvd[cur].res), kViewSrvs + 3, DXGI_FORMAT_R16G16_FLOAT);
+            c.gpu->uav(static_cast<ID3D12Resource*>(tex_mvn.res), kViewSrvs + 4, DXGI_FORMAT_R16G16_FLOAT);
+        }
+
+        // Input stage: exposure, enc0 front (per-resource tracked UAV barriers + batched Texture2D transitions)
         if (!is_ldr) {
             const uint32_t G = gdiv(960 * 540, 512);
             const Kernel& ke = *k_expo[din];
@@ -1046,6 +1115,12 @@ struct ModelRrl : Model {
             c.gpu->dispatch_tracked(ke, fb.b, fb.n, 1, 2, 1, r2, 1, w2, 2);
         }
         if (!skip_feat) {
+            if (use_tex_hist) {
+                Tex2D* ft[4] = {&tex_dsh, &tex_mvd[prv], &tex_mvd[cur], &tex_mvn};
+                const uint32_t fs[4] = {D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                c.gpu->transition_batch(ft, fs, 4);
+            }
             ID3D12Resource* rf[8];
             uint32_t nrf = 0;
             if (!c.direct_in) {
@@ -1076,6 +1151,13 @@ struct ModelRrl : Model {
 
         // Post + downsample into output texture (UAV) or buffer ("out" / "raw_out")
         if (!skip_post) {
+            if (use_tex_hist) {
+                Tex2D* pt[5] = {&tex_mvd[cur], &tex_mvn, &tex_ih[prv], &tex_ih[cur], &tex_dsh};
+                const uint32_t ps[5] = {D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                c.gpu->transition_batch(pt, ps, 5);
+            }
             ID3D12Resource* rp[11];
             uint32_t nrp = 0;
             if (!c.direct_in) {

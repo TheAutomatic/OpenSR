@@ -146,6 +146,9 @@ int g_reset;
 float g_e, g_sc;   // exposure, 0.01 exposure / last exposure
 #endif
 bool g_side;
+#if defined(TEX_HIST) && TEX_HIST != 0
+vec2 g_inv_mr, g_inv_i;
+#endif
 vec4 fetch_ih(ivec2 q) { return vec4(ld_h4(g_ihp, rowi(q.y, I.x, q.x))); }
 vec4 fetch_mvn(ivec2 q) { return vec4(vec2(ld_h2(g_mvn, rowi(q.y, R.x, q.x))), 0.0, 0.0); }
 
@@ -322,6 +325,38 @@ vec3 catmull(float px, float py, float rw, float rh) {
     return mu(acc, vec3(1.0 / ws));
 }
 
+#if defined(TEX_HIST) && TEX_HIST != 0
+// 5-tap hardware bilinear Catmull-Rom on InternalHistory Texture2D (rrl_views[3], RGBA16F): replaces 12 software
+// linear buffer loads with 5 hardware image_sample_lz taps through the immutable linear-clamp sampler.
+vec3 catmull_hw(float px, float py) {
+    const vec2 p = vec2(px, py);
+    const vec2 fl = floor(p - 0.5);
+    const vec2 b = fl + 0.5;
+    const vec2 t = p - b;
+    const vec2 t2 = t * t, t3 = t2 * t;
+    const vec2 wl = t2 - 0.5 * (t3 + t);
+    const vec2 w0 = 1.5 * t3 - 2.5 * t2 + 1.0;
+    const vec2 wr = 0.5 * (t3 - t2);
+    const vec2 w1 = 1.0 - wl - w0 - wr;
+    const vec2 wm = w0 + w1;
+    const vec2 uv_l = (b - 1.0) * g_inv_i;
+    const vec2 uv_m = (b + w1 / wm) * g_inv_i;
+    const vec2 uv_r = (b + 2.0) * g_inv_i;
+    const vec3 T0 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_l.x, uv_m.y), 0.0).xyz;
+    const vec3 T1 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_m.x, uv_l.y), 0.0).xyz;
+    const vec3 T2 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_m.x, uv_m.y), 0.0).xyz;
+    const vec3 T3 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_m.x, uv_r.y), 0.0).xyz;
+    const vec3 T4 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_r.x, uv_m.y), 0.0).xyz;
+    const float s0 = wl.x * wm.y, s1 = wl.y * wm.x, s2 = wm.x * wm.y, s3 = wr.y * wm.x, s4 = wr.x * wm.y;
+    vec3 acc = T0 * s0;
+    acc = fma(T1, vec3(s1), acc);
+    acc = fma(T2, vec3(s2), acc);
+    acc = fma(T3, vec3(s3), acc);
+    acc = fma(T4, vec3(s4), acc);
+    return acc * (1.0 / (s0 + s1 + s2 + s3 + s4));
+}
+#endif
+
 struct Cand { vec2 mv; float f; };
 
 // history sample: linear colour (divided by the last exposure), or the raw render colour outside / on reset.
@@ -342,7 +377,9 @@ vec3 hist_sample(vec2 mv, vec2 s, bool hi, float X, float Y, ivec2 pt, float ep,
 #else
     if (qx < 0.0 || qx > float(I.x) || qy < 0.0 || qy > float(I.y) || g_reset != 0) return color_at(pt);
 #endif
-#if RRL_CR_DIRECT
+#if defined(TEX_HIST) && TEX_HIST != 0
+    vec3 v = catmull_hw(qx, qy);
+#elif RRL_CR_DIRECT
     vec3 v = catmull_fast(qx, qy);
 #else
     vec3 v = catmull(qx, qy, rw, rh);
@@ -369,6 +406,10 @@ void main() {
     g_side = RRL_BL_MODEL != 0 ? max(I.x, I.y) <= 3924 : RRL_BL_FRAC == 8 && max(I.x, I.y) <= 8192;
 #ifdef VIN
     g_corg = F.corg, g_morg = F.morg;
+#endif
+#if defined(TEX_HIST) && TEX_HIST != 0
+    g_inv_mr = RTX.inv_max_render;
+    g_inv_i = RTX.inv_internal;
 #endif
     const uint64_t a_mvd = F.mvd_cur, a_mve = F.mve, a_mv = F.mv, a_ihc = F.ih_cur, a_ohr = F.ohr, a_dsh = F.dsh;
     const int mv_hi = F.mv_hi;
@@ -518,11 +559,19 @@ void main() {
 #endif
                 mdil = vh, mero = vh, mn4 = vec4(vh, 0.0, 0.0);
             } else {
+#if defined(TEX_HIST) && TEX_HIST != 0
+                mdil = rrl_inside(pt, R) ? texelFetch(rrl_views[6], pt, 0).xy : vec2(0.0);
+                ivec2 pc = rrl_clampi(pt, R);
+                mero = vec2(ld_h2(a_mve, rowi(pc.y, R.x, pc.x)));
+                const vec2 uv_mvn = clamp(vec2(fx, fy), vec2(0.5), vec2(R) - vec2(0.5)) * g_inv_mr;
+                mn4 = vec4(textureLod(sampler2D(rrl_views[7], rrl_lin_clamp), uv_mvn, 0.0).xy, 0.0, 0.0);
+#else
                 mdil = rrl_inside(pt, R) ? vec2(ld_h2(a_mvd, rowi(pt.y, R.x, pt.x))) : vec2(0.0);
                 ivec2 pc = rrl_clampi(pt, R);
                 mero = vec2(ld_h2(a_mve, rowi(pc.y, R.x, pc.x)));
                 vec2 uvn = vec2(mu(fx, iw), mu(fy, ih));
                 RRL_BILINEAR(mn4, fetch_mvn, uvn, R, false);
+#endif
             }
             // order of the PTX (setp.geu: ties and NaN keep the earlier candidate)
             Cand best = Cand(mdil, nmv.x), sec = Cand(mn4.xy, nmv.y);
@@ -573,7 +622,12 @@ void main() {
 #endif
             // f16 toward zero as the RTX store (it matters: round to nearest drifts ~0.3-0.4 dB from the RTX over the
             // history): the f32 bits below the f16 mantissa cleared, then an exact conversion (normal f16 range)
-            st_h4(a_ihc, rowi(y, I.x, x), f16vec4(f16vec3(uintBitsToFloat(floatBitsToUint(l1) & 0xFFFFE000u)), float16_t(0.0)));
+            const f16vec4 ih_val = f16vec4(f16vec3(uintBitsToFloat(floatBitsToUint(l1) & 0xFFFFE000u)), float16_t(0.0));
+#if defined(TEX_HIST) && TEX_HIST != 0
+            imageStore(rrl_outs[1], ivec2(x, y), vec4(ih_val));
+#else
+            st_h4(a_ihc, rowi(y, I.x, x), ih_val);
+#endif
             uint pk = 0u;
             for (int ch = 0; ch < 3; ++ch) {
                 float mx = ch < 2 ? 2047.0 : 1023.0;
@@ -605,6 +659,20 @@ void main() {
     const int dx = x >> 1, dy = ye >> 1;
     if (dx >= D.x || dy >= D.y || cnt < 1) return;
     vec3 m = mu(o1sum, vec3(1.0 / float(cnt)));
+#if defined(TEX_HIST) && TEX_HIST != 0
+    vec3 dsh_v;
+    for (int ch = 0; ch < 3; ++ch) {
+#ifdef RRL_LDR
+        float v = m[ch];
+#else
+        float v = mu(enc(m[ch]), INV245);
+#endif
+        // Preserve RTX 50's 14-bit UNORM10 store quantization so Tex2D R10G10B10A2_UNORM stores the exact same 10-bit code.
+        float a = floor(clamp(v, 0.0, 1.0) * 16384.0);
+        dsh_v[ch] = floor((a * 1023.0 + 8192.0) / 16384.0) * (1.0 / 1023.0);
+    }
+    imageStore(rrl_outs[2], ivec2(dx, dy), vec4(dsh_v, 0.0));
+#else
     uint pk = 0u;
     for (int ch = 0; ch < 3; ++ch) {
 #ifdef RRL_LDR
@@ -616,4 +684,5 @@ void main() {
         pk |= uint(floor((a * 1023.0 + 8192.0) / 16384.0)) << (10 * ch);
     }
     st_u(a_dsh, rowi(dy, D.x, dx), pk);
+#endif
 }

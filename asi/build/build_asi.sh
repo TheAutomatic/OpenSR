@@ -148,17 +148,45 @@ if [[ -f "$out/test_stage_b.o" ]]; then
 fi
 
 echo "[4/4] Compiling SPIR-V shaders & staging self-contained package..."
-python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders" --jobs "$jobs"
-if [[ "${OPENSR_BUILD_GFX11:-0}" == "1" ]]; then
-    python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx11" --gfx11 --jobs "$jobs"
-fi
+python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders" --jobs "$jobs" --prune
+mkdir -p -- "$stage/opensr-amd/shaders/aco"
 cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders/aco/aco.txt"
+if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
+    python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx11" --gfx11 --jobs "$jobs" --prune
+    mkdir -p -- "$stage/opensr-amd/shaders-gfx11/aco"
+    cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"
+fi
 python3 asi/build/make_lang.py "$stage/opensr-amd/lang/English.txt" asi/src/osr_opti_plugin.cpp
 cp -- asi/lang/zh-CN.txt asi/lang/pt-BR.txt "$stage/opensr-amd/lang/"
 cp -- LICENSE "$stage/opensr-amd/OpenSR_LICENSE.txt"
 cp -- NOTICE "$stage/opensr-amd/OpenSR_NOTICE.txt"
 cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
 cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
+
+# Post-stage completeness checks for RDNA4 + RDNA3 (rdna3_dir() contract: shaders-gfx11/ + rdna3.txt)
+for req in \
+    "$stage/opensr-amd/shaders/osr_pack.spv" \
+    "$stage/opensr-amd/shaders/osr_scheck_tv.spv" \
+    "$stage/opensr-amd/shaders/rrl_post3_b0x_tv.spv" \
+    "$stage/opensr-amd/shaders/aco/aco.txt"; do
+    if [[ ! -s "$req" ]]; then
+        echo "FATAL: missing required RDNA4 staged asset: $req" >&2
+        exit 1
+    fi
+done
+if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
+    for req in \
+        "$stage/opensr-amd/shaders-gfx11/rdna3.txt" \
+        "$stage/opensr-amd/shaders-gfx11/osr_pack.spv" \
+        "$stage/opensr-amd/shaders-gfx11/osr_scheck_tv.spv" \
+        "$stage/opensr-amd/shaders-gfx11/rrl_post3_b0x_tv.spv" \
+        "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"; do
+        if [[ ! -s "$req" ]]; then
+            echo "FATAL: missing required RDNA3 staged asset: $req" >&2
+            exit 1
+        fi
+    done
+fi
 
 asi_bin="$stage/OptiScaler/plugins/opensr-amd.asi"
 imports=$("$objdump" -p "$asi_bin" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')

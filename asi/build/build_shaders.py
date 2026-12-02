@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compiles all OpenSR SPIR-V kernels (exact parity with runtime/CMakeLists.txt) in parallel.
-Usage: build_shaders.py <glslangValidator> <repo_root> <out_dir> [--gfx11] [--jobs N]
+Usage: build_shaders.py <glslangValidator> <repo_root> <out_dir> [--gfx11] [--jobs N] [--prune]
 """
 import argparse
 import os
@@ -62,6 +62,7 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool):
         spv(f"hl_output{v}_v", gpu_sh / "hl_output.comp", *defs)
 
     spv("osr_vcheck_v", rt_sh / "osr_vcheck_v.comp")
+    spv("osr_scheck_tv", rt_sh / "osr_scheck_tv.comp")
     spv("k_expo", gpu_sh / "k_expo.comp")
     spv("osr_ingest", rt_sh / "osr_ingest.comp")
     spv("osr_pack", rt_sh / "osr_pack.comp")
@@ -177,6 +178,9 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool):
     spv("rrl_feat_f8_b0x", gpu_sh / "rrl_feat.comp", "RRL_BL_MODEL=0", "FAST=1", "FEAT_E8=1", "RRL_FP8=1")
     spv("rrl_feat_f8x_v", gpu_sh / "rrl_feat.comp", "VIEWS=1", "VIN=1", "FAST=1", "FEAT_E8=1", "RRL_FP8=1")
     spv("rrl_feat_f8_b0x_v", gpu_sh / "rrl_feat.comp", "VIEWS=1", "VIN=1", "RRL_BL_MODEL=0", "FAST=1", "FEAT_E8=1", "RRL_FP8=1")
+    # T2-b: Texture2D + HW linear sampler variants (fast history filter _b0 only; *_tv with VIN=1, *_tbv omitting VIN)
+    spv("rrl_feat_f8_b0x_tv", gpu_sh / "rrl_feat.comp", "VIEWS=1", "VIN=1", "TEX_HIST=1", "RRL_BL_MODEL=0", "FAST=1", "FEAT_E8=1", "RRL_FP8=1")
+    spv("rrl_feat_f8_b0x_tbv", gpu_sh / "rrl_feat.comp", "VIEWS=1", "TEX_HIST=1", "RRL_BL_MODEL=0", "FAST=1", "FEAT_E8=1", "RRL_FP8=1")
     spv("rrl_down_ldr", gpu_sh / "rrl_down.comp", "RRL_LDR=1")
 
     for l in ("", "_ldr"):
@@ -196,6 +200,12 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool):
         spv(f"rrl_feat{l}_b0x_v", gpu_sh / "rrl_feat.comp", *ld, "VIEWS=1", "VIN=1", "RRL_BL_MODEL=0", "FAST=1")
         spv(f"rrl_post4{l}_b0_v", gpu_sh / "rrl_post.comp", "TAPS=4", *ld, "VIEWS=1", "VIN=1", "RRL_BL_MODEL=0")
         spv(f"rrl_post3{l}_b0_v", gpu_sh / "rrl_post.comp", "TAPS=3", *ld, "VIEWS=1", "VIN=1", "RRL_BL_MODEL=0")
+        for msfx, mvin in (("_tv", ["VIN=1"]), ("_tbv", [])):
+            spv(f"rrl_feat{l}_b0{msfx}", gpu_sh / "rrl_feat.comp", *ld, "VIEWS=1", *mvin, "TEX_HIST=1", "RRL_BL_MODEL=0")
+            spv(f"rrl_feat{l}_b0x{msfx}", gpu_sh / "rrl_feat.comp", *ld, "VIEWS=1", *mvin, "TEX_HIST=1", "RRL_BL_MODEL=0", "FAST=1")
+            for t in (3, 4):
+                spv(f"rrl_post{t}{l}_b0{msfx}", gpu_sh / "rrl_post.comp", f"TAPS={t}", *ld, "VIEWS=1", *mvin, "TEX_HIST=1", "RRL_BL_MODEL=0")
+                spv(f"rrl_post{t}{l}_b0x{msfx}", gpu_sh / "rrl_post.comp", f"TAPS={t}", *ld, "VIEWS=1", *mvin, "TEX_HIST=1", "RRL_BL_MODEL=0", "FAST=1")
         for t in (3, 4):
             spv(f"rrl_post{t}{l}x", gpu_sh / "rrl_post.comp", f"TAPS={t}", *ld, "FAST=1")
             spv(f"rrl_post{t}{l}x_v", gpu_sh / "rrl_post.comp", f"TAPS={t}", *ld, "VIEWS=1", "VIN=1", "FAST=1")
@@ -237,6 +247,7 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--gfx11", action="store_true")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    ap.add_argument("--prune", action="store_true", help="Remove stale .spv files in out_dir not in current spec")
     args = ap.parse_args()
 
     root = Path(args.repo_root).resolve()
@@ -248,6 +259,13 @@ def main():
     inc_mtime = max((p.stat().st_mtime for p in inc_dir.glob("*.glsl")), default=0.0)
 
     specs = collect_specs(gpu_sh, rt_sh, args.gfx11)
+    pruned = 0
+    if args.prune:
+        expected = {f"{name}.spv" for name, _, _ in specs}
+        for stale in out_dir.glob("*.spv"):
+            if stale.name not in expected:
+                stale.unlink()
+                pruned += 1
     to_build = []
     for name, src, defs in specs:
         out = out_dir / f"{name}.spv"
@@ -284,7 +302,8 @@ def main():
         (out_dir / "rdna3.txt").write_text("kernels built for RDNA3 (RX 7000) and RDNA 3.5\n", encoding="utf-8")
 
     tag = "gfx11" if args.gfx11 else "rdna4"
-    print(f"[{tag}] {len(specs)} SPIR-V shaders ready ({len(to_build)} compiled, {len(specs) - len(to_build)} up-to-date) -> {out_dir}")
+    prune_note = f", {pruned} stale pruned" if pruned else ""
+    print(f"[{tag}] {len(specs)} SPIR-V shaders ready ({len(to_build)} compiled, {len(specs) - len(to_build)} up-to-date{prune_note}) -> {out_dir}")
     return 0
 
 

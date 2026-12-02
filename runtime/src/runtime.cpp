@@ -149,6 +149,13 @@ fs::path rdna3_dir(const fs::path& d) {
 
 namespace osr {
 
+bool env_flag_on(const char* name) {
+    if (!name || !name[0]) return false;
+    char buf[8] = {};
+    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
+    return n > 0 && !(n == 1 && buf[0] == '0');
+}
+
 namespace embed {
 std::filesystem::path root;
 std::filesystem::path data_dir;
@@ -232,15 +239,18 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     rgba16f_uav_ok = probe_typed_uav_store(dev, DXGI_FORMAT_R16G16B16A16_FLOAT);
     rgb9e5_uav_ok = probe_typed_uav_store(dev, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
     if (model->views(flags)) {   // inputs and output through views of the game's textures, the copies as the reserve
-        std::string why;
-        if (const char* ev = getenv("OSR_DIRECT"); ev && !strcmp(ev, "0")) why = "turned off (OSR_DIRECT=0)";
-        else if (gpu->init_views(why)) {
+        std::string why, swhy;
+        if (const char* ev = getenv("OSR_DIRECT"); ev && !strcmp(ev, "0")) {
+            why = "turned off (OSR_DIRECT=0)";
+            swhy = why;
+        } else if (gpu->init_views(why)) {
             // Indexed strictly by adapter LUID; invalidated on device recreation or driver/shader identity change.
             struct ViewCacheEntry {
                 uint64_t dev_token = 0;
                 std::wstring driver_cache;
                 std::wstring spv_dir;
                 std::string verdict;
+                std::string sampler_verdict;
             };
             static std::mutex vm;
             static std::map<uint64_t, ViewCacheEntry> verdicts;
@@ -253,18 +263,23 @@ void OsrContext::create(const OsrCreateInfo& ci) {
             if (dev_tok != 0 && it != verdicts.end() && it->second.dev_token == dev_tok &&
                 it->second.driver_cache == drv_key && it->second.spv_dir == spv_key) {
                 why = it->second.verdict;
+                swhy = it->second.sampler_verdict;
             } else {
                 why = check_views();
-                if (dev_tok != 0) verdicts[key] = ViewCacheEntry{dev_tok, drv_key, spv_key, why};
+                swhy = why.empty() ? check_sampler_views() : why;
+                if (dev_tok != 0) verdicts[key] = ViewCacheEntry{dev_tok, drv_key, spv_key, why, swhy};
                 else verdicts.erase(key);
             }
+        } else {
+            swhy = why;
         }
         views_ok = why.empty();
+        tex_hist_ok = views_ok && swhy.empty();
         if (views_ok)
-            log("%s (check passed, typed UAV: RGBA16F=%d R9G9B9E5=%d)",
+            log("%s (check passed, typed UAV: RGBA16F=%d R9G9B9E5=%d, hw_sampler=%s)",
                 model->views_in(flags) ? "views: colour / depth / motion read from the game's textures, output stored into it"
                                        : "views: output stored into the game's texture",
-                int(rgba16f_uav_ok), int(rgb9e5_uav_ok));
+                int(rgba16f_uav_ok), int(rgb9e5_uav_ok), tex_hist_ok ? "ok" : swhy.c_str());
         else log("views: copies (%s)", why.c_str());
     }
     model->create(*this, ci.dlss_path);
@@ -424,6 +439,201 @@ std::string OsrContext::check_views() {
     }
     gpu->destroy(got);
     for (auto* r : own) r->Release();   // the own queue is idle
+    return why;
+}
+
+// T2-a create-time probe of the Texture2D + hardware immutable linear sampler path (osr_scheck_tv.comp):
+// verifies sub-pixel textureLod() bilinear interpolation AND typed UAV imageStore() on RGBA16F, R10G10B10A2_UNORM,
+// and R16G16_FLOAT (slots SRV 3..5, UAV 17..19). Returns empty string on pass, or a diagnostic reason on fallback.
+std::string OsrContext::check_sampler_views() {
+    constexpr UINT W = 8, H = 4, N = W * H;
+    ID3D12Device* dev = gpu->d3d();
+    if (!rgba16f_uav_ok || !probe_typed_uav_store(dev, DXGI_FORMAT_R10G10B10A2_UNORM) ||
+        !probe_typed_uav_store(dev, DXGI_FORMAT_R16G16_FLOAT))
+        return "typed UAV store unsupported for RGBA16F/R10G10B10A2/RG16F";
+
+    auto f2h = [](float f) -> uint16_t {
+        uint32_t x;
+        memcpy(&x, &f, 4);
+        const uint32_t s = (x >> 16) & 0x8000u;
+        const int e = int((x >> 23) & 0xffu) - 127 + 15;
+        const uint32_t m = x & 0x7fffffu;
+        if (e <= 0) return uint16_t(s);
+        if (e >= 31) return uint16_t(s | 0x7c00u);
+        return uint16_t(s | (uint32_t(e) << 10) | ((m + 0x1000u) >> 13));
+    };
+    auto h2f = osr::half_to_float;
+
+    std::vector<uint16_t> ih_in(N * 4), mv_in(N * 2);
+    std::vector<uint32_t> dsh_in(N);
+    std::vector<float> ih_f(N * 4), dsh_f(N * 4), mv_f(N * 2);
+    for (UINT y = 0; y < H; ++y) {
+        for (UINT x = 0; x < W; ++x) {
+            const UINT i = y * W + x;
+            const float r = -0.5f + 0.25f * float(x) + 0.125f * float(y);
+            const float g = 0.1f + 0.15f * float(x) - 0.2f * float(y);
+            const float b = 0.05f * float(x * y) + 0.2f;
+            ih_in[i * 4 + 0] = f2h(r), ih_in[i * 4 + 1] = f2h(g), ih_in[i * 4 + 2] = f2h(b), ih_in[i * 4 + 3] = f2h(0.0f);
+            for (int c = 0; c < 4; ++c) ih_f[i * 4 + c] = h2f(ih_in[i * 4 + c]);
+
+            const uint32_t dr = std::min(1023u, 64u + x * 120u + y * 20u);
+            const uint32_t dg = std::min(1023u, 900u - x * 90u + y * 30u);
+            const uint32_t db = std::min(1023u, 100u + x * 40u + y * 180u);
+            dsh_in[i] = dr | (dg << 10) | (db << 20);
+            dsh_f[i * 4 + 0] = float(dr) / 1023.0f;
+            dsh_f[i * 4 + 1] = float(dg) / 1023.0f;
+            dsh_f[i * 4 + 2] = float(db) / 1023.0f;
+            dsh_f[i * 4 + 3] = 0.0f;
+
+            const float mx = -3.0f + 0.75f * float(x) + 0.25f * float(y);
+            const float my = 2.5f - 0.5f * float(x) - 0.75f * float(y);
+            mv_in[i * 2 + 0] = f2h(mx), mv_in[i * 2 + 1] = f2h(my);
+            mv_f[i * 2 + 0] = h2f(mv_in[i * 2 + 0]), mv_f[i * 2 + 1] = h2f(mv_in[i * 2 + 1]);
+        }
+    }
+
+    const DXGI_FORMAT fm[3] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_FLOAT};
+    const UINT bpp_t[3] = {8, 4, 4};
+    std::vector<ID3D12Resource*> own;
+    Buffer got;
+    std::string why;
+    try {
+        auto mk_tex = [&](DXGI_FORMAT f, bool uav_fl) {
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                  uav_fl ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+            ID3D12Resource* r = nullptr;
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
+                                                    uav_fl ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&r))))
+                throw std::runtime_error("scheck texture");
+            own.push_back(r);
+            return r;
+        };
+        auto mk_buf = [&](uint64_t sz, D3D12_HEAP_TYPE h, D3D12_RESOURCE_STATES st) {
+            D3D12_HEAP_PROPERTIES hp{h};
+            D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER, 0, sz, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+            ID3D12Resource* r = nullptr;
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r))))
+                throw std::runtime_error("scheck buffer");
+            own.push_back(r);
+            return r;
+        };
+        ID3D12Resource* src_t[3] = {mk_tex(fm[0], false), mk_tex(fm[1], false), mk_tex(fm[2], false)};
+        ID3D12Resource* dst_t[3] = {mk_tex(fm[0], true), mk_tex(fm[1], true), mk_tex(fm[2], true)};
+        ID3D12Resource* up = mk_buf(256 * H * 3, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        ID3D12Resource* rb = mk_buf(256 * H * 3, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        got = gpu->create(uint64_t(N) * 10 * sizeof(float));
+
+        uint8_t* mp = nullptr;
+        if (FAILED(up->Map(0, nullptr, reinterpret_cast<void**>(&mp)))) throw std::runtime_error("scheck up map");
+        const void* src_p[3] = {ih_in.data(), dsh_in.data(), mv_in.data()};
+        for (int i = 0; i < 3; ++i)
+            for (UINT y = 0; y < H; ++y)
+                memcpy(mp + 256 * H * i + y * 256, static_cast<const uint8_t*>(src_p[i]) + y * W * bpp_t[i], W * bpp_t[i]);
+        up->Unmap(0, nullptr);
+
+        K("osr_scheck_tv");   // load/compile outside own list lock
+        gpu->begin_own();
+        ID3D12GraphicsCommandList* l = gpu->list();
+        for (int i = 0; i < 3; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION to{src_t[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            D3D12_TEXTURE_COPY_LOCATION from{up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            from.PlacedFootprint = {UINT64(256 * H * i), {fm[i], W, H, 1, 256}};
+            l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        D3D12_RESOURCE_BARRIER bar[3];
+        for (int i = 0; i < 3; ++i) {
+            bar[i] = {D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+            bar[i].Transition = {src_t[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            gpu->srv(src_t[i], uint32_t(3 + i), fm[i]);
+            gpu->uav(dst_t[i], uint32_t(kViewSrvs + 1 + i), fm[i]);
+        }
+        l->ResourceBarrier(3, bar);
+        run("osr_scheck_tv", 1, 1, PC().a(got).i(int(W)).i(int(H)));
+        gpu->barrier();
+        for (int i = 0; i < 3; ++i) {
+            bar[i].Transition = {dst_t[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                 D3D12_RESOURCE_STATE_COPY_SOURCE};
+        }
+        l->ResourceBarrier(3, bar);
+        for (int i = 0; i < 3; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION to{rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            to.PlacedFootprint = {UINT64(256 * H * i), {fm[i], W, H, 1, 256}};
+            D3D12_TEXTURE_COPY_LOCATION from{dst_t[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        gpu->submit_own();
+
+        std::vector<float> g(N * 10);
+        gpu->download(got, g.data(), N * 10 * sizeof(float));
+        if (FAILED(rb->Map(0, nullptr, reinterpret_cast<void**>(&mp)))) throw std::runtime_error("scheck rb map");
+
+        auto bilerp = [&](const std::vector<float>& arr, int stride, int ch, UINT qx, UINT qy) -> float {
+            // uv = (q + (0.75, 1.25)) / (W, H) -> texel coord p = uv * (W, H) - 0.5 = (qx + 0.25, qy + 0.75)
+            const float px = float(qx) + 0.25f, py = float(qy) + 0.75f;
+            const int x0 = std::clamp(int(std::floor(px)), 0, int(W) - 1);
+            const int y0 = std::clamp(int(std::floor(py)), 0, int(H) - 1);
+            const int x1 = std::clamp(x0 + 1, 0, int(W) - 1);
+            const int y1 = std::clamp(y0 + 1, 0, int(H) - 1);
+            const float fx = px - std::floor(px), fy = py - std::floor(py);
+            const float v00 = arr[(y0 * W + x0) * stride + ch];
+            const float v10 = arr[(y0 * W + x1) * stride + ch];
+            const float v01 = arr[(y1 * W + x0) * stride + ch];
+            const float v11 = arr[(y1 * W + x1) * stride + ch];
+            return (v00 * (1.0f - fx) + v10 * fx) * (1.0f - fy) + (v01 * (1.0f - fx) + v11 * fx) * fy;
+        };
+
+        float max_s_err = 0.0f, max_u_err = 0.0f;
+        for (UINT y = 0; y < H && why.empty(); ++y) {
+            for (UINT x = 0; x < W && why.empty(); ++x) {
+                const UINT i = y * W + x;
+                for (int c = 0; c < 4 && why.empty(); ++c) {
+                    if (!accum_finite_abs_err(max_s_err, g[i * 10 + c], bilerp(ih_f, 4, c, x, y)) ||
+                        !accum_finite_abs_err(max_s_err, g[i * 10 + 4 + c], bilerp(dsh_f, 4, c, x, y))) {
+                        why = "HW linear sampler returned non-finite value";
+                    }
+                }
+                for (int c = 0; c < 2 && why.empty(); ++c) {
+                    if (!accum_finite_abs_err(max_s_err, g[i * 10 + 8 + c], bilerp(mv_f, 2, c, x, y))) {
+                        why = "HW linear sampler returned non-finite value";
+                    }
+                }
+                if (!why.empty()) break;
+                // Verify UAV stores round-trip (reject any non-finite readback value immediately)
+                uint16_t u_ih[4];
+                memcpy(u_ih, mp + 0 * 256 * H + y * 256 + x * 8, 8);
+                for (int c = 0; c < 4 && why.empty(); ++c) {
+                    if (!accum_finite_abs_err(max_u_err, h2f(u_ih[c]), g[i * 10 + c]))
+                        why = "Texture2D typed UAV readback returned non-finite value";
+                }
+                uint32_t u_dsh = 0;
+                memcpy(&u_dsh, mp + 1 * 256 * H + y * 256 + x * 4, 4);
+                for (int c = 0; c < 3 && why.empty(); ++c) {
+                    if (!accum_finite_abs_err(max_u_err, float((u_dsh >> (10 * c)) & 1023u) / 1023.0f, g[i * 10 + 4 + c]))
+                        why = "Texture2D typed UAV readback returned non-finite value";
+                }
+                uint16_t u_mv[2];
+                memcpy(u_mv, mp + 2 * 256 * H + y * 256 + x * 4, 4);
+                for (int c = 0; c < 2 && why.empty(); ++c) {
+                    if (!accum_finite_abs_err(max_u_err, h2f(u_mv[c]), g[i * 10 + 8 + c]))
+                        why = "Texture2D typed UAV readback returned non-finite value";
+                }
+            }
+        }
+        rb->Unmap(0, nullptr);
+        if (why.empty()) {
+            if (!std::isfinite(max_s_err) || max_s_err > 1e-3f)
+                why = "HW linear sampler error " + std::to_string(max_s_err) + " > 1e-3";
+            else if (!std::isfinite(max_u_err) || max_u_err > 2.5e-3f)
+                why = "Texture2D typed UAV store error " + std::to_string(max_u_err) + " > 2.5e-3";
+        }
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    gpu->destroy(got);
+    for (auto* r : own) r->Release();
     return why;
 }
 

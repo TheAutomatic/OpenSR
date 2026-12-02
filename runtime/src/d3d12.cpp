@@ -712,6 +712,61 @@ void D3dGpu::destroy(Buffer& b) {
     b = Buffer{};
 }
 
+Tex2D D3dGpu::create_tex2d(uint32_t w, uint32_t h, uint32_t dxgi_format) {
+    Tex2D t{};
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT(dxgi_format);
+    rd.SampleDesc = {1, 0};
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource* r = nullptr;
+    check(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)),
+          "CreateCommittedResource(Tex2D)");
+    t.res = r;
+    t.w = w;
+    t.h = h;
+    t.fmt = dxgi_format;
+    t.state = D3D12_RESOURCE_STATE_COMMON;
+    return t;
+}
+
+void D3dGpu::destroy(Tex2D& t) {
+    bury(static_cast<ID3D12Resource*>(t.res));
+    t = Tex2D{};
+}
+
+void D3dGpu::transition_batch(Tex2D* const* texs, const uint32_t* want_states, uint32_t count) {
+    if (!cl_ || !count) return;
+    if (dirty_) barrier();
+    D3D12_RESOURCE_BARRIER bars[16];
+    uint32_t nbars = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        Tex2D* t = texs[i];
+        if (!t || !t->res || t->state == want_states[i]) continue;
+        auto* r = static_cast<ID3D12Resource*>(t->res);
+        // Clear pending read/write bits from AccessTracker: the TRANSITION barrier already synchronizes this resource.
+        for (uint32_t j = 0; j < ntracked_; ++j) {
+            if (tracked_[j].res == r) {
+                tracked_[j] = tracked_[--ntracked_];
+                break;
+            }
+        }
+        if (nbars >= 16) {
+            cl_->ResourceBarrier(nbars, bars);
+            nbars = 0;
+        }
+        bars[nbars++] = transition(r, D3D12_RESOURCE_STATES(t->state), D3D12_RESOURCE_STATES(want_states[i]));
+        t->state = want_states[i];
+    }
+    if (nbars > 0) cl_->ResourceBarrier(nbars, bars);
+}
+
 void D3dGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t off) {
     upload_batch({UploadItem{b, src, size, off}});
 }
@@ -908,7 +963,7 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
     std::string note;
     if (rs_pso_ < 0) {   // the first kernel of the device decides for all (OSR_ELF_ONLY: the plain ELF call, tests and A/B)
         rs_pso_ = 0;
-        const std::string why = getenv("OSR_ELF_ONLY") ? "OSR_ELF_ONLY" : rs_check(osr::u8::text(sp.parent_path() / L"osr_pack.spv"));
+        const std::string why = env_flag_on("OSR_ELF_ONLY") ? "OSR_ELF_ONLY" : rs_check(osr::u8::text(sp.parent_path() / L"osr_pack.spv"));
         rs_pso_ = why.empty();
         if (!why.empty()) note = "PSOs without root signature (" + why + ")";
     }

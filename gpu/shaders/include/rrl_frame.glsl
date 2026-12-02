@@ -68,13 +68,26 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlFrame {
     ivec2 dorg;          // 332
     ivec2 morg;          // 340
 };                       // 348 bytes
-#ifdef VIEWS   // the *_v variants (D3D12): set 0 = views 0..2 colour / depth / motion, binding 1 = the output UAV
+#ifdef VIEWS   // the *_v / *_tv / *_tbv variants (D3D12): set 0 = views 0..2 game inputs, 3..7 internal Tex2D history
 #extension GL_EXT_samplerless_texture_functions : require
 layout(set = 0, binding = 0) uniform texture2D rrl_views[16];
+#if defined(TEX_HIST) && TEX_HIST != 0
+layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[8];
+layout(set = 0, binding = 2) uniform sampler rrl_lin_clamp;
+#else
 layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[2];
+#endif
 #endif
 
 #ifndef RRL_FRAME_NO_PUSH        // kernels with push constants of their own read the block through an address they get
 layout(push_constant, scalar) uniform RrlPush { uint64_t frame; } rrl_push;
 #define RRL_F RrlFrame(rrl_push.frame)
+#if defined(TEX_HIST) && TEX_HIST != 0
+// Zero-conflict extension block after RrlDownX (352..360) and RrlPostX (360..376) inside the 512B frame slot.
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlTexX {
+    vec2 inv_max_render;   // frame + 376 (8 bytes: 376..384): 1 / max_render for DRS sub-rect UV clamp
+    vec2 inv_internal;     // frame + 384 (8 bytes: 384..392): 1 / internal for 5-tap HW Catmull-Rom
+};
+#define RTX RrlTexX(rrl_push.frame + 376ul)
+#endif
 #endif
