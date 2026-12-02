@@ -1,174 +1,102 @@
-# OpenSR
+# OpenSR-ASI (`opensr-amd.asi`)
 
-English | [Português (Brasil)](README.pt-BR.md) | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [Português (Brasil)](README.pt-BR.md)
 
-OpenSR runs NVIDIA's DLSS Super Resolution networks (presets K, L and M) on AMD Radeon RX 9000 cards (RDNA4), with
-kernels written from scratch. It is the Super Resolution runtime of the OpenNR project: when a game asks for DLSS
-Super Resolution, OptiScaler hands the frame to OpenSR. RX 7000 cards and RDNA3 / RDNA 3.5 graphics are experimental.
+> [!IMPORTANT]
+> **Source-Available · Completely Free · No Resale or Stripped Attribution**: Original works, modifications, the standalone ASI plugin (`opensr-amd.asi`), packaging tools, and compiled release binaries by `TheAutomatic` in this repository are licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)** for personal, noncommercial use only—commercial resale, paid bundles/groups/downloads, and paid installation/tuning services are strictly prohibited. **Noncommercial forks and derivative works must comply with [NOTICE](NOTICE)**: you may credit your own modifications, but MUST preserve attribution for the original author (`TheAutomatic`), all upstream authors (including [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR), [TheAutomatic/OpenRR-ASI](https://github.com/TheAutomatic/OpenRR-ASI), and [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)), the official repository URL (`https://github.com/TheAutomatic/OpenSR`), and all `Required Notice:` lines; stripping attribution or altering binary metadata/version numbers to claim original authorship is prohibited. If you paid for this software, request a refund immediately! See [License](#license).
 
-**Status:** 0.1.0, released on 2026-11-30.
+This repository (`https://github.com/TheAutomatic/OpenSR`, **`asi-plugin`** branch) is a **standalone pure-ASI plugin fork** of [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR) targeting **official, unmodified [OptiScaler](https://github.com/optiscaler/OptiScaler) v0.10 nightly** (`opensr-amd.asi`, with no external `OpenSrRuntime.dll`). It runs NVIDIA DLSS Super Resolution networks (Presets K, L, and M) on AMD Radeon RX 9000 series (RDNA4) and, experimentally, RX 7000 / RDNA3 / RDNA3.5 GPUs in D3D12 games.
 
-Copyright (c) 2026 OpenNR. License: GPL-3.0-or-later (see [License](#license)).
+For background on OpenSR's upstream clean-room kernels, network architecture, and original benchmark methodology, see [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR).
 
-Discord: <https://discord.gg/wYhvS3JSHM> · Ko-fi: <https://ko-fi.com/T6T213OVFE>
+## What This Fork Implements
+
+- **Single self-contained `opensr-amd.asi` plugin**: Statically compiles the OpenSR runtime into a single MinGW-w64 `.asi` binary with zero external `OpenSrRuntime.dll` dependency and 20 lazy-resolved Vulkan entry points. Registers natively via OptiScaler Plugin API v3 (`OptiPluginInit` -> `RegisterProvider("OpenSR", OptiProvider_Dlss)` + `PLUGINS -> OpenSR` tab), stores settings cleanly via host `[Plugin.opensr-amd]` in `OptiScaler.ini`, and removes legacy MinHook NGX interception and the standalone sidebar overlay.
+- **P0/P1 lifecycle & platform hardening**: UTF-8 wide Win32 path handling (`CP_UTF8` -> `WCHAR`), `create_carrier_root_signature()`, `D3DKMTQueryAdapterInfo` anti-spoofing real-LUID AMD detection, real `ID3D12Fence`-backed GPU retirement proof with exit-state guards (no detached sleep teardown), PE/ELF bounds validation, and dual-architecture staging for both RDNA4 (`opensr-amd/shaders/`, 223 SPIR-V kernels) and RDNA3/3.5 (`opensr-amd/shaders-gfx11/`, 172 SPIR-V kernels + `rdna3.txt`).
+- **`R9G9B9E5_SHAREDEXP` (DXGI 67) & Tier 1 cache optimizations**: Zero-copy SRV direct read + hardware typed UAV direct write with bit-exact software `osr_ingest`/`pack_rgb9e5` fallback across Presets K, L, and M (including odd dimensions, HDR, and multi-mip subresource guards); zero-allocation `ModelRrl::evaluate()` hot path, `(content SHA-256 + preset + device instance)` `SharedWeights` isolation, LUID + device/compiler-identity `tlay_probe()` cache invalidation, and single-batch coalesced weight uploads.
+- **RDNA4 Preset M / L performance optimizations**: Wave64 `post`/`down` shaders, `MFUSE=2` `stage_xf2` weight sharing, lossless `HEADM` even/odd deduplication, per-resource `AccessTracker` barrier coalescing, PAL ELF swizzled `Texture2D` + hardware 5-tap `textureLod` history sampling, and `rrl_down` 6B/texel LDS packing. Measured on RX 9070 XT (`nvngx_dlss.dll 310.9.1.0`): **4K Perf M `-12.2%`**, **4K UPerf M `-16.8%`**, **4K Perf L `-9.0%`**, while `HistoryFilter=1` remains bit-exact (`999.00 dB`) at **`-6.7%`** (see [docs/opensr-m-perf-optimization-plan.md](docs/opensr-m-perf-optimization-plan.md)).
+- **OpenRR-aligned zero-hook multi-language UI**: Ships `English`, `简体中文` (`zh-CN`), `日本語` (`ja`), `한국어` (`ko`), and `Português (Brasil)` (`pt-BR`) with Windows UI auto-detection, safe English fallback when OptiScaler lacks a CJK font, and a one-click **`Configure CJK Font in OptiScaler.ini`** button in `PLUGINS -> OpenSR`.
 
 ## Requirements
 
-- **Card**: an RX 9000 card (RDNA4). RX 7000 cards and RDNA3 / RDNA 3.5 graphics are experimental, with a kernel set of
-  their own (`opensr-gfx11\`); they gave correct images on four machines (two RX 7900 XTX, an RX 7800 XT and a Radeon
-  8060S). RX 6000 and older cards are not supported.
-- **Driver**: a current AMD Adrenalin driver. No minimum version is set yet.
-- **Game**: a D3D12 game with DLSS Super Resolution.
-- **NVIDIA's file**: `nvngx_dlss.dll` 310.5.3 or newer, for K, L and M (310.2.1 and 310.3.0 have K only; 310.1 and
-  2.x are refused). OpenSR reads the network weights from this file on the player's PC when the game starts. Most recent
-  games ship it. This project does not ship any NVIDIA file. Several builds of the same version exist; OpenSR checks the
-  weights by their content, so any of them works.
+- **OptiScaler**: Official **OptiScaler v0.10 nightly** supporting Plugin API v3 (`RegisterProvider` / `RegisterTab`, verified against `v10.0.0-pre1_20261129_5685a918`).
+- **GPU**: AMD Radeon RX 9000 series (RDNA4). RX 7000 / RDNA3 / RDNA3.5 GPUs are experimentally supported via `opensr-amd/shaders-gfx11/`. RX 6000 and older are not supported.
+- **Driver**: Current AMD Adrenalin driver on Windows 64-bit.
+- **Game**: D3D12 game supporting DLSS Super Resolution.
+- **User-supplied `nvngx_dlss.dll`**: `310.5.3` or newer for Presets K, L, and M (`310.2.1` / `310.3.0` support K only; `310.1` and `2.x` are rejected). This repository and its release packages do **not** include any NVIDIA binaries or model weights.
 
-## Install and use
+## Install and Use
 
-### In the OpenNR OptiScaler
+1. Install official **OptiScaler v0.10 nightly** into your game's main executable directory (where `OptiScaler.dll` or its renamed proxy such as `dxgi.dll` lives).
+2. Extract the release package next to `OptiScaler.dll` / `dxgi.dll`:
+   ```text
+   <Game Directory>/
+   ├── dxgi.dll                  (OptiScaler v0.10 nightly)
+   ├── OptiScaler.ini
+   ├── OptiScaler/
+   │   └── plugins/
+   │       └── opensr-amd.asi    (OpenSR standalone plugin)
+   └── opensr-amd/               (required shaders, languages & legal notices)
+       ├── shaders/              (RDNA4 SPIR-V + aco.txt)
+       ├── shaders-gfx11/        (RDNA3 / RDNA3.5 SPIR-V + rdna3.txt)
+       ├── lang/                 (English, zh-CN, ja, ko, pt-BR + fonts/)
+       └── OpenSR_*.txt / *.md
+   ```
+3. In `OptiScaler.ini`, enable ASI plugins and select OpenSR as the DX12 upscaler:
+   ```ini
+   [Plugins]
+   LoadAsiPlugins=true
 
-OpenSR is built into the [OpenNR OptiScaler fork](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler). Put
-`OpenSrRuntime.dll` and the `opensr\` folder next to OptiScaler (RX 7000 also needs `opensr-gfx11\`), then in
-`OptiScaler.ini`:
+   [Upscalers]
+   Dx12Upscaler=OpenSR
+   ```
+4. **`nvngx_dlss.dll` lookup**: If the game already includes `nvngx_dlss.dll` 310.5.3+ (beside the game `.exe`, `OptiScaler.dll`, or inside engine plugin subfolders), OpenSR finds it automatically. If the game ships an older DLL (or none), place your legitimate copy of `nvngx_dlss.dll` 310.5.3+ at `opensr-amd/nvngx_dlss.dll`—this takes priority without overwriting original game files.
+5. Press **Insert** in game to open OptiScaler's menu -> **PLUGINS -> OpenSR** to configure Preset (`Auto` / `K` / `L` / `M`), `Fast Profile`, `RTX History Filter`, `Auto Exposure`, `Language`, and one-click CJK font setup.
 
-```
-[OpenSR]
-Enabled=true
-Preset=K
-```
+### Settings (`[Plugin.opensr-amd]` in `OptiScaler.ini`)
 
-OpenSR is also in the upscaler list of the Insert menu, with its own card for the options. OpenSR looks for
-`nvngx_dlss.dll` in `opensr\` first, then in the game. If it cannot run (card, DLL, a render size above the output, an
-error), the game gets FSR for the rest of the session.
-
-### As a plugin for the official OptiScaler
-
-`OpenSR.asi` works with the official OptiScaler (tested with 0.9.5). In our fork the plugin turns itself off, because
-OpenSR is already built in. File names may still change before the first release.
-
-1. Copy `plugins\OpenSR.asi` into OptiScaler's `plugins\` folder.
-2. Copy `opensr\` (and `opensr-gfx11\` for RX 7000) and `OpenSR.ini` next to OptiScaler.
-3. In `OptiScaler.ini`: `[Plugins] LoadAsiPlugins=true`. If the game starts with another working folder, give the full
-   path in `[Plugins] Path`.
-4. Turn on DLSS in the game. A notice "OpenSR / on: preset ..." shows in the top right corner.
-
-In game, the OpenSR sidebar opens and closes with OptiScaler's menu key (**Insert**), beside OptiScaler's menu, or alone
-with **Ctrl+F10**; **Esc** closes it. It holds the on / off switch, the options below and a status table, in English,
-Portuguese or Chinese (the Windows language by default). **Ctrl+F11** turns OpenSR on and off. The keys can be changed in
-`OpenSR.ini` (`[Overlay] MenuKey`, `[Overlay] PanelKey`, `[OpenSR] ToggleKey`).
-
-### Options
-
-| Option | Values | What it does |
+| Option | Values | Description |
 |---|---|---|
-| `Preset` | `K`, `L`, `M` (plugin: also `auto`) | K is the lightest; L and M are newer and heavier. `auto` uses the preset the game asks for when it is K, L or M, otherwise K |
-| `Fast` | `true` (default), `false` | L and M: simpler maths inside the network, faster with the same look |
-| `HistoryFilter` | `false` (default), `true` | L and M: the filter for the previous frames as NVIDIA's (slower) |
+| `Enabled` | `true` (default), `false` | Registers OpenSR as an OptiScaler DX12 DLSS provider (restart required when toggling) |
+| `Preset` | `auto` (default), `K`, `L`, `M` | `K` is lightest; `L` and `M` are RRLite presets (sharper, more GPU time); `auto` follows the game / OptiScaler hint |
+| `Fast` | `true` (default), `false` | Uses the faster RRLite kernel profile for Presets L / M (`false` = exact profile) |
+| `HistoryFilter` | `false` (default), `true` | `false` uses the faster hardware/fast history filter; `true` runs the measured RTX software history filter |
+| `AutoExposure` | `auto` (default), `true`, `false` | Controls DLSS auto-exposure (`auto` follows the game's `InitFlags`) |
+| `Language` | `auto` (default), `en`, `zh-CN`, `ja`, `ko`, `pt-BR` | UI language (`auto` follows Windows UI language) |
 
-## Performance and quality
+## Building (`asi-plugin`)
 
-GPU time per frame, RX 9070 XT, outside a game:
+Requires `x86_64-w64-mingw32-g++`, `python3`, and `glslangValidator` (e.g. Ubuntu / WSL):
 
-| | 1080p Quality | 1440p Quality | 1080p DLAA |
-|---|---|---|---|
-| K | 0.70 ms | 1.19 ms | 0.72 ms |
-| L | 1.86 ms | 2.15 ms | 3.73 ms |
-| M | 1.28 ms | 1.54 ms | 2.48 ms |
-
-In Cyberpunk 2077 at 1080p Quality on the same card (ray tracing off), the panel showed K 0.76 ms, L 1.75 ms, M 1.25 ms.
-
-RX 7000 and RDNA 3.5, outside a game (test kit 2.0 run by players, L and M with the fast profile):
-
-| | M 1080p Quality | M 1440p Quality | M 1080p DLAA | L 1080p Quality | L 1440p Quality | L 1080p DLAA |
-|---|---|---|---|---|---|---|
-| RX 7900 XTX (driver 32.0.32015.16001) | 2.34 ms | 4.13 ms | 4.68 ms | 3.46 ms | 6.23 ms | 7.22 ms |
-| RX 7900 XTX (driver 32.0.32015.7029) | 2.43 ms | 4.30 ms | 4.81 ms | 3.60 ms | 6.37 ms | 7.42 ms |
-| RX 7800 XT (driver 32.0.32015.7029) | 4.19 ms | 7.11 ms | 8.31 ms | 6.26 ms | 10.82 ms | 12.89 ms |
-| Radeon 8060S (driver 32.0.31032.1003) | 8.59 ms | 16.75 ms | 18.48 ms | 14.19 ms | 25.30 ms | 29.91 ms |
-
-That is 2 to 9% less than the previous RX 7000 build, measured in the same run on each machine. K at 1080p Quality, from
-an earlier kit: RX 7900 XTX 0.77-0.82 ms, RX 7800 XT 1.26-1.31 ms, Radeon 8060S 2.36 ms.
-
-On RX 7000 the L and M times are the limit of the card (no FP8, slower matrix instructions).
-
-Quality against NVIDIA's own output (captured on an RTX 50 series card), average PSNR over a sequence with history,
-default options:
-
-| | Quality | Balanced | Performance | DLAA |
-|---|---|---|---|---|
-| K | 65.50 dB | 64.88 dB | 62.80 dB | 66.46 dB |
-| L | 51.32 dB | 50.52 dB | 49.51 dB | 52.59 dB |
-| M | 49.94 dB | 48.84 dB | 47.64 dB | 51.74 dB |
-
-## How it works
-
-- The runtime reads the network weights from the player's `nvngx_dlss.dll` at startup. It finds them by the file's
-  sections and, when the layout differs, by the content of each tensor (SHA-256).
-- The kernels are our own GLSL compute shaders, compiled to SPIR-V. They run on the game's own D3D12 device and are
-  recorded into the game's command list.
-- The kernels read the game's colour, depth and motion textures directly when the format allows it (colour RGBA16F or
-  R11G11B10F; depth R32F, D32F, D32S8 or R16F; motion RG16F, RG32F or RGBA16F). Other formats (8- and 10-bit colour,
-  D24 or 16-bit depth) go through a conversion copy first. With motion in RGBA16F (Cyberpunk 2077 with ray tracing),
-  reading it directly saves 0.04 to 0.08 ms per frame at 1080p Quality on an RX 9070 XT.
-- On RX 9000, L and M use FP8 matrix instructions. Some kernels can use machine code built ahead of time by Mesa's ACO
-  compiler (list in `opensr\aco\aco.txt`); without it, the driver's compiler is used.
-
-### Clean room
-
-- The kernels, the weight loader and the runtime are our own work. No GPL port of DLSS was opened or used, and no
-  OptiScaler code is copied here.
-- What the networks do was worked out from NVIDIA's DLL and from captures of NVIDIA's runtime on NVIDIA hardware, and
-  the output is checked against those captures.
-- No NVIDIA binaries, weights or extracted kernels are in this repository or its packages.
-
-## Building
-
-Needs Visual Studio 2026 (MSVC), CMake 3.24 or newer and the Vulkan SDK (for `glslangValidator` and `dxc`).
-
-```
-cmake -S runtime -B out/rt/build -G "Visual Studio 18 2026" -A x64
-cmake --build out/rt/build --config Release
+```bash
+OPENSR_CLEAN_STAGE=1 bash asi/build/build_asi.sh
 ```
 
-`out\rt\build\stage\` then holds `OpenSrRuntime.dll`, `opensr\` and `plugins\OpenSR.asi`. The C interface is in
-`runtime\include\opensr_api.h`. The RX 7000 kernels come from a second build with `-DOSR_GFX11=ON`, which writes
-`stage\opensr-gfx11\`.
+The self-contained output is staged to `build/asi/stage/` (`OptiScaler/plugins/opensr-amd.asi`, `opensr-amd/shaders/`, `opensr-amd/shaders-gfx11/`, `opensr-amd/lang/`, and all legal notices), with detached debug symbols in `build/asi/opensr-amd.debug` and test suites (`test_opensr_units.exe`, `test_stage_b.exe`, `test_optiscaler_harness.exe`) in `build/asi/`.
 
-## Known limits
+## Known Limits
 
-- D3D12 only. Vulkan and D3D11 games are not supported.
-- OpenSR is not used when the render size is larger than the output.
-- With the plugin on the official OptiScaler, OptiScaler does not see the upscaling while OpenSR runs: output scaling,
-  RCAS sharpening, switching the upscaler in the menu and frame generation fed by the upscaler do not apply, and the
-  OptiScaler menu shows "Please select DLSS or XeSS...". Use the OpenSR sidebar instead.
-- Not tested: the plugin with OptiScaler 10, the plugin on RX 7000 in a game, most games besides Cyberpunk 2077.
+- Win64 D3D12 only (Vulkan and D3D11 are not supported).
+- OpenSR is not used when render resolution exceeds output resolution.
+- RDNA3 / RDNA3.5 (`shaders-gfx11/`) support is experimental and limited by hardware FP16 matrix throughput (no FP8).
 
-## Related projects
+## Related Projects
 
-- [OpenRR](https://github.com/OpenNeuralRendering/OpenRR): DLSS Ray Reconstruction on AMD.
-- [OpenFG](https://github.com/OpenNeuralRendering/OpenFG): DLSS Frame Generation on AMD.
-- [OpenNR OptiScaler fork](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler) and the
-  [OpenNR Installer](https://github.com/zmodelerlover/OpenNR-Installer/releases).
-
-## Credits
-
-- mochizuki0323 ([DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)): the ACO loader that `runtime\src\aco_pal.hpp`
-  is adapted from.
-- TheAutomatic (OpenRR-ASI): the plugin's sidebar is adapted from his
-  menu.
-- The players who ran the RX 7000 test kits.
+- [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR): Upstream OpenSR repository (Matheus Ferreira / OpenNR).
+- [TheAutomatic/OpenRR-ASI](https://github.com/TheAutomatic/OpenRR-ASI): Standalone OptiScaler ASI plugin fork for DLSS Ray Reconstruction on AMD.
+- [TheAutomatic/OpenFG](https://github.com/TheAutomatic/OpenFG): Standalone OptiScaler ASI plugin fork for DLSS Frame Generation on AMD.
+- [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD): PAL binary parser and ASI shell reference.
 
 ## License
 
-Copyright (c) 2026 OpenNR.
+### Free Distribution, Anti-Resale & Attribution Requirements
+This fork is **permanently free** for personal, educational, research, and other noncommercial uses. **Commercial resale, paid redistribution, paid bundles/downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!**
 
-OpenSR is free software under the GNU General Public License, version 3 or (at your option) any later version
-(GPL-3.0-or-later). The full text is in [`LICENSE`](LICENSE). Third-party parts keep their own licenses, listed in
-[`THIRD_PARTY.md`](THIRD_PARTY.md).
+Noncommercial forks, repackages, and derivative works **must comply with [NOTICE](NOTICE)**: you may credit your own modifications, but MUST preserve original author attribution (`TheAutomatic`), all upstream copyright notices, the official repository URL, and all `Required Notice:` lines intact. Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.
 
-mochizuki0323 and TheAutomatic may also use this code under the MIT License: see [`MIT-PERMISSION.md`](MIT-PERMISSION.md).
+### License Scope & Upstream Attributions
+- **[This repository (TheAutomatic/OpenSR, `asi-plugin`)](https://github.com/TheAutomatic/OpenSR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see [NOTICE](NOTICE)): OpenSR-ASI modifications, standalone ASI plugin (`opensr-amd.asi`), build/packaging tooling, and compiled release binaries.
+- **[Upstream OpenSR (OpenNeuralRendering/OpenSR)](https://github.com/OpenNeuralRendering/OpenSR)** — Copyright (c) 2026 OpenNR: used, modified, and sublicensed by `TheAutomatic` under MIT terms pursuant to the named permission grant in [`MIT-PERMISSION.md`](MIT-PERMISSION.md) (preserved unmodified). That named MIT grant applies solely to `TheAutomatic` and `mochizuki0323` and does not grant MIT or commercial rights to third parties from this repository; unmodified upstream OpenSR is distributed by upstream under `GPL-3.0-or-later`.
+- **Third-Party Components** (`mochizuki0323/DLSSNR-AMD`, OptiScaler Plugin SDK, MinHook 1.3.4 + HDE, Khronos Vulkan-Headers, Mesa RADV/ACO, Google Noto Sans CJK SC) retain their respective open-source licenses; see [NOTICE](NOTICE) and [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-Test builds handed out before this change were released under the MIT License and stay under it.
-
-NVIDIA, DLSS and the DLSS models are NVIDIA's. This project is not affiliated with NVIDIA or AMD.
+> This repository and its release archives contain **zero** proprietary NVIDIA binaries (such as `nvngx_dlss.dll`), extracted neural network weights, or OptiScaler binaries. NVIDIA, DLSS, and AMD Radeon are trademarks of their respective owners; this project is unofficial and unaffiliated with NVIDIA, AMD, or OptiScaler.
