@@ -5,9 +5,12 @@
 // with the push constants moved to root constants; buffers are reached by GPU virtual address, no descriptor heap.
 // Trimmed here: no image views, no sampler table, no indirect dispatch.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <span>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,6 +36,13 @@ struct Buffer {
     void* map = nullptr;   // upload buffers: persistently mapped
 };
 
+struct Tex2D {
+    void* res = nullptr;   // ID3D12Resource*
+    uint32_t w = 0, h = 0;
+    uint32_t fmt = 0;      // DXGI_FORMAT
+    uint32_t state = 0;    // current D3D12_RESOURCE_STATES (initial COMMON = 0)
+};
+
 struct Kernel {
     void* pso = nullptr;   // ID3D12PipelineState*
     std::string name;
@@ -49,6 +59,29 @@ constexpr uint32_t kViewSrvs = 16, kViews = kViewSrvs + 8;
 inline bool ends(const std::string& s, const char* e) { const size_t n = strlen(e); return s.size() > n && !s.compare(s.size() - n, n, e); }
 inline bool tex_kernel(const std::string& stem) { return ends(stem, "_tv") || ends(stem, "_tbv"); }
 inline bool views_kernel(const std::string& stem) { return ends(stem, "_v") || tex_kernel(stem); }
+
+// Unified boolean environment flag helper: unset, empty, or "0" -> false; any other non-empty value -> true.
+bool env_flag_on(const char* name);
+
+// Accumulate |got - ref| into max_err, returning false immediately on any non-finite value
+// (prevents std::max(max_err, NaN) from silently swallowing NaN).
+inline bool accum_finite_abs_err(float& max_err, float got, float ref) {
+    if (!std::isfinite(got) || !std::isfinite(ref)) return false;
+    const float err = std::abs(got - ref);
+    if (!std::isfinite(err)) return false;
+    if (err > max_err) max_err = err;
+    return true;
+}
+
+// Exact IEEE-754 binary16 -> binary32 decode (preserves subnormals, +/-Inf, and NaN).
+inline float half_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 31 ? (m ? std::numeric_limits<float>::quiet_NaN()
+                                 : std::numeric_limits<float>::infinity())
+                    : e     ? std::ldexp(float(m | 1024), e - 25)
+                            : std::ldexp(float(m), -24);
+    return (h & 0x8000u) ? -v : v;
+}
 
 // A Vulkan device on the same adapter that only compiles: SPIR-V -> the driver's pipeline ELF.
 class VkCompiler {
@@ -124,7 +157,7 @@ public:
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz);
     void barrier();
     bool stamp(uint32_t query);  // false when nothing is being recorded
-    bool read_stamps(uint32_t first, std::vector<uint64_t>& ts);
+    bool read_stamps(uint32_t first, std::span<uint64_t> ts);
     // the list's state is known (its Reset was seen) and it may be cut; throws when the cut is off for good
     bool can_cut(ID3D12GraphicsCommandList* cl, std::string& why);
     // ends the frame's recording and cuts cl here: its Vulkan commands run when the game executes the list
@@ -152,17 +185,23 @@ public:
     bool elf_cached(const std::string& spv_path, uint32_t subgroup) const;          // in the cache (no compile)
     VkCompiler& compiler();                                                         // the Vulkan device, made if missing
     ID3D12Device* d3d() const { return dev_; }
+    const std::wstring& cache_dir() const { return cache_; }
     uint64_t timestamp_frequency() const { return ts_freq_; }
     uint32_t cache_hits() const { return vx_ ? vx_->hits : hits_; }
     uint32_t cache_misses() const { return vx_ ? vx_->misses : misses_; }
+    uint32_t upload_submits() const { return upload_submits_; }
     // compute units of the adapter, 0 unknown: once per adapter in the process, kept in the ELF cache
     uint32_t compute_units();
 
     // recording into cl until unbind() (ring slot for uploads and timestamps)
     void bind(ID3D12GraphicsCommandList* cl, uint32_t slot);
     void unbind();
+    // Optional real GPU retirement fence (owned by the host/ASI queue tracker) so deferred resource releases
+    // in grave_ wait for actual GPU fence completion rather than a fixed bind count.
+    void set_retirement_fence(ID3D12Fence* fence, uint64_t submitted_val);
+    void reap_retired();
     ID3D12GraphicsCommandList* list() const { return cl_; }
-    bool read_stamps(uint32_t slot, std::vector<uint64_t>& ts);
+    bool read_stamps(uint32_t slot, std::span<uint64_t> ts);
     // a list of its own (create-time work, tests): begin_own(), recording, submit_own() waits
     void begin_own();
     void submit_own();
@@ -173,11 +212,23 @@ public:
     void move(const Buffer& t, uint32_t& state, uint32_t want);   // a texture to `want` in the bound list (state: where it is)
     Buffer create_upload(uint64_t size);   // CPU-written, read by the kernels through its address (parameter rings)
     void destroy(Buffer& b);
+    Tex2D create_tex2d(uint32_t w, uint32_t h, uint32_t dxgi_format);
+    void destroy(Tex2D& t);
+    void transition_batch(Tex2D* const* texs, const uint32_t* want_states, uint32_t count);
+    struct UploadItem {
+        Buffer dst;
+        const void* src = nullptr;
+        uint64_t size = 0;
+        uint64_t dst_off = 0;
+    };
     void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0);   // own list, waits
+    void upload_batch(const std::vector<UploadItem>& items);                           // coalesced single staging + submit_own
     void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0);       // own list, waits
     Kernel load(const std::string& spv_path, uint32_t subgroup = 0);
     void destroy(Kernel& k);
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
+    void dispatch_tracked(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz,
+                          ID3D12Resource* const* reads, uint32_t nreads, ID3D12Resource* const* writes, uint32_t nwrites);
     void barrier();   // UAV barrier (all buffers)
     void stamp();
     uint32_t queries() const { return nquery_; }
@@ -206,6 +257,7 @@ public:
     // the GPU family from the Vulkan executor's device, for drivers without pipeline ELFs (RADV): 4 with FP8 matrices,
     // 3 with matrices, else 2
     int vk_family() const { return vx_->fp8 ? 4 : vx_->coopmat ? 3 : 2; }
+    bool vk_fp8() const { return vx_ && vx_->fp8; }
     const void* key() const { return vx_ ? static_cast<const void*>(vx_.get()) : dev_; }   // buffers are of this device
     bool can_cut(ID3D12GraphicsCommandList* cl, std::string& why) { return !vx_ || vx_->can_cut(cl, why); }
     void handover();   // the Vulkan executor: the frame's kernels end here, the list is cut; D3D12: nothing
@@ -214,7 +266,18 @@ private:
     void wait_own();
     void bury(IUnknown* u);
     std::string vk_check(const std::string& pack_spv, bool cut);
+    void flush_tracked_resource(ID3D12Resource* res);
     std::string rs_check(const std::string& pack_spv);
+
+    static constexpr uint32_t kTrackerCap = 64;
+    static constexpr uint8_t kPendingRead = 1;
+    static constexpr uint8_t kPendingWrite = 2;
+    struct TrackedRes {
+        ID3D12Resource* res = nullptr;
+        uint8_t flags = 0;
+    };
+    TrackedRes tracked_[kTrackerCap] = {};
+    uint32_t ntracked_ = 0;
 
     ID3D12Device* dev_ = nullptr;
     void* ext_ = nullptr;   // IAmdExtD3DDevice5
@@ -237,9 +300,16 @@ private:
     bool dirty_ = false;
     const Kernel* bound_ = nullptr;
     std::mutex own_m_;
-    uint32_t hits_ = 0, misses_ = 0;
-    std::vector<std::pair<uint64_t, IUnknown*>> grave_;
-    uint64_t binds_ = 0;
+    uint32_t hits_ = 0, misses_ = 0, upload_submits_ = 0;
+    struct GraveItem {
+        uint64_t own_fv = 0;       // retired on own queue when fence_->GetCompletedValue() >= own_fv
+        uint64_t ext_fv = 0;       // retired on external queue when ext_fence_->GetCompletedValue() >= ext_fv
+        bool needs_ext = false;
+        IUnknown* obj = nullptr;
+    };
+    std::vector<GraveItem> grave_;
+    ID3D12Fence* ext_fence_ = nullptr;
+    uint64_t ext_fv_ = 0;
     int rs_pso_ = -1;   // the PSOs carry our root signature (load, rs_check): -1 not decided yet
     std::unique_ptr<VkExec> vx_;
     std::function<void(const char*)> log_;

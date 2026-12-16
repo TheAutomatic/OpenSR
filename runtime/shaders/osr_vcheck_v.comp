@@ -16,7 +16,7 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 16, local_size_y = 4) in;
 layout(set = 0, binding = 0) uniform texture2D views[16];
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D outs[2];
+layout(set = 0, binding = 1) uniform writeonly image2D outs[2];
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(push_constant) uniform P { OSR_PC0 uint64_t dst; int w; } p;
 

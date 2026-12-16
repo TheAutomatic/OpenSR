@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Stage A end-to-end integration harness:
+// Mode 1 ("optiscaler"): Loads real official OptiScaler.dll (dxgi.dll in CWD) with explicit
+//   [Plugins] LoadAsiPlugins=true and [Upscalers] Dx12Upscaler=OpenSR (NO auto!), runs
+//   NVSDK_NGX_D3D12_Init_ProjectID -> AllocateParameters -> CreateFeature(SuperSampling) ->
+//   EvaluateFeature (N frames, HDR RGBA16F) -> readback check -> ReleaseFeature -> Shutdown1.
+// Mode 2 ("direct-asi"): Loads opensr-amd.asi directly, invokes OptiPluginInit with a mock
+//   OptiPluginApi v3 host, verifies RegisterProvider("OpenSR", OptiProvider_Dlss) returns true,
+//   drives GetProc -> Init_Ext -> CreateFeature -> EvaluateFeature (with real GPU queue submit!) ->
+//   ReleaseFeature (proving GPU fence retirement!) -> Shutdown1 (2-arg) -> FreeLibrary clean unload.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+
+#include "optiscaler_plugin.h"
+#include "osr_ngx_abi.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void check_hr(HRESULT hr, const char* what) {
+    if (FAILED(hr)) {
+        char b[160];
+        std::snprintf(b, sizeof b, "%s failed (0x%08lx)", what, (unsigned long)hr);
+        throw std::runtime_error(b);
+    }
+}
+
+uint16_t f2h(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t s = (u >> 16) & 0x8000u, a = u & 0x7fffffffu;
+    if (a >= 0x477ff000u) return uint16_t(s | 0x7c00u);
+    if (a < 0x38800000u) return uint16_t(s | uint32_t(std::nearbyint(std::fabs(f) * 16777216.0f)));
+    uint32_t r = a - 0x38000000u;
+    const uint32_t lo = r & 0x1fffu;
+    r >>= 13;
+    if (lo > 0x1000u || (lo == 0x1000u && (r & 1))) ++r;
+    return uint16_t(s | r);
+}
+
+float h2f(uint16_t x) {
+    const uint32_t s = (x & 0x8000u) << 16, e = (x >> 10) & 31, m = x & 1023;
+    if (e == 31) {
+        const uint32_t u = s | 0x7f800000u | (m << 13);
+        float v; std::memcpy(&v, &u, 4); return v;
+    }
+    const float v = e ? std::ldexp(float(m | 1024), int(e) - 25) : std::ldexp(float(m), -24);
+    return s ? -v : v;
+}
+
+struct Gpu {
+    ID3D12Device* dev = nullptr;
+    ID3D12CommandQueue* q = nullptr;
+    ID3D12CommandAllocator* ca = nullptr;
+    ID3D12GraphicsCommandList* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fv = 0;
+
+    void init(HMODULE dxgi_mod) {
+        using PfnCreateFac = HRESULT(WINAPI*)(UINT, REFIID, void**);
+        auto fn_fac = reinterpret_cast<PfnCreateFac>(GetProcAddress(dxgi_mod, "CreateDXGIFactory2"));
+        if (!fn_fac) throw std::runtime_error("missing CreateDXGIFactory2");
+        IDXGIFactory6* f = nullptr;
+        check_hr(fn_fac(0, IID_PPV_ARGS(&f)), "CreateDXGIFactory2");
+        IDXGIAdapter1* ad = nullptr;
+        for (UINT i = 0; f->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad)) == S_OK; ++i) {
+            DXGI_ADAPTER_DESC1 d{};
+            ad->GetDesc1(&d);
+            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                std::printf("Adapter via DXGI: vendor=0x%04X device=0x%04X\n", d.VendorId, d.DeviceId);
+                break;
+            }
+            ad->Release(); ad = nullptr;
+        }
+        f->Release();
+        if (!ad) throw std::runtime_error("no hardware adapter");
+        check_hr(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "D3D12CreateDevice");
+        ad->Release();
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        check_hr(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q)), "CreateCommandQueue");
+        check_hr(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca)), "CreateCommandAllocator");
+        check_hr(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, IID_PPV_ARGS(&cl)), "CreateCommandList");
+        check_hr(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "CreateFence");
+    }
+
+    void submit_and_wait() {
+        check_hr(cl->Close(), "cl->Close");
+        ID3D12CommandList* l = cl;
+        q->ExecuteCommandLists(1, &l);
+        check_hr(q->Signal(fence, ++fv), "q->Signal");
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        fence->SetEventOnCompletion(fv, ev);
+        WaitForSingleObject(ev, 60000);
+        CloseHandle(ev);
+        check_hr(dev->GetDeviceRemovedReason(), "DeviceRemoved");
+        check_hr(ca->Reset(), "ca->Reset");
+        check_hr(cl->Reset(ca, nullptr), "cl->Reset");
+    }
+
+    ID3D12Resource* tex(uint32_t w, uint32_t h, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES st) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, fmt, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        ID3D12Resource* r = nullptr;
+        check_hr(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)), "tex");
+        return r;
+    }
+
+    ID3D12Resource* buf(uint64_t sz, D3D12_HEAP_TYPE t, D3D12_RESOURCE_STATES st) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = t;
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, sz, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ID3D12Resource* r = nullptr;
+        check_hr(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)), "buf");
+        return r;
+    }
+
+    void barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        D3D12_RESOURCE_BARRIER x{};
+        x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        x.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
+        cl->ResourceBarrier(1, &x);
+    }
+
+    void upload(ID3D12Resource* t, D3D12_RESOURCE_STATES st, const std::vector<uint8_t>& data,
+                uint32_t w, uint32_t h, uint32_t bpp, std::vector<ID3D12Resource*>& keep) {
+        const uint32_t pitch = (w * bpp + 255) & ~255u;
+        ID3D12Resource* up = buf(uint64_t(pitch) * h, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        keep.push_back(up);
+        uint8_t* m = nullptr;
+        check_hr(up->Map(0, nullptr, reinterpret_cast<void**>(&m)), "map upload");
+        for (uint32_t y = 0; y < h; ++y)
+            std::memcpy(m + uint64_t(y) * pitch, data.data() + uint64_t(y) * w * bpp, size_t(w) * bpp);
+        up->Unmap(0, nullptr);
+        D3D12_RESOURCE_DESC rd = t->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
+        fp.Footprint.RowPitch = pitch;
+        D3D12_TEXTURE_COPY_LOCATION from{up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        from.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION to{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        barrier(t, st, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        barrier(t, D3D12_RESOURCE_STATE_COPY_DEST, st);
+    }
+
+    ~Gpu() {
+        if (cl) cl->Release();
+        if (ca) ca->Release();
+        if (fence) fence->Release();
+        if (q) q->Release();
+        if (dev) dev->Release();
+    }
+};
+
+// Mock OptiScaler Plugin API v3 host + MSVC-layout NGX parameter block for direct-asi mode
+struct MockOptiHost {
+    bool tab_registered = false;
+    bool provider_registered = false;
+    std::string provider_name;
+    OptiProviderKind provider_kind{};
+    OptiGetProcFn get_proc = nullptr;
+    void* get_proc_ud = nullptr;
+    std::map<std::string, std::string> strings;
+    std::map<std::string, bool> bools;
+};
+static MockOptiHost g_mock_host;
+
+static bool host_reg_tab(OptiPlugin*, const char* name, const char*, OptiDrawTabFn, void*) {
+    g_mock_host.tab_registered = true;
+    std::printf("[mock-host] RegisterTab(\"%s\") -> true\n", name ? name : "");
+    return true;
+}
+static void host_nop_s(const char*) {}
+static void host_nop(void) {}
+static void host_nop_b(bool) {}
+static bool host_ret_false(void) { return false; }
+static void host_nop_col(float, float, float, float, const char*) {}
+static bool host_btn(const char*) { return false; }
+static bool host_chk(const char*, bool*) { return false; }
+static bool host_combo(const char*, int32_t*, const char* const*, int32_t, const bool*) { return false; }
+static bool host_get_b(OptiPlugin*, const char* k, bool def) {
+    auto it = g_mock_host.bools.find(k ? k : "");
+    return it != g_mock_host.bools.end() ? it->second : def;
+}
+static bool host_get_s(OptiPlugin*, const char* k, char* buf, size_t n, const char* def) {
+    auto it = g_mock_host.strings.find(k ? k : "");
+    const std::string& v = (it != g_mock_host.strings.end()) ? it->second : std::string(def ? def : "");
+    if (buf && n) std::snprintf(buf, n, "%s", v.c_str());
+    return it != g_mock_host.strings.end();
+}
+static void host_set_b(OptiPlugin*, const char* k, bool v) { g_mock_host.bools[k ? k : ""] = v; }
+static void host_set_s(OptiPlugin*, const char* k, const char* v) { g_mock_host.strings[k ? k : ""] = v ? v : ""; }
+static void host_reset_v(OptiPlugin*, const char* k) { g_mock_host.strings.erase(k ? k : ""); g_mock_host.bools.erase(k ? k : ""); }
+static bool host_save(OptiPlugin*) { return true; }
+static void host_log(OptiPlugin*, OptiLogLevel lv, const char* msg) { std::printf("[mock-host-log lv=%d] %s\n", int(lv), msg ? msg : ""); }
+static bool host_reinit(OptiPlugin*) { return true; }
+static bool host_reg_prov(OptiPlugin*, const char* name, OptiProviderKind kind, OptiGetProcFn gp, void* ud) {
+    g_mock_host.provider_registered = true;
+    g_mock_host.provider_name = name ? name : "";
+    g_mock_host.provider_kind = kind;
+    g_mock_host.get_proc = gp;
+    g_mock_host.get_proc_ud = ud;
+    std::printf("[mock-host] RegisterProvider(\"%s\", kind=%d) -> true\n", g_mock_host.provider_name.c_str(), int(kind));
+    return true;
+}
+
+struct MockParam {
+    const NVSDK_NGX_ParameterVtbl* vtbl;
+    std::map<std::string, uint64_t> u64s;
+    std::map<std::string, float> flts;
+    std::map<std::string, void*> ptrs;
+};
+static void OSR_NGX_MSABI mp_set_vp(NVSDK_NGX_Parameter* p, const char* k, void* v) { reinterpret_cast<MockParam*>(p)->ptrs[k] = v; }
+static void OSR_NGX_MSABI mp_set_d12(NVSDK_NGX_Parameter* p, const char* k, ID3D12Resource* v) { reinterpret_cast<MockParam*>(p)->ptrs[k] = v; }
+static void OSR_NGX_MSABI mp_set_d11(NVSDK_NGX_Parameter* p, const char* k, ID3D11Resource* v) { reinterpret_cast<MockParam*>(p)->ptrs[k] = v; }
+static void OSR_NGX_MSABI mp_set_i(NVSDK_NGX_Parameter* p, const char* k, int v) { reinterpret_cast<MockParam*>(p)->u64s[k] = uint64_t(int64_t(v)); }
+static void OSR_NGX_MSABI mp_set_u(NVSDK_NGX_Parameter* p, const char* k, unsigned int v) { reinterpret_cast<MockParam*>(p)->u64s[k] = v; }
+static void OSR_NGX_MSABI mp_set_d(NVSDK_NGX_Parameter* p, const char* k, double v) { reinterpret_cast<MockParam*>(p)->flts[k] = float(v); }
+static void OSR_NGX_MSABI mp_set_f(NVSDK_NGX_Parameter* p, const char* k, float v) { reinterpret_cast<MockParam*>(p)->flts[k] = v; }
+static void OSR_NGX_MSABI mp_set_ull(NVSDK_NGX_Parameter* p, const char* k, unsigned long long v) { reinterpret_cast<MockParam*>(p)->u64s[k] = v; }
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_vp(const NVSDK_NGX_Parameter* p, const char* k, void** v) {
+    auto it = reinterpret_cast<const MockParam*>(p)->ptrs.find(k);
+    if (it == reinterpret_cast<const MockParam*>(p)->ptrs.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second; return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_d12(const NVSDK_NGX_Parameter* p, const char* k, ID3D12Resource** v) {
+    void* vp = nullptr;
+    if (mp_get_vp(p, k, &vp) != NVSDK_NGX_Result_Success) return NVSDK_NGX_Result_Fail;
+    *v = static_cast<ID3D12Resource*>(vp); return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_d11(const NVSDK_NGX_Parameter* p, const char* k, ID3D11Resource** v) {
+    void* vp = nullptr;
+    if (mp_get_vp(p, k, &vp) != NVSDK_NGX_Result_Success) return NVSDK_NGX_Result_Fail;
+    *v = static_cast<ID3D11Resource*>(vp); return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_i(const NVSDK_NGX_Parameter* p, const char* k, int* v) {
+    auto it = reinterpret_cast<const MockParam*>(p)->u64s.find(k);
+    if (it == reinterpret_cast<const MockParam*>(p)->u64s.end()) return NVSDK_NGX_Result_Fail;
+    *v = int(it->second); return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_u(const NVSDK_NGX_Parameter* p, const char* k, unsigned int* v) {
+    auto it = reinterpret_cast<const MockParam*>(p)->u64s.find(k);
+    if (it == reinterpret_cast<const MockParam*>(p)->u64s.end()) return NVSDK_NGX_Result_Fail;
+    *v = static_cast<unsigned int>(it->second); return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_d(const NVSDK_NGX_Parameter* p, const char* k, double* v) {
+    auto it = reinterpret_cast<const MockParam*>(p)->flts.find(k);
+    if (it == reinterpret_cast<const MockParam*>(p)->flts.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second; return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_f(const NVSDK_NGX_Parameter* p, const char* k, float* v) {
+    auto it = reinterpret_cast<const MockParam*>(p)->flts.find(k);
+    if (it == reinterpret_cast<const MockParam*>(p)->flts.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second; return NVSDK_NGX_Result_Success;
+}
+static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_ull(const NVSDK_NGX_Parameter* p, const char* k, unsigned long long* v) {
+    auto it = reinterpret_cast<const MockParam*>(p)->u64s.find(k);
+    if (it == reinterpret_cast<const MockParam*>(p)->u64s.end()) return NVSDK_NGX_Result_Fail;
+    *v = it->second; return NVSDK_NGX_Result_Success;
+}
+static void OSR_NGX_MSABI mp_reset(NVSDK_NGX_Parameter*) {}
+
+struct FrameSummary {
+    size_t nonzero = 0;
+    size_t nonfinite = 0;
+    double sum_luma = 0.0;
+};
+
+FrameSummary evaluate_and_verify(Gpu& g, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int frames,
+                                 NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle* handle,
+                                 NVSDK_NGX_Result (OSR_NGX_MSABI* fn_eval)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*)) {
+    const auto SRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    ID3D12Resource* color = g.tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, SRV);
+    ID3D12Resource* depth = g.tex(rw, rh, DXGI_FORMAT_R32_FLOAT, SRV);
+    ID3D12Resource* mv = g.tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, SRV);
+    ID3D12Resource* expo = g.tex(1, 1, DXGI_FORMAT_R32_FLOAT, SRV);
+    ID3D12Resource* out = g.tex(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, UAV);
+    const uint32_t opitch = (ow * 8 + 255) & ~255u;
+    ID3D12Resource* rb = g.buf(uint64_t(opitch) * oh, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    std::vector<uint8_t> col_bytes(size_t(rw) * rh * 8);
+    std::vector<uint8_t> dep_bytes(size_t(rw) * rh * 4);
+    std::vector<uint8_t> mv_bytes(size_t(rw) * rh * 4, 0);
+    std::vector<uint8_t> exp_bytes(4);
+    float one = 1.0f;
+    std::memcpy(exp_bytes.data(), &one, 4);
+
+    FrameSummary last{};
+    std::vector<ID3D12Resource*> keep;
+    for (int fi = 0; fi < frames; ++fi) {
+        for (uint32_t y = 0; y < rh; ++y) {
+            for (uint32_t x = 0; x < rw; ++x) {
+                const bool chk = (((x + fi * 3) / 16) ^ ((y + fi * 2) / 16)) & 1;
+                const uint16_t h4[4] = {
+                    f2h(chk ? 1.2f : 0.15f),
+                    f2h(chk ? 0.8f : 0.25f),
+                    f2h(0.1f + 0.6f * float(x) / float(rw)),
+                    f2h(1.0f),
+                };
+                std::memcpy(col_bytes.data() + (size_t(y) * rw + x) * 8, h4, 8);
+                const float d = 0.05f + 0.01f * float(y) / float(rh);
+                std::memcpy(dep_bytes.data() + (size_t(y) * rw + x) * 4, &d, 4);
+            }
+        }
+        g.upload(color, SRV, col_bytes, rw, rh, 8, keep);
+        g.upload(depth, SRV, dep_bytes, rw, rh, 4, keep);
+        g.upload(mv, SRV, mv_bytes, rw, rh, 4, keep);
+        g.upload(expo, SRV, exp_bytes, 1, 1, 4, keep);
+
+        p->Set("Color", color);
+        p->Set("Depth", depth);
+        p->Set("MotionVectors", mv);
+        p->Set("ExposureTexture", expo);
+        p->Set("Output", out);
+        p->Set("Jitter.Offset.X", (fi & 1) ? 0.25f : -0.25f);
+        p->Set("Jitter.Offset.Y", (fi & 2) ? 0.125f : -0.125f);
+        p->Set("MV.Scale.X", 1.0f);
+        p->Set("MV.Scale.Y", 1.0f);
+        p->Set("Reset", fi == 0 ? 1 : 0);
+        p->Set("DLSS.Render.Subrect.Dimensions.Width", rw);
+        p->Set("DLSS.Render.Subrect.Dimensions.Height", rh);
+        p->Set("DLSS.Pre.Exposure", 1.0f);
+        p->Set("DLSS.Exposure.Scale", 1.0f);
+        p->Set("Sharpness", 0.0f);
+
+        const NVSDK_NGX_Result er = fn_eval(g.cl, handle, p, nullptr);
+        std::printf("EvaluateFeature frame %d -> 0x%08X\n", fi, unsigned(er));
+        if (NVSDK_NGX_FAILED(er)) throw std::runtime_error("EvaluateFeature failed");
+
+        g.barrier(out, UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_RESOURCE_DESC rd = out->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        g.dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION to{rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        to.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION from{out, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        g.cl->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        g.barrier(out, D3D12_RESOURCE_STATE_COPY_SOURCE, UAV);
+        g.submit_and_wait();
+        for (auto* u : keep) u->Release();
+        keep.clear();
+
+        uint8_t* m = nullptr;
+        check_hr(rb->Map(0, nullptr, reinterpret_cast<void**>(&m)), "map rb");
+        last = {};
+        for (uint32_t y = 0; y < oh; ++y) {
+            const auto* row = reinterpret_cast<const uint16_t*>(m + uint64_t(y) * opitch);
+            for (uint32_t x = 0; x < ow; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    const uint16_t hv = row[x * 4 + c];
+                    if ((hv & 0x7c00u) == 0x7c00u) ++last.nonfinite;
+                    else {
+                        const float fv = h2f(hv);
+                        if (fv > 0.001f) ++last.nonzero;
+                        last.sum_luma += double(fv);
+                    }
+                }
+            }
+        }
+        rb->Unmap(0, nullptr);
+    }
+
+    rb->Release();
+    out->Release();
+    expo->Release();
+    mv->Release();
+    depth->Release();
+    color->Release();
+    return last;
+}
+
+int run_direct_asi(const char* asi_path, const char* preset_str, int frames) {
+    std::printf("=== Mode: direct-asi (%s, preset=%s, frames=%d) ===\n", asi_path, preset_str, frames);
+    g_mock_host = {};
+    g_mock_host.strings["Preset"] = preset_str;
+    g_mock_host.bools["Enabled"] = true;
+    g_mock_host.bools["Fast"] = true;
+    g_mock_host.bools["HistoryFilter"] = false;
+
+    HMODULE mod = LoadLibraryA(asi_path);
+    if (!mod) throw std::runtime_error(std::string("LoadLibrary failed: ") + asi_path);
+
+    auto fn_init_asi = reinterpret_cast<void(*)()>(GetProcAddress(mod, "InitializeASI"));
+    auto fn_opti_init = reinterpret_cast<PFN_OptiPluginInit>(GetProcAddress(mod, "OptiPluginInit"));
+    if (!fn_init_asi || !fn_opti_init) throw std::runtime_error("missing InitializeASI or OptiPluginInit export");
+
+    fn_init_asi();
+
+    OptiPluginApi api{};
+    api.size = sizeof(api);
+    api.version = OPTI_PLUGIN_API_VERSION;
+    api.RegisterTab = host_reg_tab;
+    api.Section = host_nop_s;
+    api.Separator = host_nop;
+    api.SameLine = host_nop;
+    api.Spacing = host_nop;
+    api.Disabled = host_nop_b;
+    api.ItemTooltip = host_nop_s;
+    api.ItemDeactivatedAfterEdit = host_ret_false;
+    api.Text = host_nop_s;
+    api.TextDisabled = host_nop_s;
+    api.TextColored = host_nop_col;
+    api.Button = host_btn;
+    api.Checkbox = host_chk;
+    api.Combo = host_combo;
+    api.GetBool = host_get_b;
+    api.GetString = host_get_s;
+    api.SetBool = host_set_b;
+    api.SetString = host_set_s;
+    api.ResetValue = host_reset_v;
+    api.SaveSettings = host_save;
+    api.Log = host_log;
+    api.ReInitUpscalers = host_reinit;
+    api.RegisterProvider = host_reg_prov;
+
+    int dummy_plugin = 1;
+    const bool ok = fn_opti_init(&api, reinterpret_cast<OptiPlugin*>(&dummy_plugin));
+    std::printf("OptiPluginInit -> %s\n", ok ? "true" : "false");
+    if (!ok || !g_mock_host.provider_registered || g_mock_host.provider_kind != OptiProvider_Dlss ||
+        g_mock_host.provider_name != "OpenSR" || !g_mock_host.get_proc)
+        throw std::runtime_error("RegisterProvider(\"OpenSR\", OptiProvider_Dlss) did not succeed");
+
+    auto gp = [&](const char* name) -> void* {
+        void* p = g_mock_host.get_proc(g_mock_host.get_proc_ud, name);
+        std::printf("GetProc(\"%s\") -> %p\n", name, p);
+        if (!p) throw std::runtime_error(std::string("missing provider proc: ") + name);
+        return p;
+    };
+
+    using PfnInitExt = NVSDK_NGX_Result(OSR_NGX_MSABI*)(unsigned long long, const wchar_t*, ID3D12Device*, NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+    using PfnCreate = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    using PfnEval = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
+    using PfnRel = NVSDK_NGX_Result(OSR_NGX_MSABI*)(NVSDK_NGX_Handle*);
+    using PfnShut1 = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12Device*, unsigned int*);
+
+    auto p_init = reinterpret_cast<PfnInitExt>(gp("NVSDK_NGX_D3D12_Init_Ext"));
+    auto p_create = reinterpret_cast<PfnCreate>(gp("NVSDK_NGX_D3D12_CreateFeature"));
+    auto p_eval = reinterpret_cast<PfnEval>(gp("NVSDK_NGX_D3D12_EvaluateFeature"));
+    auto p_rel = reinterpret_cast<PfnRel>(gp("NVSDK_NGX_D3D12_ReleaseFeature"));
+    auto p_shut1 = reinterpret_cast<PfnShut1>(gp("NVSDK_NGX_D3D12_Shutdown1"));
+
+    HMODULE sys_dxgi = LoadLibraryW(L"dxgi.dll");
+    Gpu g;
+    g.init(sys_dxgi);
+
+    wchar_t cwd[MAX_PATH] = {};
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    const NVSDK_NGX_Result ir = p_init(0x5e5e, cwd, g.dev, NVSDK_NGX_Version_API, nullptr);
+    std::printf("Init_Ext -> 0x%08X\n", unsigned(ir));
+    if (NVSDK_NGX_FAILED(ir)) throw std::runtime_error("Init_Ext failed");
+
+    static const NVSDK_NGX_ParameterVtbl kVtbl = {
+        mp_set_vp, mp_set_d12, mp_set_d11, mp_set_i, mp_set_u, mp_set_d, mp_set_f, mp_set_ull,
+        mp_get_vp, mp_get_d12, mp_get_d11, mp_get_i, mp_get_u, mp_get_d, mp_get_f, mp_get_ull,
+        mp_reset
+    };
+    MockParam mp{};
+    mp.vtbl = &kVtbl;
+    auto* p = reinterpret_cast<NVSDK_NGX_Parameter*>(&mp);
+
+    const uint32_t rw = 640, rh = 360, ow = 1280, oh = 720;
+    p->Set("Width", rw);
+    p->Set("Height", rh);
+    p->Set("OutWidth", ow);
+    p->Set("OutHeight", oh);
+    p->Set("PerfQualityValue", int(NVSDK_NGX_PerfQuality_Value_MaxQuality));
+    p->Set("DLSS.Feature.Create.Flags", int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+
+    NVSDK_NGX_Handle* handle = nullptr;
+    const NVSDK_NGX_Result cr = p_create(g.cl, NVSDK_NGX_Feature_SuperSampling, p, &handle);
+    std::printf("CreateFeature -> 0x%08X (handle=0x%08X)\n", unsigned(cr), handle ? handle->Id : 0u);
+    if (NVSDK_NGX_FAILED(cr) || !handle) throw std::runtime_error("CreateFeature failed");
+
+    const FrameSummary fs = evaluate_and_verify(g, rw, rh, ow, oh, frames, p, handle, p_eval);
+    std::printf("Readback last frame: nonzero=%zu nonfinite=%zu avg=%.4f\n",
+                fs.nonzero, fs.nonfinite, fs.sum_luma / double(size_t(ow) * oh * 3));
+    if (fs.nonzero == 0 || fs.nonfinite != 0) throw std::runtime_error("bad output pixels");
+
+    const NVSDK_NGX_Result rr = p_rel(handle);
+    std::printf("ReleaseFeature -> 0x%08X\n", unsigned(rr));
+    if (NVSDK_NGX_FAILED(rr)) throw std::runtime_error("ReleaseFeature failed");
+
+    unsigned int remaining = 999;
+    const NVSDK_NGX_Result sr = p_shut1(g.dev, &remaining);
+    std::printf("Shutdown1 -> 0x%08X (remaining=%u)\n", unsigned(sr), remaining);
+    if (NVSDK_NGX_FAILED(sr) || remaining != 0) throw std::runtime_error("Shutdown1 failed");
+
+    if (!FreeLibrary(mod)) throw std::runtime_error("FreeLibrary failed");
+    std::printf("[PASS] direct-asi full call chain + GPU fence retirement + FreeLibrary clean unload\n");
+    return 0;
+}
+
+int run_optiscaler_host(int frames) {
+    std::printf("=== Mode: optiscaler (real OptiScaler.dll as dxgi.dll, frames=%d) ===\n", frames);
+    // Load local dxgi.dll (which is official OptiScaler 5685a918 renamed to dxgi.dll in CWD)
+    wchar_t cwd[MAX_PATH] = {};
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    const std::wstring dxgi_path = std::wstring(cwd) + L"\\dxgi.dll";
+    HMODULE host = LoadLibraryW(dxgi_path.c_str());
+    if (!host) throw std::runtime_error("failed to load local dxgi.dll (OptiScaler)");
+
+    using PfnInitProj = NVSDK_NGX_Result(OSR_NGX_MSABI*)(const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*, ID3D12Device*, const NVSDK_NGX_FeatureCommonInfo*, NVSDK_NGX_Version);
+    using PfnInit = NVSDK_NGX_Result(OSR_NGX_MSABI*)(unsigned long long, const wchar_t*, ID3D12Device*, const NVSDK_NGX_FeatureCommonInfo*, NVSDK_NGX_Version);
+    using PfnAlloc = NVSDK_NGX_Result(OSR_NGX_MSABI*)(NVSDK_NGX_Parameter**);
+    using PfnCreate = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    using PfnEval = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
+    using PfnRel = NVSDK_NGX_Result(OSR_NGX_MSABI*)(NVSDK_NGX_Handle*);
+    using PfnShut1 = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12Device*);
+
+    auto p_init = reinterpret_cast<PfnInit>(GetProcAddress(host, "NVSDK_NGX_D3D12_Init"));
+    auto p_alloc = reinterpret_cast<PfnAlloc>(GetProcAddress(host, "NVSDK_NGX_D3D12_AllocateParameters"));
+    auto p_create = reinterpret_cast<PfnCreate>(GetProcAddress(host, "NVSDK_NGX_D3D12_CreateFeature"));
+    auto p_eval = reinterpret_cast<PfnEval>(GetProcAddress(host, "NVSDK_NGX_D3D12_EvaluateFeature"));
+    auto p_rel = reinterpret_cast<PfnRel>(GetProcAddress(host, "NVSDK_NGX_D3D12_ReleaseFeature"));
+    auto p_shut1 = reinterpret_cast<PfnShut1>(GetProcAddress(host, "NVSDK_NGX_D3D12_Shutdown1"));
+    (void)sizeof(PfnInitProj);
+    if (!p_init || !p_alloc || !p_create || !p_eval || !p_rel)
+        throw std::runtime_error("local dxgi.dll does not export NVSDK_NGX_D3D12_*");
+
+    Gpu g;
+    g.init(host);
+
+    const NVSDK_NGX_Result ir = p_init(0x5e5e, cwd, g.dev, nullptr, NVSDK_NGX_Version_API);
+    std::printf("OptiScaler NVSDK_NGX_D3D12_Init -> 0x%08X\n", unsigned(ir));
+    if (NVSDK_NGX_FAILED(ir)) throw std::runtime_error("OptiScaler NGX Init failed");
+
+    NVSDK_NGX_Parameter* p = nullptr;
+    if (NVSDK_NGX_FAILED(p_alloc(&p)) || !p) throw std::runtime_error("AllocateParameters failed");
+
+    const uint32_t rw = 640, rh = 360, ow = 1280, oh = 720;
+    p->Set("Width", rw);
+    p->Set("Height", rh);
+    p->Set("OutWidth", ow);
+    p->Set("OutHeight", oh);
+    p->Set("PerfQualityValue", int(NVSDK_NGX_PerfQuality_Value_MaxQuality));
+    p->Set("DLSS.Feature.Create.Flags", int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+
+    NVSDK_NGX_Handle* handle = nullptr;
+    const NVSDK_NGX_Result cr = p_create(g.cl, NVSDK_NGX_Feature_SuperSampling, p, &handle);
+    std::printf("OptiScaler CreateFeature -> 0x%08X (handle=0x%08X)\n", unsigned(cr), handle ? handle->Id : 0u);
+    if (NVSDK_NGX_FAILED(cr) || !handle) throw std::runtime_error("OptiScaler CreateFeature failed");
+
+    const FrameSummary fs = evaluate_and_verify(g, rw, rh, ow, oh, frames, p, handle, p_eval);
+    std::printf("OptiScaler Readback last frame: nonzero=%zu nonfinite=%zu avg=%.4f\n",
+                fs.nonzero, fs.nonfinite, fs.sum_luma / double(size_t(ow) * oh * 3));
+    if (fs.nonzero == 0 || fs.nonfinite != 0) throw std::runtime_error("bad output pixels through OptiScaler");
+
+    const NVSDK_NGX_Result rr = p_rel(handle);
+    std::printf("OptiScaler ReleaseFeature -> 0x%08X\n", unsigned(rr));
+    if (NVSDK_NGX_FAILED(rr)) throw std::runtime_error("OptiScaler ReleaseFeature failed");
+    if (p_shut1) {
+        const NVSDK_NGX_Result sr = p_shut1(g.dev);
+        std::printf("OptiScaler Shutdown1 -> 0x%08X\n", unsigned(sr));
+    }
+    std::printf("[PASS] real OptiScaler 5685a918 + Dx12Upscaler=OpenSR end-to-end passed\n");
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc >= 2 && std::strcmp(argv[1], "direct-asi") == 0) {
+            const char* asi = argc >= 3 ? argv[2] : "plugins\\opensr-amd.asi";
+            const char* preset = argc >= 4 ? argv[3] : "K";
+            const int frames = argc >= 5 ? std::atoi(argv[4]) : 4;
+            return run_direct_asi(asi, preset, frames);
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "optiscaler") == 0) {
+            const int frames = argc >= 3 ? std::atoi(argv[2]) : 4;
+            return run_optiscaler_host(frames);
+        }
+        std::fprintf(stderr, "usage: test_optiscaler_harness direct-asi <asi_path> [K|L|M] [frames] | optiscaler [frames]\n");
+        return 2;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 1;
+    }
+}

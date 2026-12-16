@@ -4,6 +4,10 @@
 #include "gpu.hpp"
 #include "path_u8.hpp"
 
+#ifdef OPENSR_VK_LAZY
+extern "C" void osr_vk_load(void);
+#endif
+
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -49,6 +53,9 @@ static uint32_t active_cus(VkPhysicalDevice d) {
 }
 
 bool vk_compute_units(const uint8_t luid[8], uint32_t& n) {
+#ifdef OPENSR_VK_LAZY
+    osr_vk_load();
+#endif
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "opensr";
     app.apiVersion = VK_API_VERSION_1_3;
@@ -88,6 +95,9 @@ VkCompiler::~VkCompiler() {
 
 bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
     try {
+#ifdef OPENSR_VK_LAZY
+        osr_vk_load();
+#endif
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "opensr";
         app.apiVersion = VK_API_VERSION_1_3;
@@ -133,13 +143,13 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
             pe.pNext = &cm;
         }
         VkPhysicalDeviceShaderFloat8FeaturesEXT f8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
-        if (has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) && !getenv("OSR_NO_FP8")) {   // RDNA4: E4M3 WMMA for the RRLite blocks
+        if (has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) && !env_flag_on("OSR_NO_FP8")) {   // RDNA4: E4M3 WMMA for the RRLite blocks
             want.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
             f8.pNext = v13.pNext, v13.pNext = &f8;
         }
         // the FP8 blocks alias their per-window LDS (GL_EXT_shared_memory_block: x / RMSNorm output / O / V / P in one region)
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wx{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
-        if (has(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME) && !getenv("OSR_NO_FP8")) {
+        if (has(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME) && !env_flag_on("OSR_NO_FP8")) {
             want.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
             wx.pNext = v13.pNext, v13.pNext = &wx;
         }

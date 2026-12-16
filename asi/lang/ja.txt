@@ -1,0 +1,150 @@
+# OpenSR: the menu's texts in 日本語. Copy it into opensr-amd\lang in the game's folder and set
+# [Plugin.opensr-amd] Language=ja in OptiScaler.ini (or pick it in the menu).
+#
+# The letters: msgid "@font" names a font file beside this file (fonts\NotoSansCJKsc-Regular.ttf of the
+# OpenSR language pack, SIL Open Font License 1.1); without it the Windows CJK fonts are used, and if
+# OptiScaler has no CJK TTFFontPath configured, the tab falls back to English until configured and restarted.
+
+msgid "@language"
+msgstr "日本語"
+
+msgid "@font"
+msgstr "fonts/NotoSansCJKsc-Regular.ttf"
+
+msgid "Status"
+msgstr "状態"
+
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "OptiScaler Plugin API v3（RegisterProvider）が利用できません。OptiScaler v0.10 nightly に更新してください。"
+
+msgid "OpenSR provider registration was disabled at startup ([Plugin.opensr-amd] Enabled = false). Enable it below and restart the game."
+msgstr "起動時に OpenSR プロバイダー登録が無効でした（[Plugin.opensr-amd] Enabled = false）。下で有効化してゲームを再起動してください。"
+
+msgid "OpenSR could not register as an OptiScaler DLSS provider. Check opensr-amd.log."
+msgstr "OpenSR を OptiScaler DLSS プロバイダーとして登録できませんでした。opensr-amd.log を確認してください。"
+
+msgid "Unavailable: %s"
+msgstr "利用不可：%s"
+
+msgid "Idle: select OpenSR as the DX12 upscaler in OptiScaler to activate."
+msgstr "待機中：OptiScaler で DX12 アップスケーラーに OpenSR を選択すると有効になります。"
+
+msgid "Weights: %s"
+msgstr "モデル重み：%s"
+
+msgid "Ready"
+msgstr "準備完了"
+
+msgid "Failed"
+msgstr "失敗"
+
+msgid "Starting"
+msgstr "起動中"
+
+msgid "State: %s"
+msgstr "状態：%s"
+
+msgid "State: %s (%s)"
+msgstr "状態：%s（%s）"
+
+msgid "%s (%s)"
+msgstr "%s（%s）"
+
+msgid "fast"
+msgstr "高速"
+
+msgid "exact"
+msgstr "精細"
+
+msgid "Preset: %s  |  %ux%u -> %ux%u (%s)"
+msgstr "プリセット：%s  |  %ux%u -> %ux%u（%s）"
+
+msgid "GPU time: %.2f ms (avg %.2f ms)  |  Frames: %u"
+msgstr "GPU 時間：%.2f ms（平均 %.2f ms）  |  フレーム数：%u"
+
+msgid "Copies / input / network / output: %.2f / %.2f / %.2f / %.2f ms"
+msgstr "コピー / 入力 / ネットワーク / 出力：%.2f / %.2f / %.2f / %.2f ms"
+
+msgid "Frames: %u (measuring GPU time...)"
+msgstr "フレーム数：%u（GPU 時間を計測中...）"
+
+msgid "Runtime: %s"
+msgstr "ランタイム：%s"
+
+msgid "Super Resolution Settings"
+msgstr "スーパーレゾリューション設定"
+
+msgid "Enable OpenSR (Super Resolution)"
+msgstr "OpenSR（スーパーレゾリューション）を有効化"
+
+msgid "Registers OpenSR as an OptiScaler Super Resolution provider (restart required when toggling). Use OptiScaler's Upscalers -> DX12 Upscaler selector to switch providers live."
+msgstr "OpenSR を OptiScaler のスーパーレゾリューションプロバイダーとして登録します（切替時は再起動が必要）。リアルタイム切替は OptiScaler の Upscalers -> DX12 Upscaler を使用してください。"
+
+msgid "Auto (game/OptiScaler hint)"
+msgstr "自動（ゲーム / OptiScaler 指定）"
+
+msgid "Preset"
+msgstr "プリセット"
+
+msgid "K is lightest; L and M are RRLite presets (sharper, more GPU time). Auto follows the game or OptiScaler preset hint."
+msgstr "K は最軽量、L と M は RRLite プリセットです（より鮮明ですが GPU 負荷が増加します）。自動はゲームまたは OptiScaler の指定に従います。"
+
+msgid "Fast Profile (Presets L / M)"
+msgstr "高速プロファイル（プリセット L / M）"
+
+msgid "Uses the faster RRLite kernel profile. Disable for the exact profile."
+msgstr "高速な RRLite カーネルプロファイルを使用します。無効にすると精細プロファイルになります。"
+
+msgid "RTX History Filter (Presets L / M)"
+msgstr "RTX 履歴フィルター（プリセット L / M）"
+
+msgid "Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."
+msgstr "RTX 実測のソフトウェア履歴フィルターを実行します（低速）。オフでは高速なハードウェア / 標準履歴フィルターを使用します。"
+
+msgid "Auto (game / InitFlags)"
+msgstr "自動（ゲーム / InitFlags）"
+
+msgid "Always On"
+msgstr "常にオン"
+
+msgid "Always Off"
+msgstr "常にオフ"
+
+msgid "Auto Exposure"
+msgstr "自動露出"
+
+msgid "Controls DLSS auto-exposure. Auto follows the game's InitFlags."
+msgstr "DLSS の自動露出を制御します。自動はゲームの InitFlags に従います。"
+
+msgid "Re-init Upscaler"
+msgstr "アップスケーラーを再初期化"
+
+msgid "Recreates the active upscaler so preset or profile changes take effect without restarting."
+msgstr "実行中のアップスケーラーを再作成し、再起動せずにプリセットやプロファイルの変更を反映します。"
+
+msgid "Re-init requested"
+msgstr "再初期化を要求しました"
+
+msgid "Language"
+msgstr "言語"
+
+msgid "Auto (Windows language)"
+msgstr "自動（Windows の表示言語）"
+
+msgid "opensr-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "opensr-amd\\lang\\<name>.txt を読み込みます。ファイル変更時は自動再読込されます。"
+
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "OptiScaler.ini のフォント設定を更新しました。ゲームを再起動すると反映されます。"
+
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "OptiScaler の内蔵フォントは英語のみ対応です。日本語を表示するにはフォントを設定して再起動してください。"
+
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "OptiScaler.ini に日本語フォントを設定"
+
+msgid "No CJK font file found in opensr-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "opensr-amd\\lang\\fonts または C:\\Windows\\Fonts に日本語フォントが見つかりません。"
+
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "OptiScaler.ini に書き込めませんでした。ファイルの権限を確認してください。"

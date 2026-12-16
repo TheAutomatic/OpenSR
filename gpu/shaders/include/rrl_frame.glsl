@@ -75,7 +75,7 @@ layout(set = 0, binding = 0) uniform texture2D rrl_views[16];
 layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[8];
 layout(set = 0, binding = 2) uniform sampler rrl_lin_clamp;
 #else
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D rrl_outs[2];
+layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[2];
 #endif
 #endif
 
