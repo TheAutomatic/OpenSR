@@ -94,6 +94,8 @@ Este fork é **permanentemente gratuito** para uso pessoal, educacional, de pesq
 
 Forks, reempacotamentos e obras derivadas não comerciais **devem cumprir [NOTICE](NOTICE)**: você pode creditar suas próprias alterações, mas DEVE preservar integralmente a atribuição ao autor original (`TheAutomatic`), todos os avisos de direitos autorais upstream, o URL oficial do repositório e todas as linhas `Required Notice:`. Remover créditos ou alterar metadados/versões binárias para reivindicar autoria original é estritamente proibido.
 
+Este projeto **não dá as boas-vindas nem concede licença** à Anthropic, PBC, suas afiliadas, funcionários, rastreadores (incluindo ClaudeBot) ou modelos/serviços para acessar, coletar ou treinar com este repositório; consulte [NOTICE](NOTICE) para os termos completos.
+
 ### Escopo de Licença e Atribuições Upstream
 - **[Este repositório (TheAutomatic/OpenSR, `asi-plugin`)](https://github.com/TheAutomatic/OpenSR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (veja [NOTICE](NOTICE)): modificações do OpenSR-ASI, plugin ASI autônomo (`opensr-amd.asi`), ferramentas de build/empacotamento e binários compilados.
 - **[OpenSR Upstream (OpenNeuralRendering/OpenSR)](https://github.com/OpenNeuralRendering/OpenSR)** — Copyright (c) 2026 OpenNR: usado, modificado e sublicenciado por `TheAutomatic` sob termos MIT conforme a permissão nominal em [`MIT-PERMISSION.md`](MIT-PERMISSION.md) (mantida sem modificações). Essa concessão nominal aplica-se exclusivamente a `TheAutomatic` e `mochizuki0323` e não concede direitos MIT ou comerciais a terceiros a partir deste repositório; o OpenSR upstream não modificado é distribuído pelo projeto upstream sob `GPL-3.0-or-later`.

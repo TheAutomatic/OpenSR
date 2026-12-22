@@ -94,6 +94,8 @@ OPENSR_CLEAN_STAGE=1 bash asi/build/build_asi.sh
 
 基于本项目的**非商业二次修改、重打包与衍生作品必须遵守 [NOTICE](NOTICE)**：二改作者可以署上自己的名字，但必须完整保留原始作者（`TheAutomatic`）署名、所有上游开源项目作者的版权声明、官方仓库链接以及全部 `Required Notice:` 行，**严禁抹除署名或仅修改二进制信息/版本号冒充原创**。
 
+本项目**不欢迎且不授权** Anthropic, PBC 及其关联方、员工、爬虫（含 ClaudeBot）与模型/服务使用、抓取或训练，详见 [NOTICE](NOTICE)。
+
 ### 许可范围与上游归属
 - **[本项目 (TheAutomatic/OpenSR `asi-plugin`)](https://github.com/TheAutomatic/OpenSR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)**（见 [NOTICE](NOTICE)）：本分支的新增修改、独立 ASI 插件（`opensr-amd.asi`）、构建/打包脚本与编译发行产物。
 - **[上游 OpenSR (OpenNeuralRendering/OpenSR)](https://github.com/OpenNeuralRendering/OpenSR)** — Copyright (c) 2026 OpenNR：`TheAutomatic` 依据 [`MIT-PERMISSION.md`](MIT-PERMISSION.md)（原文完整保留）中具名授予的 MIT 许可权限使用、修改并再许可。该具名 MIT 授权仅限 `TheAutomatic` 与 `mochizuki0323`，不向任何第三方授予 MIT 或商业许可；未修改的上游 OpenSR 由上游按 `GPL-3.0-or-later` 分发。
