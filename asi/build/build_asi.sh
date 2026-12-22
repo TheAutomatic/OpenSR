@@ -231,6 +231,27 @@ if echo "$imports" | grep -iqE '(vulkan-1|OpenSrRuntime)'; then
     exit 1
 fi
 
+sign_pe=${OPENSR_SIGN:-auto}
+case "$sign_pe" in
+    1)
+        python3 asi/build/sign_pe.py "$stage"
+        ;;
+    auto)
+        if command -v openssl >/dev/null 2>&1 && command -v osslsigncode >/dev/null 2>&1; then
+            python3 asi/build/sign_pe.py "$stage"
+        else
+            echo "Skipping self-signing (openssl or osslsigncode not found; set OPENSR_SIGN=1 to require it)"
+        fi
+        ;;
+    0)
+        echo "Skipping self-signing (OPENSR_SIGN=0)"
+        ;;
+    *)
+        echo "FATAL: invalid OPENSR_SIGN='$sign_pe' (expected auto, 1, or 0)" >&2
+        exit 1
+        ;;
+esac
+
 if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
     pkg_name="${OPENSR_PACKAGE_NAME:-}"
     if [[ -z "$pkg_name" ]]; then

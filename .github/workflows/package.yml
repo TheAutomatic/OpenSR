@@ -50,7 +50,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git python3 \
             g++-mingw-w64-x86-64-win32 gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 \
-            glslang-tools spirv-tools
+            glslang-tools spirv-tools openssl osslsigncode
           rm -rf /var/lib/apt/lists/*
 
       - name: Checkout repository
@@ -63,6 +63,7 @@ jobs:
         env:
           OPENSR_CLEAN_STAGE: '1'
           OPENSR_BUILD_GFX11: '1'
+          OPENSR_SIGN: '1'
           OPENSR_PACKAGE_ZIP: '1'
           OPENSR_PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
@@ -77,6 +78,18 @@ jobs:
             xargs -0 -n 1 -P "${OPENSR_BUILD_JOBS:-4}" \
               spirv-val --target-env vulkan1.3 --scalar-block-layout
           (cd dist && sha256sum -c *.sha256)
+          python3 -m unittest asi/test/test_sign_pe.py -v
+          python3 - <<'PY'
+          import pathlib, sys, zipfile
+          sys.path.insert(0, str(pathlib.Path("asi/build").resolve()))
+          import sign_pe
+          zips = sorted(pathlib.Path("dist").glob("*.zip"))
+          assert len(zips) == 1, f"Expected 1 release zip, got {zips}"
+          with zipfile.ZipFile(zips[0]) as zf:
+              asi_data = zf.read("OptiScaler/plugins/opensr-amd.asi")
+              assert sign_pe.has_authenticode_signature(asi_data), "opensr-amd.asi is missing Authenticode signature"
+          print(f"Verified Authenticode signature in {zips[0].name}: OptiScaler/plugins/opensr-amd.asi")
+          PY
 
       - name: Upload release package artifact
         uses: actions/upload-artifact@v7
