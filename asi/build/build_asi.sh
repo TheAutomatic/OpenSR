@@ -105,7 +105,7 @@ objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
       "$out/rt_vkexec.o" "$out/rt_split.o"
       "$out/mh_hook.o" "$out/mh_trampoline.o" "$out/mh_buffer.o" "$out/mh_hde.o")
 
-ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -static -static-libgcc -static-libstdc++)
+ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -ladvapi32 -static -static-libgcc -static-libstdc++)
 
 cat > "$out/opensr.def" << 'EOF'
 LIBRARY "opensr-amd.asi"

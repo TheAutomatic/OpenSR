@@ -392,7 +392,7 @@ add_custom_target(rt_nop DEPENDS ${NOP_INC})
 add_library(OpenSrRuntime SHARED src/runtime.cpp src/model_k.cpp src/model_rrl.cpp src/d3d12.cpp src/vkc.cpp src/vkexec.cpp src/split.cpp src/weights.cpp src/weights_rrl.cpp src/dll_find.cpp)
 target_include_directories(OpenSrRuntime PUBLIC include PRIVATE src ${CMAKE_BINARY_DIR}/gen)
 target_compile_definitions(OpenSrRuntime PRIVATE OPENSR_BUILD)
-target_link_libraries(OpenSrRuntime PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32 bcrypt)
+target_link_libraries(OpenSrRuntime PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32 bcrypt advapi32)
 set_target_properties(OpenSrRuntime PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${STAGE} RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE})
 add_dependencies(OpenSrRuntime rt_shaders rt_nop)
 

@@ -14,12 +14,16 @@
 #include "split.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <cwchar>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace osr {
 
@@ -398,6 +402,159 @@ D3dGpu::~D3dGpu() {
     release(dev_);
 }
 
+namespace {
+bool is_wine_runtime() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+}
+
+// Real AMD display adapter identity from the Windows device registry (Wine populates these keys from the host PCI device).
+// Used only as a Wine/Proton fallback when D3DKMT/DXGI fails or reports a non-AMD vendor under GPU spoofing.
+struct RegAmdAdapter {
+    bool ok = false;
+    bool unique_device_id = false;
+    uint32_t device = 0;
+    std::wstring name;
+};
+
+struct RegKey {
+    HKEY h = nullptr;
+    ~RegKey() { if (h) RegCloseKey(h); }
+    RegKey() = default;
+    RegKey(const RegKey&) = delete;
+    RegKey& operator=(const RegKey&) = delete;
+};
+
+RegAmdAdapter registry_amd_adapter(const void* luid, uint32_t reported_vendor) {
+    RegAmdAdapter out;
+    auto reg_str = [](HKEY k, const wchar_t* name) -> std::wstring {
+        wchar_t buf[256] = {};
+        DWORD sz = sizeof buf;
+        if (RegGetValueW(k, nullptr, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, buf, &sz) != ERROR_SUCCESS)
+            return {};
+        return buf;
+    };
+    auto reg_dword = [](HKEY k, const wchar_t* name, uint32_t& dst) -> bool {
+        DWORD val = 0, sz = sizeof val;
+        if (RegGetValueW(k, nullptr, name, RRF_RT_REG_DWORD, nullptr, &val, &sz) != ERROR_SUCCESS) return false;
+        dst = val;
+        return true;
+    };
+    auto reg_qword = [](HKEY k, const wchar_t* name, uint64_t& dst) -> bool {
+        uint64_t val = 0;
+        DWORD sz = sizeof val;
+        if (RegGetValueW(k, nullptr, name, RRF_RT_REG_QWORD, nullptr, &val, &sz) != ERROR_SUCCESS) return false;
+        dst = val;
+        return true;
+    };
+    auto clean_name = [](std::wstring s) -> std::wstring {
+        if (!s.empty() && s[0] == L'@') {
+            const size_t comma = s.rfind(L',');
+            if (comma != std::wstring::npos) s = s.substr(comma + 1);
+        }
+        return s.empty() ? L"AMD Radeon" : s;
+    };
+    auto lower_copy = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
+        return s;
+    };
+
+    // Pass 1 (Wine/Proton 10+): exact LUID match in HKLM\SOFTWARE\Microsoft\DirectX\{GUID}.
+    if (luid) {
+        uint64_t target_luid = 0;
+        std::memcpy(&target_luid, luid, sizeof target_luid);
+        RegKey dx;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\DirectX", 0, KEY_READ | KEY_WOW64_64KEY, &dx.h) == ERROR_SUCCESS && dx.h) {
+            for (DWORD idx = 0;; ++idx) {
+                wchar_t sub[128];
+                DWORD n = 128;
+                if (RegEnumKeyExW(dx.h, idx, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+                RegKey k;
+                if (RegOpenKeyExW(dx.h, sub, 0, KEY_READ | KEY_WOW64_64KEY, &k.h) != ERROR_SUCCESS || !k.h) continue;
+                uint64_t entry_luid = 0;
+                if (!reg_qword(k.h, L"AdapterLuid", entry_luid) || entry_luid != target_luid) continue;
+                uint32_t ven = 0, dev = 0;
+                if (!reg_dword(k.h, L"VendorId", ven)) continue;
+                if (ven != 0x1002u) return out;
+                if (reg_dword(k.h, L"DeviceId", dev) && dev != 0) {
+                    out.ok = true;
+                    out.unique_device_id = true;
+                    out.device = dev;
+                    out.name = clean_name(reg_str(k.h, L"Description"));
+                    return out;
+                }
+            }
+        }
+    }
+
+    // Pass 2 (older Wine prefixes without DirectX\{GUID} match): display-class PCI instances.
+    auto parse_ids = [&](const std::wstring& s, uint32_t& ven, uint32_t& dev) -> bool {
+        const std::wstring low = lower_copy(s);
+        auto grab = [&](const wchar_t* key, uint32_t& dst) -> bool {
+            const size_t p = low.find(key);
+            if (p == std::wstring::npos || p + 8 > low.size()) return false;
+            wchar_t tmp[5] = {};
+            for (int i = 0; i < 4; ++i) {
+                if (!std::iswxdigit(low[p + 4 + i])) return false;
+                tmp[i] = low[p + 4 + i];
+            }
+            dst = uint32_t(std::wcstoul(tmp, nullptr, 16));
+            return dst != 0;
+        };
+        return grab(L"ven_", ven) && grab(L"dev_", dev);
+    };
+    struct DispCand { uint32_t ven = 0, dev = 0; std::wstring name; };
+    std::vector<DispCand> cands;
+    RegKey ep;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\PCI", 0, KEY_READ | KEY_WOW64_64KEY, &ep.h) == ERROR_SUCCESS && ep.h) {
+        for (DWORD idx = 0;; ++idx) {
+            wchar_t sub[256];
+            DWORD n = 256;
+            if (RegEnumKeyExW(ep.h, idx, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            uint32_t ven = 0, dev = 0;
+            if (!parse_ids(std::wstring(sub, n), ven, dev)) continue;
+            RegKey dk;
+            if (RegOpenKeyExW(ep.h, sub, 0, KEY_READ | KEY_WOW64_64KEY, &dk.h) != ERROR_SUCCESS || !dk.h) continue;
+            for (DWORD iidx = 0;; ++iidx) {
+                wchar_t isub[256];
+                DWORD in = 256;
+                if (RegEnumKeyExW(dk.h, iidx, isub, &in, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+                RegKey ik;
+                if (RegOpenKeyExW(dk.h, isub, 0, KEY_READ | KEY_WOW64_64KEY, &ik.h) != ERROR_SUCCESS || !ik.h) continue;
+                if (lower_copy(reg_str(ik.h, L"ClassGUID")) != L"{4d36e968-e325-11ce-bfc1-08002be10318}") continue;
+                std::wstring desc = reg_str(ik.h, L"DeviceDesc");
+                if (desc.empty()) desc = reg_str(ik.h, L"DriverDesc");
+                bool seen = false;
+                for (DispCand& c : cands) {
+                    if (c.ven == ven && c.dev == dev) {
+                        if (c.name.empty() && !desc.empty()) c.name = desc;
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) cands.push_back({ven, dev, desc});
+            }
+        }
+    }
+    if (reported_vendor != 0 && reported_vendor != 0x1002u) {
+        for (const DispCand& c : cands)
+            if (c.ven == reported_vendor) return out;
+    } else if (reported_vendor == 0) {
+        for (const DispCand& c : cands)
+            if (c.ven != 0x1002u && c.ven != 0x1414u) return out;
+    }
+    std::vector<const DispCand*> amd;
+    for (const DispCand& c : cands)
+        if (c.ven == 0x1002u) amd.push_back(&c);
+    if (amd.empty()) return out;
+    out.ok = true;
+    out.unique_device_id = (amd.size() == 1);
+    out.device = out.unique_device_id ? amd[0]->dev : 0;
+    out.name = out.unique_device_id ? clean_name(amd[0]->name) : L"AMD Radeon";
+    return out;
+}
+}  // namespace
+
 AdapterInfo adapter_info(const void* luid, const std::wstring& cache_base) {
     AdapterInfo a;
     if (!luid) return a;
@@ -409,27 +566,61 @@ AdapterInfo adapter_info(const void* luid, const std::wstring& cache_base) {
                                 std::to_string(revision) + "|" + std::to_string(umd) + "|patch 1|d3d key";
         if (!cache_base.empty()) a.cache = cache_base + L"\\elf-" + std::filesystem::path(hex(fnv(key.data(), key.size()))).wstring();
     };
-    if (osr::embed::adapter_ids) {   // the ASI build: DXGI may answer with another vendor
+    const bool wine = is_wine_runtime();
+    bool primary_ok = false;
+    UINT p_vendor = 0, p_device = 0, p_subsys = 0, p_rev = 0;
+    LONGLONG p_umd = 0;
+    std::string p_name;
+    if (osr::embed::adapter_ids) {   // the ASI build: D3DKMT bypasses DXGI spoofing
         osr::embed::AdapterIds id;
         if (osr::embed::adapter_ids(luid, id)) {
-            fill(id.vendor, id.device, id.subsys, id.revision, id.umd, id.name.c_str());
+            primary_ok = true;
+            p_vendor = id.vendor; p_device = id.device; p_subsys = id.subsys;
+            p_rev = id.revision; p_umd = id.umd; p_name = id.name;
+        }
+    }
+    if (!primary_ok) {
+        IDXGIFactory4* fac = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
+            IDXGIAdapter1* ad = nullptr;
+            LUID l;
+            memcpy(&l, luid, sizeof l);
+            if (SUCCEEDED(fac->EnumAdapterByLuid(l, IID_PPV_ARGS(&ad)))) {
+                DXGI_ADAPTER_DESC1 d{};
+                LARGE_INTEGER umd{};
+                if (SUCCEEDED(ad->GetDesc1(&d))) {
+                    const bool umd_ok = SUCCEEDED(ad->CheckInterfaceSupport(kIID_IDXGIDevice, &umd));
+                    if (umd_ok || wine) {
+                        primary_ok = true;
+                        p_vendor = d.VendorId; p_device = d.DeviceId; p_subsys = d.SubSysId;
+                        p_rev = d.Revision; p_umd = umd_ok ? umd.QuadPart : 0; p_name = osr::u8::narrow(d.Description);
+                    }
+                }
+                ad->Release();
+            }
+            fac->Release();
+        }
+    }
+    if (primary_ok && (p_vendor == 0x1002u || !wine)) {
+        fill(p_vendor, p_device, p_subsys, p_rev, p_umd, p_name.c_str());
+        return a;
+    }
+    if (wine) {   // Wine/Proton fallback when D3DKMT/DXGI fails or reports a non-AMD vendor under spoofing
+        if (const RegAmdAdapter reg = registry_amd_adapter(luid, primary_ok ? p_vendor : 0); reg.ok) {
+            fill(0x1002, reg.device, 0, 0, 0, osr::u8::narrow(reg.name).c_str());
+            if (!cache_base.empty()) {
+                if (reg.unique_device_id) {
+                    char key[32];
+                    std::snprintf(key, sizeof key, "vk-%04x", reg.device);
+                    a.cache = cache_base + L"\\" + osr::u8::wide(key);
+                } else {
+                    a.cache = cache_base + L"\\vk-amd";
+                }
+            }
             return a;
         }
     }
-    IDXGIFactory4* fac = nullptr;
-    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) return a;
-    IDXGIAdapter1* ad = nullptr;
-    LUID l;
-    memcpy(&l, luid, sizeof l);
-    if (SUCCEEDED(fac->EnumAdapterByLuid(l, IID_PPV_ARGS(&ad)))) {
-        DXGI_ADAPTER_DESC1 d{};
-        LARGE_INTEGER umd{};
-        if (SUCCEEDED(ad->GetDesc1(&d)) && SUCCEEDED(ad->CheckInterfaceSupport(kIID_IDXGIDevice, &umd))) {
-            fill(d.VendorId, d.DeviceId, d.SubSysId, d.Revision, umd.QuadPart, osr::u8::narrow(d.Description).c_str());
-        }
-        ad->Release();
-    }
-    fac->Release();
+    if (primary_ok) fill(p_vendor, p_device, p_subsys, p_rev, p_umd, p_name.c_str());
     return a;
 }
 

@@ -29,15 +29,8 @@ extern "C" void osr_vk_load(void);
 
 namespace osr {
 
-namespace {
-
-struct VkBuf {
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    ID3D12Resource* d3d = nullptr;   // shared buffers: the D3D12 resource the memory is
-    uint64_t off = 0;                // vkd3d-proton: the resource's place in its VkBuffer (not ours to destroy)
-};
-
+// External linkage is required so GCC 16+ does not devirtualize calls on an
+// anonymous-namespace pure virtual interface to __cxa_pure_virtual.
 // vkd3d-proton's interop interfaces (include/vkd3d_device_vkd3d_ext.idl, LGPL-2.1-or-later, the vkd3d-proton authors)
 constexpr GUID kIIDInteropDevice = {0x39da4e09, 0xbd1c, 0x4198, {0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd}};
 constexpr GUID kIIDInteropDevice1 = {0x902d8115, 0x59eb, 0x4406, {0x95, 0x18, 0xfe, 0x00, 0xf9, 0x91, 0xee, 0x65}};
@@ -59,6 +52,15 @@ struct ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
     virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandAllocator(D3D12_COMMAND_LIST_TYPE type, UINT32 family, ID3D12CommandAllocator** allocator) = 0;
     virtual HRESULT STDMETHODCALLTYPE BeginVkCommandBufferInterop(ID3D12CommandList* list, VkCommandBuffer* cmd) = 0;
     virtual HRESULT STDMETHODCALLTYPE EndVkCommandBufferInterop(ID3D12CommandList* list) = 0;
+};
+
+namespace {
+
+struct VkBuf {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    ID3D12Resource* d3d = nullptr;   // shared buffers: the D3D12 resource the memory is
+    uint64_t off = 0;                // vkd3d-proton: the resource's place in its VkBuffer (not ours to destroy)
 };
 
 // everything before in the queue's order done and visible to everything after
@@ -369,6 +371,9 @@ void VkExec::init_vkd3d() {
     vkGetPhysicalDeviceProperties2(x.phys, &p2);
     name = p2.properties.deviceName;
     driver_info = drv.driverInfo;
+    if (drv.driverID != 0 && drv.driverID != VK_DRIVER_ID_MESA_RADV &&
+        drv.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && drv.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE)
+        throw std::invalid_argument("GPU " + name + " is not an AMD Radeon");
     if (p2.properties.limits.timestampPeriod <= 0) throw std::runtime_error("the Vulkan device has no timestamps");
     frequency = uint64_t(1e9 / double(p2.properties.limits.timestampPeriod) + 0.5);
 
