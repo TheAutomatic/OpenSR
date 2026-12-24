@@ -198,10 +198,22 @@ void main() {
                 const int nt = sp * (NOUT / 16) + 2 * pl + j;
                 GLD(acc[j][0], RF32(p.wb), p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
                 [[unroll]] for (int s = 1; s < FX_PS; ++s) acc[j][s] = acc[j][0];
-                [[unroll]] for (int kb = 0; kb < K / 16; ++kb) {
-                    MAA a;
-                    GLD(a, WBR, ow_ + (16 * nt) * K + 16 * kb, K, RM);
-                    [[unroll]] for (int s = 0; s < FX_PS; ++s) acc[j][s] = coopMatMulAdd(a, b[s][kb], acc[j][s]);
+                [[unroll]] for (int kb = 0; kb < K / 16; kb += 2) {
+                    const uvec4 q = RU32x4(p.wb8 + uint64_t(uint(ow_) + uint((nt * (K >> 5) + (kb >> 1)) * 512) + 16u * lane)).v[0];
+                    MAA a0, a1;
+                    [[unroll]] for (int i = 0; i < 8; ++i) {
+#ifdef OSR_ACO
+                        a0[i] = uintBitsToFloate4m3EXT(unpack8(q[i >> 2])[i & 3]);
+                        a1[i] = uintBitsToFloate4m3EXT(unpack8(q[2 + (i >> 2)])[i & 3]);
+#else
+                        a0[i] = uintBitsToFloate4m3EXT(uint8_t(q[i >> 2] >> (8 * (i & 3))));
+                        a1[i] = uintBitsToFloate4m3EXT(uint8_t(q[2 + (i >> 2)] >> (8 * (i & 3))));
+#endif
+                    }
+                    [[unroll]] for (int s = 0; s < FX_PS; ++s) {
+                        acc[j][s] = coopMatMulAdd(a0, b[s][kb], acc[j][s]);
+                        acc[j][s] = coopMatMulAdd(a1, b[s][kb + 1], acc[j][s]);
+                    }
                 }
             }
             [[unroll]] for (int s = 0; s < FX_PS; ++s) {

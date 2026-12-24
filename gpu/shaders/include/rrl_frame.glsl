@@ -93,4 +93,18 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlTexX {
 };
 #define RTX RrlTexX(rrl_push.frame + 376ul)
 #endif
+#ifndef RRL_FEAT_HOIST
+#define RRL_FEAT_HOIST 1
+#endif
+#if RRL_FEAT_HOIST
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlFeatX {
+    vec2 s192;    // 392: internal / render
+    vec2 s184;    // 400: render / internal
+    vec2 inv_r;   // 408: 1 / render
+    vec2 dn;      // 416: 0.5 / down
+    vec2 inv_i;   // 424: 1 / internal
+    vec2 hs;      // 432: (internal / output) * mv_scale
+};
+#define RFX RrlFeatX(rrl_push.frame + 392ul)
+#endif
 #endif

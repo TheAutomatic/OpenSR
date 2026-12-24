@@ -552,12 +552,12 @@ vec4 gelu4(vec4 x) {
 #else
     vec4 xc = clamp(x, vec4(-448.0), vec4(448.0));
 #endif
-#if defined(G2)   // the same bits (rrl_block_c32x.comp G2): A - 2 B = 0.25 exactly, so past |x| = 2 the clamp to [0, 1] gives 1 / 0
-    return xc * clamp(fma(xc, fma(vec4(-B), min(abs(xc), vec4(2.0)), vec4(A)), vec4(0.5)), vec4(0.0), vec4(1.0));
-#elif defined(GELU_3S)
+#if defined(GELU_3S)
     vec4 m = min(abs(xc), vec4(2.0));
     vec4 g = m * fma(vec4(-2.0 * B), m, vec4(2.0 * A));
     return 0.5 * fma(abs(xc), g, xc);
+#elif defined(G2)   // the same bits (rrl_block_c32x.comp G2): A - 2 B = 0.25 exactly, so past |x| = 2 the clamp to [0, 1] gives 1 / 0
+    return xc * clamp(fma(xc, fma(vec4(-B), min(abs(xc), vec4(2.0)), vec4(A)), vec4(0.5)), vec4(0.0), vec4(1.0));
 #else
     vec4 t = clamp(xc, vec4(-2.0), vec4(2.0));
     return xc * fma(t, fma(vec4(-B), abs(t), vec4(A)), vec4(0.5));
@@ -923,7 +923,7 @@ void stage_xf(int wx, int wy, out MC xf[C / 16]) {
             mr[j] = coopMatMulAdd(a1, bk[1], mr[j]);
         }
 #else
-        const int GJ = (C / 16) % 4 == 0 ? 4 : 3;   // output tiles whose merge weights are loaded together
+        const int GJ = C == 128 ? 2 : ((C / 16) % 4 == 0 ? 4 : 3);   // output tiles whose merge weights are loaded together
         [[unroll]] for (int j0 = 0; j0 < C / 16; j0 += GJ) {
             uvec4 wm[GJ];
             [[unroll]] for (int u = 0; u < GJ; ++u) wm[u] = ldt(p.wb8p, mw, MK, 16 * (j0 + u), 32 * kc);
@@ -1137,6 +1137,26 @@ void addbias(inout MC x[C / 16], int off) {
      }
  }
 #endif
+#if !defined(RRL_H8) && C == 128
+void rms_fb(inout MC xf[C / 16], int og, int ob, out MAA ta[C / 16], out MBB tb[C / 16]) {
+    float s = 0.0;
+    [[unroll]] for (int j = 0; j < C / 16; ++j)
+        for (int i = 0; i < xf[j].length(); ++i) s = fma(xf[j][i], xf[j][i], s);
+    s += subgroupShuffleXor(s, 16u);
+    const float r = inversesqrt(s + 1.0 / 8192.0);
+    [[unroll]] for (int j = 0; j < C / 16; ++j) {
+        MC gt, bt, v;
+        GLD(gt, WFR, og + 16 * j, 0, CM);
+        GLD(bt, WFR, ob + 16 * j, 0, CM);
+        for (int i = 0; i < v.length(); ++i) v[i] = xf[j][i] * r * gt[i];
+        q8ab(v, ta[j], tb[j]);
+        xf[j] = xf[j] + bt;
+    }
+}
+#define RMS_BIAS1(og, ob, ta, tb) rms_fb(xf, og, ob, ta, tb);
+#else
+#define RMS_BIAS1(og, ob, ta, tb) rms_f(xf, og, ta, tb); addbias(xf, ob);
+#endif
 void attn_xf(inout MC xf[C / 16], out MBB atb[C / 16]) {
     const int st = p.o_st / 2;
     MC zc;
@@ -1147,9 +1167,10 @@ void attn_xf(inout MC xf[C / 16], out MBB atb[C / 16]) {
     }
     MAA at[C / 16];
     MBB atq[C / 16];
-    rms_f(xf, st + O_G1, at, atq);
-    addbias(xf, st + O_BO);
+    RMS_BIAS1(st + O_G1, st + O_BO, at, atq)
+#ifdef RRL_H8
     MBB obs[2 * H];
+#endif
     [[unroll]] for (int hh = 0; hh < H; ++hh) {
         MAA qa[2]; MBB qb[2]; MA va[2];
 #ifdef RRL_H8   // the position bias of this head first, waited for only at the scores
@@ -1215,33 +1236,35 @@ void attn_xf(inout MC xf[C / 16], out MBB atb[C / 16]) {
             [[unroll]] for (int kk = 0; kk < 2; ++kk) r = coopMatMulAdd(UA(qa[kk], qb[kk]), qb[kk], r);
             pb = smax(r);
         }
+#ifdef RRL_H8   // Wo of this head now (per output tile the same order as after all heads): no O of all heads held
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             MC o = coopMatMulAdd(va[nt], pb, zc);
             q8b(o, obs[2 * hh + nt]);
         }
-#ifdef RRL_H8   // Wo of this head now (per output tile the same order as after all heads): no O of all heads held
         [[unroll]] for (int j = 0; j < C / 16; ++j) {
             MA a0, a1;
             lta(st + O_WO, X, 16 * j, 32 * hh, a0, a1);
             xf[j] = coopMatMulAdd(a0, obs[2 * hh], xf[j]);
             xf[j] = coopMatMulAdd(a1, obs[2 * hh + 1], xf[j]);
         }
-#endif
-    }
-#ifndef RRL_H8
-    [[unroll]] for (int j = 0; j < C / 16; ++j) {
-        uvec4 wo[H];
-        ldo_w(WS8, O_WO, X, 16 * j, wo);
-        [[unroll]] for (int k = 0; k < H; ++k) {
-            MAA a0, a1;
-            ld2fa(wo[k], a0, a1);
-            xf[j] = coopMatMulAdd(a0, obs[2 * k], xf[j]);
-            xf[j] = coopMatMulAdd(a1, obs[2 * k + 1], xf[j]);
+#else
+        MBB ob[2];
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) q8b(coopMatMulAdd(va[nt], pb, zc), ob[nt]);
+        const int GJ = C == 128 ? 2 : ((C / 16) % 4 == 0 ? 4 : 3);
+        [[unroll]] for (int j0 = 0; j0 < C / 16; j0 += GJ) {
+            uvec4 wo[GJ];
+            [[unroll]] for (int u = 0; u < GJ; ++u) wo[u] = ldt(WS8, O_WO, X, 16 * (j0 + u), 32 * hh);
+            subgroupMemoryBarrierBuffer();
+            [[unroll]] for (int u = 0; u < GJ; ++u) {
+                MAA a0, a1;
+                ld2fa(wo[u], a0, a1);
+                xf[j0 + u] = coopMatMulAdd(a0, ob[0], xf[j0 + u]);
+                xf[j0 + u] = coopMatMulAdd(a1, ob[1], xf[j0 + u]);
+            }
         }
-    }
 #endif
-    rms_f(xf, st + O_G2, at, atb);
-    addbias(xf, st + O_B2);
+    }
+    RMS_BIAS1(st + O_G2, st + O_B2, at, atb)
 }
 #if NW == 2
 // NW = 2: the attention of both windows of the wave together, each weight / gain / bias tile loaded once for the two (the
@@ -1262,7 +1285,7 @@ void rms_f2(MC xa[C / 16], MC xb[C / 16], int og, out MAA ta[C / 16], out MBB tb
         q8ab(w, ua[j], ub[j]);
     }
 }
-#if C == 96
+#if C == 96 || C == 64
 // rms_f2, then x += the bias at element offset ob tile by tile, each bias tile right after that tile's RMSNorm output (the same
 // values and operations as rms_f2 + addbias2). With all six bias tiles loaded at once next to x, An and An^T of both windows the
 // C 96 blocks needed 196 / 202 VGPRs (7 waves per SIMD on the RX 9000); this way 183 / 188 (8 waves)

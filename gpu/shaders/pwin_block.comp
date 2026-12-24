@@ -642,15 +642,7 @@ void main() {
 #else
             for (int i = 0; i < pb[t].length(); ++i) pb[t][i] = float16_t(tw[t][i] * inv);
 #endif
-        MB wo_[NTS][2][2];
-#ifdef OSR_RDNA2
-#define WO_LATE 1   // RX 6000: Wo loaded after the barrier below (its tiles, 64 halves a lane, went to scratch across the softmax)
-#else
-        [[unroll]] for (int jj = 0; jj < NTS; ++jj)
-            [[unroll]] for (int h2 = 0; h2 < 2; ++h2)
-                [[unroll]] for (int k = 0; k < 2; ++k)
-                    WLD(wo_[jj][h2][k], W.v, p.wb, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp + h2) + 16 * k, X, CM);
-#endif
+        // Compute O = V^T P^T first so pb[4] is dead before loading wo_ (drops peak VGPRs in HPAR <= 152)
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             MC o = CF(0.0);
             [[unroll]] for (int k = 0; k < 4; ++k) {
@@ -660,14 +652,13 @@ void main() {
             }
             coopMatStore(HF(o), sf, 2048 + hb * 1024 + (2 * int(s) + nt) * 128, 8, CM);
         }
+#ifdef OSR_RDNA2
         barrier();
-#ifdef WO_LATE
+        MB wo_[NTS][2][2];
         [[unroll]] for (int jj = 0; jj < NTS; ++jj)
             [[unroll]] for (int h2 = 0; h2 < 2; ++h2)
                 [[unroll]] for (int k = 0; k < 2; ++k)
                     WLD(wo_[jj][h2][k], W.v, p.wb, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp + h2) + 16 * k, X, CM);
-#endif
-        // the next pair's K / V^T stores come after its first barrier, past every wave's reads here
 #if defined(R2M2) && NTS == 2
         [[unroll]] for (int h2 = 0; h2 < 2; ++h2)
             [[unroll]] for (int k = 0; k < 2; ++k) {
@@ -684,6 +675,27 @@ void main() {
                     coopMatLoad(a, sf, 2048 + h2 * 1024 + (2 * int(s) + k) * 128, 8, RM);
                     acc[jj] = coopMatMulAdd(a, wo_[jj][h2][k], acc[jj]);
                 }
+#else
+        MB wo_[NTS][2];
+        [[unroll]] for (int jj = 0; jj < NTS; ++jj)
+            [[unroll]] for (int k = 0; k < 2; ++k)
+                WLD(wo_[jj][k], W.v, p.wb, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp) + 16 * k, X, CM);
+        barrier();
+        // the next pair's K / V^T stores come after its first barrier, past every wave's reads here
+        [[unroll]] for (int h2 = 0; h2 < 2; ++h2) {
+            if (h2 == 1) {
+                [[unroll]] for (int jj = 0; jj < NTS; ++jj)
+                    [[unroll]] for (int k = 0; k < 2; ++k)
+                        WLD(wo_[jj][k], W.v, p.wb, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp + 1) + 16 * k, X, CM);
+            }
+            [[unroll]] for (int jj = 0; jj < NTS; ++jj)
+                [[unroll]] for (int k = 0; k < 2; ++k) {
+                    MA a;
+                    coopMatLoad(a, sf, 2048 + h2 * 1024 + (2 * int(s) + k) * 128, 8, RM);
+                    acc[jj] = coopMatMulAdd(a, wo_[jj][k], acc[jj]);
+                }
+        }
+#endif
     }
     barrier();   // the MLP's staging goes over an / sf (O read above by the other waves)
 #else

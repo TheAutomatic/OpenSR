@@ -244,7 +244,6 @@ void main() {
 #endif
         }
         float ss[NB];
-        MC e[NB * NT];
         [[unroll]] for (int b = 0; b < NB; ++b) ss[b] = 0.0;
         [[unroll]] for (int j = 0; j < NT; ++j) {
             MA wh;
@@ -253,21 +252,29 @@ void main() {
             GLD(be, Fa(p.wb + p.o_be), 16 * j, 0, CM);
             GLD(bo, Fa(p.wb + p.o_bo), 16 * j, 0, CM);
             [[unroll]] for (int b = 0; b < NB; ++b) {
-                e[b * NT + j] = coopMatMulAdd(wh, xin[b], be);
+                MC r = coopMatMulAdd(wh, xin[b], be);
 #if OSR_FRAG
-                for (int i = 0; i < e[b * NT + j].length(); ++i) e[b * NT + j][i] = float(float16_t(max(e[b * NT + j][i], 0.0)));
+                MH th;
+                for (int i = 0; i < r.length(); ++i) {
+                    float16_t vh = float16_t(max(r[i], 0.0));
+                    r[i] = float(vh);
+                    th[i] = vh;
+                }
                 {   // the sum in the RDNA4 order (row order)
-                    ROWS8F(t, e[b * NT + j])
+                    ROWS8F(t, r)
                     [[unroll]] for (int i = 0; i < 8; ++i) ss[b] += t[i] * t[i];
                 }
+                CPA(xa[b * NT + j], th)
 #else
-                for (int i = 0; i < e[b * NT + j].length(); ++i) {
-                    float v = float(float16_t(max(e[b * NT + j][i], 0.0)));
-                    e[b * NT + j][i] = v;
+                for (int i = 0; i < r.length(); ++i) {
+                    float16_t vh = float16_t(max(r[i], 0.0));
+                    float v = float(vh);
+                    r[i] = v;
                     ss[b] += v * v;
+                    xa[b * NT + j][i] = vh;
                 }
 #endif
-                acc[b * NT + j] = MADD(e[b * NT + j], bo);
+                acc[b * NT + j] = MADD(r, bo);
             }
         }
         [[unroll]] for (int b = 0; b < NB; ++b) {
@@ -275,12 +282,10 @@ void main() {
             float rs = inversesqrt(ss[b] / float(C));
             // xn as A operands: lane l row (token) l & 15, the same channels as its accumulator elements
             [[unroll]] for (int k = 0; k < NT; ++k) {
-#if OSR_FRAG
-                MH t;
-                for (int i = 0; i < t.length(); ++i) t[i] = float16_t(e[b * NT + k][i] * rs);
-                CPA(xa[b * NT + k], t)
+#ifdef OSR_RDNA2
+                [[unroll]] for (int q = 0; q < 4; ++q) xa[b * NT + k][q] = f16vec2(vec2(xa[b * NT + k][q]) * rs);
 #else
-                for (int i = 0; i < xa[b * NT + k].length(); ++i) xa[b * NT + k][i] = float16_t(e[b * NT + k][i] * rs);
+                for (int i = 0; i < xa[b * NT + k].length(); ++i) xa[b * NT + k][i] = float16_t(float(xa[b * NT + k][i]) * rs);
 #endif
             }
         }
@@ -624,14 +629,17 @@ void main() {
         int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
         for (int n0 = 16 * int(s); n0 < NOUT; n0 += 16 * NW) {
             MC r = CF(0.0);
-#if TMK
+#if TMK && defined(FBK)
             MA wm_[4 * C / 16];
             [[unroll]] for (int k = 0; k < 4 * C; k += 16) GLD(wm_[k / 16], WT, TT(p.o_wf, 4 * C, n0, k), 16, RM);
             FENCEK();
 #endif
             [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
-#if TMK
+#if TMK && defined(FBK)
                 MA a = wm_[k / 16];
+#elif TMK
+                MA a;
+                GLD(a, WT, TT(p.o_wf, 4 * C, n0, k), 16, RM);
 #else
                 MA a;
                 GLD(a, WF, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, RM);

@@ -47,6 +47,21 @@ const float K030103 = 0.3010300099849701, K036 = 0.36000001430511475, INV245 = 0
 
 // exact-order arithmetic: one rounding per op, never contracted (precise kept inside tiny functions: glslang's
 // precise propagation over the whole kernel is exponential)
+#ifdef FAST
+float mu(float a, float b) { return a * b; }
+float ad(float a, float b) { return a + b; }
+float sb(float a, float b) { return a - b; }
+vec2 mu(vec2 a, vec2 b) { return a * b; }
+vec2 ad(vec2 a, vec2 b) { return a + b; }
+vec2 sb(vec2 a, vec2 b) { return a - b; }
+vec3 mu(vec3 a, vec3 b) { return a * b; }
+vec3 ad(vec3 a, vec3 b) { return a + b; }
+vec3 sb(vec3 a, vec3 b) { return a - b; }
+float16_t hm(float16_t a, float16_t b) { return a * b; }
+float16_t ha(float16_t a, float16_t b) { return a + b; }
+f16vec2 hm2(f16vec2 a, f16vec2 b) { return a * b; }
+f16vec2 ha2(f16vec2 a, f16vec2 b) { return a + b; }
+#else
 float mu(float a, float b) { precise float r = a * b; return r; }
 float ad(float a, float b) { precise float r = a + b; return r; }
 float sb(float a, float b) { precise float r = a - b; return r; }
@@ -60,6 +75,7 @@ float16_t hm(float16_t a, float16_t b) { precise float16_t r = a * b; return r; 
 float16_t ha(float16_t a, float16_t b) { precise float16_t r = a + b; return r; }
 f16vec2 hm2(f16vec2 a, f16vec2 b) { precise f16vec2 r = a * b; return r; }
 f16vec2 ha2(f16vec2 a, f16vec2 b) { precise f16vec2 r = a + b; return r; }
+#endif
 
 // exp2 of the GPU vs the RTX 50 ex2.approx (numprobe tables): the AMD result is 1 ulp below on ~43% of x >= 0 and
 // 1 ulp above on ~56% of x < 0. EX2_POS / EX2_NEG move it (ulps) toward the RTX in each range.
@@ -443,7 +459,10 @@ void main() {
 #endif
     R = F.render;
     I = F.internal;
-    g_ihp = F.ih_prev, g_mvn = F.mvn, g_color = F.color, g_reset = F.reset;
+    g_color = F.color, g_reset = F.reset;
+#if !defined(TEX_HIST) || TEX_HIST == 0
+    g_ihp = F.ih_prev, g_mvn = F.mvn;
+#endif
     // side taps of catmull(): bound checked for every size (8 fraction bits: up to 8192; the measured filter, whose
     // coordinate keeps 21 fraction bits of u: up to 3924, first failure at 3925, larger sizes the per-lane side taps)
     g_side = RRL_BL_MODEL != 0 ? max(I.x, I.y) <= RRL_SIDE_MAX : RRL_BL_FRAC == 8 && max(I.x, I.y) <= 8192;
@@ -454,7 +473,10 @@ void main() {
     g_inv_mr = RTX.inv_max_render;
     g_inv_i = RTX.inv_internal;
 #endif
-    const uint64_t a_mvd = F.mvd_cur, a_mve = F.mve, a_mv = F.mv, a_ihc = F.ih_cur, a_ohr = F.ohr, a_dsh = F.dsh;
+    const uint64_t a_mve = F.mve, a_mv = F.mv, a_ohr = F.ohr;
+#if !defined(TEX_HIST) || TEX_HIST == 0
+    const uint64_t a_mvd = F.mvd_cur, a_ihc = F.ih_cur, a_dsh = F.dsh;
+#endif
     const int mv_hi = F.mv_hi;
     const ivec2 OS = F.outsz;
     const vec2 mv_scale = F.mv_scale;
@@ -466,8 +488,11 @@ void main() {
 #else
     const float sxl = div_rn(float(R.x), float(I.x)), syl = div_rn(float(R.y), float(I.y));
 #endif
-    // mvhi scale internal / output x mv_scale, rounded as the host computes it (the GPU's a / b gives 1.4999999 for 2880 / 1920)
+#if RRL_FEAT_HOIST
+    const vec2 hs = RFX.hs;
+#else
     const vec2 hs = mu(vec2(div_rn(float(I.x), float(OS.x)), div_rn(float(I.y), float(OS.y))), mv_scale);
+#endif
     const float jx = F.jitter.x, jy = F.jitter.y;
 #ifdef RRL_LDR
     const float e = 1.0, ep = 1.0;
@@ -565,7 +590,11 @@ void main() {
         [[unroll]] for (int c = 0; c < 9; ++c) acc[0][c] = acc2[c].x, acc[1][c] = acc2[c].y;
 
         // 3. per row: candidates, history, blend, stores
+#if !RRL_CR_DIRECT && !(defined(TEX_HIST) && TEX_HIST != 0)
         const float rw = rcp_rn(float(I.x)), rh = rcp_rn(float(I.y));
+#else
+        const float rw = 0.0, rh = 0.0;
+#endif
 #if RRL_POST_HOIST
         const float iw = RPX.pinv.x, ih = RPX.pinv.y;
 #else
@@ -627,9 +656,17 @@ void main() {
             float sm1 = clamp(m1, 0.0, 1.0), sm2 = clamp(m2, 0.0, 1.0);
             float rs = 1.0 / max(ad(sm1, sm2), 1e-10);
             float w2 = mu(sm2, rs), w1 = mu(sm1, rs);
+#ifdef FAST
+            if (w2 < 0.03) { w2 = 0.0; w1 = 1.0; }
+#else
             if (w2 < uintBitsToFloat(0x3B808081u)) { w2 = 0.0; w1 = 1.0; }
+#endif
 #ifndef RRL_MV_MERGE
+#ifdef FAST
+#define RRL_MV_MERGE 1.0
+#else
 #define RRL_MV_MERGE 0.5   // lm-fast idea 101 (0: only equal vectors)
+#endif
 #endif
             // second candidate within RRL_MV_MERGE px of the first (mvhi: always the same vector): one history sample at the
             // blended vector instead of two blended samples (equal to first order in the distance; exact when equal)
@@ -712,9 +749,13 @@ void main() {
 #else
         float v = mu(enc(m[ch]), INV245);
 #endif
+#ifdef FAST
+        dsh_v[ch] = clamp(v, 0.0, 1.0);
+#else
         // Preserve RTX 50's 14-bit UNORM10 store quantization so Tex2D R10G10B10A2_UNORM stores the exact same 10-bit code.
         float a = floor(clamp(v, 0.0, 1.0) * 16384.0);
         dsh_v[ch] = floor((a * 1023.0 + 8192.0) / 16384.0) * (1.0 / 1023.0);
+#endif
     }
     imageStore(rrl_outs[2], ivec2(dx, dy), vec4(dsh_v, 0.0));
 #else

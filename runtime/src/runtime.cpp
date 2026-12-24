@@ -186,13 +186,19 @@ namespace embed {
 std::filesystem::path root;
 std::filesystem::path data_dir;
 bool (*adapter_ids)(const void*, AdapterIds&) = nullptr;
-void set_retirement_fence(void*, void*, uint64_t) {}
+void set_retirement_fence(void* context, void* d3d12_fence, uint64_t submitted_val) {
+    auto* c = static_cast<OsrContext*>(context);
+    if (!c) return;
+    std::lock_guard<std::mutex> l(c->m);
+    if (c->gpu) c->gpu->set_retirement_fence(static_cast<ID3D12Fence*>(d3d12_fence), submitted_val);
+}
 }  // namespace embed
 
 OsrContext::~OsrContext() {
     if (gpu) {
         if (model) model->destroy(*this);
-        for (auto& [n, x] : b) gpu->destroy(x);
+        for (auto& [n, x] : b)
+            if (x.res) gpu->destroy(x);
         if (prm.res) gpu->destroy(prm);
         for (auto& [n, x] : k) gpu->destroy(x);
         gpu.reset();

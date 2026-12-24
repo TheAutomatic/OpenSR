@@ -485,7 +485,10 @@ D3dGpu::~D3dGpu() {
         if (g_slog == &log_) g_slog = nullptr;
     }
     vx_.reset();
-    for (auto& g : grave_) g.second->Release();
+    for (auto& g : grave_)
+        if (g.obj) g.obj->Release();
+    grave_.clear();
+    release(ext_fence_);
     release(qrb_), release(qh_), release(fence_), release(own_), release(ca_), release(q_), release(rs_), release(heap_);
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
     release(dev_);
@@ -1041,13 +1044,52 @@ void D3dGpu::submit_list(const char* what) {
     if (stuck_) throw std::runtime_error(std::string("our own D3D12 queue did not finish ") + what + " in 20 s");
 }
 
+void D3dGpu::set_retirement_fence(ID3D12Fence* fence, uint64_t submitted_val) {
+    if (vx_) return;
+    if (ext_fence_ != fence) {
+        if (ext_fence_) ext_fence_->Release();
+        ext_fence_ = fence;
+        if (ext_fence_) ext_fence_->AddRef();
+    }
+    if (submitted_val > ext_fv_) ext_fv_ = submitted_val;
+    reap_retired();
+}
+
+void D3dGpu::reap_retired() {
+    if (grave_.empty()) return;
+    const bool removed = dev_ && dev_->GetDeviceRemovedReason() != S_OK;
+    const uint64_t own_done = fence_ ? fence_->GetCompletedValue() : ~0ull;
+    const uint64_t ext_done = ext_fence_ ? ext_fence_->GetCompletedValue() : 0;
+    std::erase_if(grave_, [&](GraveItem& g) {
+        if (!g.obj) return true;
+        const bool own_ok = removed || g.own_fv == 0 || own_done >= g.own_fv;
+        const bool ext_ok = removed || (g.needs_ext ? (ext_fence_ && ext_done >= g.ext_fv) : (g.bind_seq <= binds_));
+        if (own_ok && ext_ok) {
+            g.obj->Release();
+            g.obj = nullptr;
+            return true;
+        }
+        return false;
+    });
+}
+
 void D3dGpu::bury(IUnknown* u) {
-    if (u) grave_.push_back({binds_ + kSlots + 2, u});
+    if (!u) return;
+    GraveItem g{};
+    g.bind_seq = binds_ + kSlots + 2;
+    g.own_fv = fv_;
+    if (ext_fence_) {
+        g.needs_ext = true;
+        g.ext_fv = (cl_ && cl_ != own_) ? (ext_fv_ + 1) : ext_fv_;
+    }
+    g.obj = u;
+    grave_.push_back(g);
+    reap_retired();
 }
 
 void D3dGpu::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
     ++binds_;
-    std::erase_if(grave_, [&](auto& g) { return g.first <= binds_ && (g.second->Release(), true); });
+    reap_retired();
     cl_ = cl;
     slot_ = slot % kSlots;
     nquery_ = 0;

@@ -147,7 +147,7 @@ float divn(float a, float b) { precise float r = a * rcpn(b); return r; }
 vec3 hist_sample(HlInQ P, float px, float py, float k3) {
     precise float u = px * P.histuv.x;
     precise float v = py * P.histuv.y;
-#ifdef TEX_HIST
+#if defined(TEX_HIST) && TEX_HIST != 0
     vec4 h = hl_bilin4_hw(HL_V_CHROMA, u, v);
 #else
     vec4 h = hl_bilin4(P.chroma, P.chw, P.chh, u, v);
@@ -256,10 +256,9 @@ void main() {
             precise float r4 = R * 0.25;
             precise float g2 = G * 0.5;
             precise float b4 = B * 0.25;
-            precise float Y = (r4 + g2) + b4;
-            precise float g0 = G * 0.0;
-            precise float Co = fma(R, 0.5, g0) - B * 0.5;
-            precise float Cg = (g2 - r4) - b4;
+            float Y = (r4 + g2) + b4;
+            float Co = (R - B) * 0.5;
+            float Cg = (g2 - r4) - b4;
 #ifdef LDR
             precise float l = fma(Y, 3.0, 1.0);
             precise vec3 lc = vec3(Y * l, Co * l, Cg * l);
@@ -339,11 +338,7 @@ void main() {
     precise float B = k1 * c.z;
 #endif
     precise float Yc = fma(B, 0.25, fma(R, 0.25, G * 0.5));
-#ifdef TEX_HIST
-    vec4 feed = hl_bilin4_hw(HL_V_HIDDEN, fuv[sel].x, fuv[sel].y);
-#else
     vec4 feed = hl_bilin4(P.hidden, P.nw, P.nh, fuv[sel].x, fuv[sel].y);
-#endif
     float ch3 = disagree, yh = hy;
     if (invalid) { ch3 = 0.0; yh = Yc; feed = vec4(0.0); }
     // sum of the four lanes (xor 3, then xor 1, as the PTX)

@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RDNA4 native E4M3 WMMA PaddedWindow block (preset K inner layers enc1..4, dec4..1).
+// Attention Q*K^T and P*V remain FP16/FP32; all linear matmuls (Wu, Wqkv, Wo, W1, W2, Wm)
+// execute with 16x16x16 floate4m3_t WMMA and per-row dequantization scales in p.sf8.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shared_memory_block : require
+#include "osr_common.glsl"
+
+layout(local_size_x = 256) in;
+
+#define SPLIT 2
+#define NSG 8
+#define NTH 256
+#define X (32 * H)
+#define NT (C / 16)
+#define NTS (NT / 2)
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MAA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MBB coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define M8C coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer RU4 { uvec4 v[]; };
+
+layout(push_constant) uniform PC {
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+    uint64_t wf8, sf8, wbt_unused;
+} p;
+
+// Activation scales matching model_k.cpp build_f8
+const float S_UP   = 8.0;
+const float S_N    = 32.0;
+const float S_O    = 8.0;
+const float S_X1   = 8.0;
+const float S_H    = 8.0;
+const float S_M    = 8.0;
+
+// Deterministic byte offsets in p.wf8 and float offsets in p.sf8 for this layer
+#if MODE == 2
+const int B_WU   = (4 * C) * CIN;
+const int R_WU   = 4 * C;
+#else
+const int B_WU   = 0;
+const int R_WU   = 0;
+#endif
+const int O_WU   = 0;
+const int S_WU   = 0;
+
+const int O_WQKV = O_WU + B_WU;
+const int S_WQKV = S_WU + R_WU;
+const int B_WQKV = (3 * X) * C;
+const int R_WQKV = 3 * X;
+
+const int O_WO   = O_WQKV + B_WQKV;
+const int S_WO   = S_WQKV + R_WQKV;
+const int B_WO   = C * X;
+const int R_WO   = C;
+
+const int O_W1   = O_WO + B_WO;
+const int S_W1   = S_WO + R_WO;
+const int B_W1   = (4 * C) * C;
+const int R_W1   = 4 * C;
+
+const int O_W2   = O_W1 + B_W1;
+const int S_W2   = S_W1 + R_W1;
+const int B_W2   = C * (4 * C);
+const int R_W2   = C;
+
+const int O_WM   = O_W2 + B_W2;
+const int S_WM   = S_W2 + R_W2;
+
+#define AN(q, c) ((((q) >> 4) * 16 * C) + (((c) >> 4) * 256) + (((q) & 15) * 16) + ((c) & 15))
+#define AM(m, k, ld) ((((k) >> 4) * 256) + (m) * 16 + ((k) & 15))
+#define T32(tb_, nt_) (int(tb_) * 512 + int(nt_) * 256)
+
+const int KV_HALVES = (LIN != 0) ? 4096 : 8192;
+
+shared SH_A {
+    float16_t xs[64 * C];
+    float16_t kv[KV_HALVES];
+    floate4m3_t obuf[4096];
+};
+shared SH_B {
+    float16_t xs_p1_[64 * C];
+    float sf_red[KV_HALVES / 2];
+};
+shared SH_C {
+    float16_t xs_p2_[64 * C];
+    floate4m3_t ebuf_kv[KV_HALVES * 2];
+};
+shared SH_D {
+    float16_t xs_p3_[64 * C];
+    uint ebuf_u[KV_HALVES / 2];
+};
+
+fe4m3vec4 q4(vec4 v) {
+    v = clamp(v, vec4(-448.0), vec4(448.0));
+    return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw));
+}
+#ifdef OSR_ACO
+uint w4(fe4m3vec4 q) { return pack32(floate4m3BitsToUintEXT(q)); }
+#define E8(w, k) uintBitsToFloate4m3EXT(unpack8(w)[k])
+#else
+uint w4(fe4m3vec4 q) {
+    return pack32(u16vec2(pack16(floate4m3BitsToUintEXT(q.xy)), pack16(floate4m3BitsToUintEXT(q.zw))));
+}
+#define E8(w, k) uintBitsToFloate4m3EXT(uint8_t((w) >> (8 * (k))))
+#endif
+#define PUT4(f, i, w) { f[i] = E8(w, 0); f[(i) + 1] = E8(w, 1); f[(i) + 2] = E8(w, 2); f[(i) + 3] = E8(w, 3); }
+
+uvec4 ldt(uint64_t base, int mat, int K, int row0, int k0) {
+    return RU4(base + uint64_t(uint(mat) + uint(((row0 >> 4) * (K >> 5) + (k0 >> 5)) * 512) + 16u * gl_SubgroupInvocationID)).v[0];
+}
+void ld2fa(uvec4 q, out MAA a0, out MAA a1) {
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        a0[i] = E8(q[i >> 2], i & 3);
+        a1[i] = E8(q[2 + (i >> 2)], i & 3);
+    }
+}
+
+void f32_to_mbb(MC v, float scale, out MBB b) {
+    const uint q0 = w4(q4(vec4(v[0], v[1], v[2], v[3]) * scale));
+    const uint q1 = w4(q4(vec4(v[4], v[5], v[6], v[7]) * scale));
+    PUT4(b, 0, q0)
+    PUT4(b, 4, q1)
+}
+void f32_to_m8c(MC v, float scale, out M8C c) {
+    const uint q0 = w4(q4(vec4(v[0], v[1], v[2], v[3]) * scale));
+    const uint q1 = w4(q4(vec4(v[4], v[5], v[6], v[7]) * scale));
+    PUT4(c, 0, q0)
+    PUT4(c, 4, q1)
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint s = gl_SubgroupID & 3u, half_ = gl_SubgroupID >> 2, lane = gl_SubgroupInvocationID;
+    int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+
+    // 1. Staging (and fused up-projection on decoders)
+#if MODE == 2 && defined(FUSE_UP)
+    {
+        int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        U4a LO8 = U4a(p.in_), SK8 = U4a(p.skip);
+        [[unroll]] for (int it = 0; it < (2 * CIN + NTH - 1) / NTH; ++it) {
+            uint i = (tid + uint(it * NTH)) % uint(2 * CIN);
+            int m = int(i) / (CIN / 8), k8 = int(i) % (CIN / 8);
+            int lx = reflect_i(bx + (m & 3), p.w / 2), ly = reflect_i(by + (m >> 2), p.h / 2);
+            uvec4 d = LO8.v[(ly * (p.w / 2) + lx) * (CIN / 8) + k8];
+            vec4 v0 = vec4(unpackFloat2x16(d.x), unpackFloat2x16(d.y)) * S_UP;
+            vec4 v1 = vec4(unpackFloat2x16(d.z), unpackFloat2x16(d.w)) * S_UP;
+            int uo = AM(m, 8 * k8, CIN) >> 2;
+            ebuf_u[uo] = w4(q4(v0));
+            ebuf_u[uo + 1] = w4(q4(v1));
+        }
+        [[unroll]] for (int it = 0; it < 8 * C / NTH; ++it) {
+            uint i = tid + uint(it * NTH);
+            int q = int(i) / (C / 8), c8 = int(i) % (C / 8);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = SK8.v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8) + c8];
+            ST8(xs, AN(q, 8 * c8), d);
+        }
+        barrier();
+        uint g = gl_SubgroupID;
+        Fa SF = Fa(p.sf8), UB = Fa(p.wb + p.o_bf);
+        for (int n0 = 16 * int(g); n0 < 4 * C; n0 += 16 * NSG) {
+            MC r = MC(0.0);
+            [[unroll]] for (int k = 0; k < CIN; k += 32) {
+                MAA a0, a1;
+                MBB b0, b1;
+                ld2fa(ldt(p.wf8, O_WU, CIN, n0, k), a0, a1);
+                coopMatLoad(b0, ebuf_kv, (k >> 4) * 256, 16, CM);
+                coopMatLoad(b1, ebuf_kv, ((k + 16) >> 4) * 256, 16, CM);
+                r = coopMatMulAdd(a0, b0, r);
+                r = coopMatMulAdd(a1, b1, r);
+            }
+            MC sc, bi;
+            GLD(sc, SF, S_WU + n0, 0, CM);
+            GLD(bi, UB, n0, 0, CM);
+            r = r * sc + bi;
+            int m = int(lane & 15u);
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                int n = n0 + 8 * int(lane >> 4) + i;
+                int pos = n / C, c = n % C;
+                int qx = 2 * (m & 3) + (pos & 1), qy = 2 * (m >> 2) + (pos >> 1);
+                int x_idx = AN(qy * 8 + qx, c);
+                xs[x_idx] = float16_t(float(float16_t(r[i])) + float(xs[x_idx]));
+            }
+        }
+        barrier();
+    }
+#else
+    {
+        U4a IN8 = U4a(p.in_);
+        [[unroll]] for (int it = 0; it < 8 * C / NTH; ++it) {
+            uint i = tid + uint(it * NTH);
+            int q = int(i) / (C / 8), c8 = int(i) % (C / 8);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = IN8.v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8) + c8];
+            ST8(xs, AN(q, 8 * c8), d);
+        }
+        barrier();
+    }
+#endif
+
+    // 2. RMSNorm in registers -> MBB xnb[NT] (scaled by S_N)
+    MBB xnb[NT];
+    {
+        MH xt[NT];
+        float ss = 0.0;
+        [[unroll]] for (int k = 0; k < NT; ++k) {
+            coopMatLoad(xt[k], xs, AN(16 * int(s), 16 * k), 16, CM);
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                float v = float(xt[k][i]);
+                ss += v * v;
+            }
+        }
+        ss += subgroupShuffleXor(ss, 16u);
+        float rsq = inversesqrt(ss / float(C)) * S_N;
+        [[unroll]] for (int k = 0; k < NT; ++k) {
+            const uint q0 = w4(q4(vec4(xt[k][0], xt[k][1], xt[k][2], xt[k][3]) * rsq));
+            const uint q1 = w4(q4(vec4(xt[k][4], xt[k][5], xt[k][6], xt[k][7]) * rsq));
+            PUT4(xnb[k], 0, q0)
+            PUT4(xnb[k], 4, q1)
+        }
+    }
+
+    // 3. Attention (HPAR: two heads in parallel per pass, S and P*V in FP16, QKV and Wo in FP8)
+    MC wacc[NTS];
+    [[unroll]] for (int jj = 0; jj < NTS; ++jj) wacc[jj] = MC(0.0);
+
+    Fa SF = Fa(p.sf8);
+    int hb = int(half_);
+    for (int hp = 0; hp < H / 2; ++hp) {
+        int hh = 2 * hp + hb;
+#if !LIN
+        MB qb[2];
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            int rq0 = 32 * hh + 16 * nt;
+            int rk0 = X + 32 * hh + 16 * nt;
+            int rv0 = 2 * X + 32 * hh + 16 * nt;
+            MC rq = MC(0.0), rk = MC(0.0), rv = MC(0.0);
+            [[unroll]] for (int k = 0; k < NT; k += 2) {
+                MAA aq0, aq1, ak0, ak1, av0, av1;
+                ld2fa(ldt(p.wf8, O_WQKV, C, rq0, 16 * k), aq0, aq1);
+                ld2fa(ldt(p.wf8, O_WQKV, C, rk0, 16 * k), ak0, ak1);
+                ld2fa(ldt(p.wf8, O_WQKV, C, rv0, 16 * k), av0, av1);
+                rq = coopMatMulAdd(aq0, xnb[k], rq);
+                rq = coopMatMulAdd(aq1, xnb[k + 1], rq);
+                rk = coopMatMulAdd(ak0, xnb[k], rk);
+                rk = coopMatMulAdd(ak1, xnb[k + 1], rk);
+                rv = coopMatMulAdd(av0, xnb[k], rv);
+                rv = coopMatMulAdd(av1, xnb[k + 1], rv);
+            }
+            MC scq, sck, scv;
+            GLD(scq, SF, S_WQKV + rq0, 0, CM);
+            GLD(sck, SF, S_WQKV + rk0, 0, CM);
+            GLD(scv, SF, S_WQKV + rv0, 0, CM);
+            rq *= scq;
+            rk *= sck;
+            rv *= scv;
+            [[unroll]] for (int i = 0; i < 8; ++i) qb[nt][i] = float16_t(rq[i]);
+            coopMatStore(MH(rk), kv, hb * 2048 + T32(s, nt), 16, CM);
+            coopMatStore(MH(rv), kv, 4096 + hb * 2048 + (2 * int(s) + nt) * 256, 16, RM);
+        }
+        barrier();
+        MC tw[4];
+        [[unroll]] for (int t = 0; t < 4; ++t)
+            GLD(tw[t], Fa(p.wb + p.o_tab), (hh * 64 + 16 * int(s)) * 64 + 16 * t, 64, CM);
+        const float CAP = 20.0 / log(2.0);
+        const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
+        [[unroll]] for (int t = 0; t < 4; ++t) {
+            MC r = MC(0.0);
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                MA a;
+                coopMatLoad(a, kv, hb * 2048 + T32(t, k), 16, RM);
+                r = coopMatMulAdd(a, qb[k], r);
+            }
+            r += tw[t];
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                float z = clamp(r[i], -CAP, CAP);
+                r[i] = exp2(z + C3 * z * z * z + D);
+            }
+            tw[t] = r;
+        }
+        float sum = 0.0;
+        [[unroll]] for (int t = 0; t < 4; ++t)
+            [[unroll]] for (int i = 0; i < 8; ++i) sum += tw[t][i];
+        sum += subgroupShuffleXor(sum, 16u);
+        float inv = 1.0 / sum;
+        MB pb[4];
+        [[unroll]] for (int t = 0; t < 4; ++t)
+            [[unroll]] for (int i = 0; i < 8; ++i) pb[t][i] = float16_t(tw[t][i] * inv);
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            MC o = MC(0.0);
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                MA a;
+                coopMatLoad(a, kv, 4096 + hb * 2048 + (2 * k + nt) * 256, 16, RM);
+                o = coopMatMulAdd(a, pb[k], o);
+            }
+            M8C oe;
+            f32_to_m8c(o, S_O, oe);
+            coopMatStore(oe, obuf, hb * 2048 + (2 * int(s) + nt) * 256, 16, RM);
+        }
+#else
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            int rv0 = 2 * X + 32 * hh + 16 * nt;
+            MC rv = MC(0.0);
+            [[unroll]] for (int k = 0; k < NT; k += 2) {
+                MAA av0, av1;
+                ld2fa(ldt(p.wf8, O_WQKV, C, rv0, 16 * k), av0, av1);
+                rv = coopMatMulAdd(av0, xnb[k], rv);
+                rv = coopMatMulAdd(av1, xnb[k + 1], rv);
+            }
+            MC scv;
+            GLD(scv, SF, S_WQKV + rv0, 0, CM);
+            rv *= scv;
+            coopMatStore(MH(rv), kv, hb * 2048 + (2 * int(s) + nt) * 256, 16, RM);
+        }
+        barrier();
+        MB pb[4];
+        [[unroll]] for (int k = 0; k < 4; ++k)
+            GLD(pb[k], Ha(p.wb + p.o_tab), hh * 4096 + (16 * int(s)) * 64 + 16 * k, 64, CM);
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            MC o = MC(0.0);
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                MA a;
+                coopMatLoad(a, kv, hb * 2048 + (2 * k + nt) * 256, 16, RM);
+                o = coopMatMulAdd(a, pb[k], o);
+            }
+            M8C oe;
+            f32_to_m8c(o, S_O, oe);
+            coopMatStore(oe, obuf, hb * 2048 + (2 * int(s) + nt) * 256, 16, RM);
+        }
+#endif
+        barrier();
+        [[unroll]] for (int h2 = 0; h2 < 2; ++h2) {
+            MBB ob0, ob1;
+            coopMatLoad(ob0, obuf, h2 * 2048 + (2 * int(s) + 0) * 256, 16, RM);
+            coopMatLoad(ob1, obuf, h2 * 2048 + (2 * int(s) + 1) * 256, 16, RM);
+            [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
+                int j = jj * SPLIT + hb;
+                MAA wo0, wo1;
+                ld2fa(ldt(p.wf8, O_WO, X, 16 * j, 32 * (2 * hp + h2)), wo0, wo1);
+                wacc[jj] = coopMatMulAdd(wo0, ob0, wacc[jj]);
+                wacc[jj] = coopMatMulAdd(wo1, ob1, wacc[jj]);
+            }
+        }
+#if H > 2
+        if (hp + 1 < H / 2) barrier();
+#endif
+    }
+
+    // Residual x1 = x + O * Wo + bo -> xs (f16) + ebuf_kv (E4M3 * S_X1)
+    {
+        Fa BO = Fa(p.wb + p.o_bo);
+        [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
+            int j = jj * SPLIT + hb;
+            MC sc, bi;
+            MH xh;
+            GLD(sc, SF, S_WO + 16 * j, 0, CM);
+            GLD(bi, BO, 16 * j, 0, CM);
+            coopMatLoad(xh, xs, AN(16 * int(s), 16 * j), 16, CM);
+            MC x1 = wacc[jj] * sc + bi + MC(xh);
+            coopMatStore(MH(x1), xs, AN(16 * int(s), 16 * j), 16, CM);
+            M8C x1q;
+            f32_to_m8c(x1, S_X1, x1q);
+            coopMatStore(x1q, ebuf_kv, AN(16 * int(s), 16 * j), 16, CM);
+        }
+    }
+    barrier();
+
+    // 4. Split-K MLP in registers (zero barriers inside n0 loop)
+    MC out_t[NTS];
+    {
+        MBB x1b[NT];
+        [[unroll]] for (int k = 0; k < NT; ++k)
+            coopMatLoad(x1b[k], ebuf_kv, AN(16 * int(s), 16 * k), 16, CM);
+
+        MC macc[NT];
+        [[unroll]] for (int j = 0; j < NT; ++j) macc[j] = MC(0.0);
+
+        Fa B1 = Fa(p.wb + p.o_b1);
+        const int n_lo = hb * (2 * C), n_hi = n_lo + 2 * C;
+        for (int n0 = n_lo; n0 < n_hi; n0 += 32) {
+            MBB hb2[2];
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                MC r = MC(0.0);
+                [[unroll]] for (int k = 0; k < NT; k += 2) {
+                    MAA w1a, w1b;
+                    ld2fa(ldt(p.wf8, O_W1, C, n0 + 16 * nt, 16 * k), w1a, w1b);
+                    r = coopMatMulAdd(w1a, x1b[k], r);
+                    r = coopMatMulAdd(w1b, x1b[k + 1], r);
+                }
+                MC sc, bi;
+                GLD(sc, SF, S_W1 + n0 + 16 * nt, 0, CM);
+                GLD(bi, B1, n0 + 16 * nt, 0, CM);
+                r = r * sc + bi;
+                [[unroll]] for (int i = 0; i < 8; ++i) r[i] = gelu_poly(r[i]);
+                f32_to_mbb(r, S_H, hb2[nt]);
+            }
+            [[unroll]] for (int j = 0; j < NT; ++j) {
+                MAA w2a, w2b;
+                ld2fa(ldt(p.wf8, O_W2, 4 * C, 16 * j, n0), w2a, w2b);
+                macc[j] = coopMatMulAdd(w2a, hb2[0], macc[j]);
+                macc[j] = coopMatMulAdd(w2b, hb2[1], macc[j]);
+            }
+        }
+        barrier();
+        // Reduce macc[NT] across the two SPLIT halves via sf_red (<= 16 KB)
+        if (hb == 1) {
+            [[unroll]] for (int jj = 0; jj < NTS; ++jj)
+                coopMatStore(macc[2 * jj], sf_red, (int(s) * NTS + jj) * 256, 16, RM);
+        }
+        barrier();
+        if (hb == 0) {
+            [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
+                MC pt;
+                coopMatLoad(pt, sf_red, (int(s) * NTS + jj) * 256, 16, RM);
+                out_t[jj] = macc[2 * jj] + pt;
+                coopMatStore(macc[2 * jj + 1], sf_red, (int(s) * NTS + jj) * 256, 16, RM);
+            }
+        }
+        barrier();
+        if (hb == 1) {
+            [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
+                MC pt;
+                coopMatLoad(pt, sf_red, (int(s) * NTS + jj) * 256, 16, RM);
+                out_t[jj] = macc[2 * jj + 1] + pt;
+            }
+        }
+        Fa B2 = Fa(p.wb + p.o_b2);
+        [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
+            int j = jj * SPLIT + hb;
+            MC sc, bi;
+            MH xh;
+            GLD(sc, SF, S_W2 + 16 * j, 0, CM);
+            GLD(bi, B2, 16 * j, 0, CM);
+            coopMatLoad(xh, xs, AN(16 * int(s), 16 * j), 16, CM);
+            out_t[jj] = out_t[jj] * sc + bi + MC(xh);
+        }
+    }
+
+    // 5. Output y_<layer> directly from registers (+ stage for FUSE_MERGE)
+    {
+        int q = 16 * int(s) + int(lane & 15u);
+        int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+        bool inside = Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h;
+        [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
+            int j = jj * SPLIT + hb;
+            int c = 16 * j + 8 * int(lane >> 4);
+            uvec4 d = PK8(out_t[jj][0], out_t[jj][1], out_t[jj][2], out_t[jj][3],
+                          out_t[jj][4], out_t[jj][5], out_t[jj][6], out_t[jj][7]);
+            if (inside) U4a(p.out_ + uint64_t(uint((Yi * p.w + Xi) * C + c) * 2u)).v[0] = d;
+#ifdef FUSE_MERGE
+            uint q0 = w4(q4(vec4(out_t[jj][0], out_t[jj][1], out_t[jj][2], out_t[jj][3]) * S_M));
+            uint q1 = w4(q4(vec4(out_t[jj][4], out_t[jj][5], out_t[jj][6], out_t[jj][7]) * S_M));
+            int mo = AM(((q >> 4) << 2) + ((q & 7) >> 1), (((q >> 3) & 1) * 2 + (q & 1)) * C + c, 4 * C) >> 2;
+            ebuf_u[mo] = q0;
+            ebuf_u[mo + 1] = q1;
+#endif
+        }
+    }
+
+#ifdef FUSE_MERGE
+    barrier();
+    {
+        uint g = gl_SubgroupID;
+        Fa MBIAS = Fa(p.wb + p.o_bf);
+        int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        for (int n0 = 16 * int(g); n0 < NOUT; n0 += 16 * NSG) {
+            MC r = MC(0.0);
+            [[unroll]] for (int k = 0; k < 4 * C; k += 32) {
+                MAA a0, a1;
+                MBB b0, b1;
+                ld2fa(ldt(p.wf8, O_WM, 4 * C, n0, k), a0, a1);
+                coopMatLoad(b0, ebuf_kv, (k >> 4) * 256, 16, CM);
+                coopMatLoad(b1, ebuf_kv, ((k + 16) >> 4) * 256, 16, CM);
+                r = coopMatMulAdd(a0, b0, r);
+                r = coopMatMulAdd(a1, b1, r);
+            }
+            MC sc, bi;
+            GLD(sc, SF, S_WM + n0, 0, CM);
+            GLD(bi, MBIAS, n0, 0, CM);
+            r = r * sc + bi;
+            int m = int(lane & 15u), n = n0 + 8 * int(lane >> 4);
+            int px = bx + (m & 3), py = by + (m >> 2);
+            if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] =
+                    PK8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        }
+    }
+#endif
+}

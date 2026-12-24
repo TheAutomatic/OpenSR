@@ -47,7 +47,7 @@ struct ModelRrl : Model {
     bool fp8 = false;         // E4M3 WMMA block variants (rrl_blk*f8) with the E4M3 copy of the blob ("wb8")
     void check_flags(uint32_t) const override {}   // LDR (_ldr variants) and MV at output size (mv_hi) both supported
     // *_v variants: rrl_expo / rrl_feat / rrl_post / rrl_down read colour / depth / motion through views
-    // (OsrContext::direct_in), rrl_down stores an rgba16f output into the game's texture (direct_out), each on its own
+    // (OsrContext::direct_in), rrl_down stores an rgba16f (or OPACK) output into the game's texture (direct_out), each on its own
     bool views(uint32_t) const override { return true; }
     bool views_out_alone() const override { return true; }
     bool tlay = false;        // their transposed-tile versions (rrl_blk*f8t, RRL_TLAY): only after tlay_probe passes
@@ -103,7 +103,6 @@ struct ModelRrl : Model {
     // (dsh) and the dilated / nearest MV (mvd0 / mvd1, mvn) as textures, views 3..7 / UAVs 1..4 of the *_tv / *_tbv kernels
     bool tex = false;
     std::map<std::string, uint32_t> tst;   // their states
-    std::string vs(OsrContext& c) const { return tex ? (c.direct_in ? "_tv" : "_tbv") : c.direct_in ? "_v" : ""; }
     void tex_move(OsrContext& c, bool post) {   // rrl_feat writes mvd / mvn and reads dsh; rrl_post the other way, and ih
         const uint32_t R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, U = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         const int cur = int(c.frames & 1);
@@ -112,10 +111,56 @@ struct ModelRrl : Model {
                             {cur ? "ih1" : "ih0", U}, {cur ? "ih0" : "ih1", R}})
             c.gpu->move(c.B(n), tst[n], s);
     }
+    std::string skip_env, only_env, fastonly_env, c32_sfx, hm_sfx;
+    bool no_k80 = false, dev_t1 = false, dev_ks = false, drs_reset = false, wave32 = false, wave64_all = false, no_c32x = false, k_stats = false;
+
+    enum StageId { S_ENC0, S_ENC1, S_ENC2, S_TUBE0, S_TUBE1, S_TUBE2, S_TUBE3, S_TUBE4, S_TUBE5, S_DEC2, S_DEC1, S_DEC0, S_COUNT };
+    enum FcId { FC_ENC0, FC_ENC1, FC_ENC2, FC_DEC2, FC_DEC1, FC_DEC0, FC_COUNT };
+    struct CachedBlock {
+        const Kernel* k = nullptr;
+        uint64_t addr_src = 0, addr_skip = 0, addr_dst = 0, addr_wb = 0, addr_aux = 0, addr_bf = 0, addr_wb32 = 0, addr_wbp = 0;
+        int o_st = 0, o_emb = 0, fstride = 0;
+        uint32_t wpg = 1, nw = 1;
+        int extra = 0;
+        bool ks2 = false, is_enc = false;
+    } bs_[S_COUNT];
+    struct CachedFc {
+        const Kernel* k = nullptr;
+        uint64_t addr_src = 0, addr_dst = 0, addr_bias = 0, addr_w = 0;
+        int o_w = 0, o_b = 0;
+        bool b32 = false;
+    } fs_[FC_COUNT];
+    const Kernel* k_expo_[2]{};
+    const Kernel* k_feat_[2]{};
+    const Kernel* k_post_[2]{};
+    const Kernel* k_down_[6]{};   // 0: "", 1: "_v", 2: "_i_v", 3: "_io_v", 4: "_op_v", 5: "_iop_v"
+    const Kernel* k_head_ = nullptr;
+    bool head_hx_ = false;
+    uint64_t head_d1_ = 0, head_bias_buf_ = 0, head_wb8_ = 0;
+    int head_wu_ = 0, head_bu_ = 0;
+
+    uint64_t a_color_ = 0, a_depth_ = 0, a_mv_ = 0, a_noise_ = 0, a_expo2_ = 0, a_lum_ = 0;
+    uint64_t a_mvd_[2]{}, a_mve_ = 0, a_mvn_ = 0, a_dsh_ = 0, a_hid_[2]{}, a_feat_ = 0, a_hidp_ = 0, a_u0_ = 0;
+    uint64_t a_aniso_ = 0, a_ajab_ = 0, a_mvec_ = 0, a_ih_[2]{}, a_ohr_ = 0, a_out_ = 0;
+
     explicit ModelRrl(uint32_t p) : P(p) {}
     uint32_t preset() const override { return P == 1 ? OSR_PRESET_L : OSR_PRESET_M; }
 
     void create(OsrContext& c, const std::wstring& dlss) override {
+        if (const char* e = getenv("OSR_RRL_SKIP")) skip_env = e;
+        if (const char* e = getenv("OSR_RRL_ONLY")) only_env = e;
+        if (const char* e = getenv("OSR_RRL_FASTONLY")) fastonly_env = e;
+        if (const char* e = getenv("OSR_RRL_C32_SFX")) c32_sfx = e;
+        if (const char* e = getenv("OSR_RRL_HM_SFX")) hm_sfx = e;
+        no_k80 = getenv("OSR_RRL_NO_K80") != nullptr;
+        dev_t1 = getenv("OSR_RRL_T1") != nullptr;
+        dev_ks = getenv("OSR_RRL_KS") != nullptr;
+        drs_reset = getenv("OSR_RRL_DRS_RESET") != nullptr;
+        wave32 = getenv("OSR_RRL_WAVE32") != nullptr;
+        wave64_all = getenv("OSR_RRL_WAVE64_ALL") != nullptr;
+        no_c32x = getenv("OSR_RRL_NO_C32X") != nullptr;
+        k_stats = getenv("OSR_K_STATS") != nullptr;
+
         std::string wl;
         load_rrl_blob(dlss, P, blob, wl, c.cache_root);
         c.log("%s", wl.c_str());
@@ -133,8 +178,11 @@ struct ModelRrl : Model {
         // the Vulkan device exists only when an ELF was missing from the cache: with a warm cache the E4M3 support
         // follows from an FP8 kernel ELF being there (the cache is per adapter and driver), else the device is made
         // (Vulkan host: what the game's device was made with)
-        fp8 = !c.rdna3 && !c.rdna2 && !getenv("OSR_NO_FP8") && (c.gpu->host() ? c.gpu->vk_family() == 4 : c.vkc ? c.vkc->fp8
-                                              : c.gpu->elf_cached(osr::u8::text(c.spv / "rrl_blk64_0f8.spv"), 32) || c.gpu->compiler().fp8);
+        fp8 = !c.rdna3 && !c.rdna2 && !getenv("OSR_NO_FP8") &&
+              (c.gpu->host() ? c.gpu->vk_family() == 4
+               : c.vkc       ? c.vkc->fp8
+                             : c.gpu->elf_cached(osr::u8::text(c.spv / "rrl_tlay_probe.spv"), 32) ||
+                                   c.gpu->elf_cached(osr::u8::text(c.spv / "rrl_blk64_0f8.spv"), 32) || c.gpu->compiler().fp8);
         if (fp8) {   // byte i = E4M3 code of blob half i (the block kernels read the matrices from here)
             std::vector<uint8_t> w8((blob.bytes.size() / 2 + 255) & ~size_t(255), 0);
             for (size_t i = 0; i < blob.bytes.size() / 2; ++i) w8[i] = e4m3_code(uint16_t(blob.bytes[2 * i] | (blob.bytes[2 * i + 1] << 8)));
@@ -145,19 +193,27 @@ struct ModelRrl : Model {
                 std::vector<uint8_t> wp(w8.size());
                 for (size_t c0 = 0; c0 + 32 <= w8.size(); c0 += 32)
                     for (size_t i = 0; i < 32; ++i) wp[c0 + i] = w8[c0 + ((i >> 3) == 1 ? i + 8 : (i >> 3) == 2 ? i - 8 : i)];
-                if (P == 1) {   // the L's C = 32 blocks (rrl_block_c32x.comp) read this one; the C >= 64 blocks the tile-major one below
+                if (P == 1) {   // non-c32x fallback reads wb8p; c32x and C >= 64 blocks read wb8t below
                     c.mk("wb8p", wp.size());
                     c.gpu->upload(c.B("wb8p"), wp.data(), wp.size());
                 }
-                {   // wb8t: the matrices of the C >= 64 blocks tile-major (rrl_block.comp ldt): each 16-row x 32-k tile pair is 512
-                    // contiguous bytes (lane l at 16 l), so a 16-byte-per-lane load touches 4 whole cache lines, not 16 pieces of 32 bytes
+                {   // wb8t: the matrices of the blocks and fast ups tile-major (rrl_block.comp / rrl_block_c32x.comp ldt): each 16-row x 32-k
+                    // tile pair is 512 contiguous bytes (lane l at 16 l), so a 16-byte-per-lane load touches 4 whole cache lines
                     std::vector<uint8_t> wt = wp;
-                    auto tile = [&](const std::string& name, uint32_t rows, uint32_t K) {
-                        const size_t m = blob.at(name) / 2;
+                    auto tile_at = [&](size_t m, uint32_t rows, uint32_t K) {
                         for (uint32_t r = 0; r < rows; ++r)
                             for (uint32_t k = 0; k < K; ++k)
                                 wt[m + (size_t(r / 16) * (K / 32) + k / 32) * 512 + ((r % 16) + 16 * ((k % 32) / 16)) * 16 + k % 16] = wp[m + size_t(r) * K + k];
                     };
+                    auto tile = [&](const std::string& name, uint32_t rows, uint32_t K) { tile_at(blob.at(name) / 2, rows, K); };
+                    if (P == 1) {
+                        for (const char* s : {"enc0", "dec0"}) {
+                            const std::string n = s;
+                            tile(n + ".wqv", 128, 32), tile(n + ".wo", 32, 64), tile(n + ".w1", 128, 32), tile(n + ".w2", 32, 128);
+                        }
+                        tile_at(blob.at("enc0.we1") / 2, 32, 32);
+                        tile_at(blob.at("enc0.we1") / 2 + 1088, 32, 32);
+                    }
                     for (const char* s : {"enc1", "enc2", "tube0", "tube1", "tube2", "tube3", "tube4", "tube5", "dec2", "dec1"}) {
                         const uint32_t C = s[0] == 't' ? 128 : s[3] == '2' ? 96 : 64, X = C <= 64 ? 64 : 128, HID = 4 * C;
                         const std::string n = s;
@@ -165,6 +221,8 @@ struct ModelRrl : Model {
                     }
                     tile("enc0.wm", 64, 128), tile("enc1.wm", 96, 256), tile("enc2.wm", 128, 384);   // the merges in the next block's staging
                     if (P == 2) tile("enc0.wm80", 64, 96);   // the M enc1 merge as 5 k tiles
+                    tile("dec2.wu", 4 * 96, 128), tile("dec1.wu", 4 * 64, 96);
+                    if (blob.off.count("dec0.wu")) tile("dec0.wu", 4 * 32, 64);
                     c.mk("wb8t", wt.size());
                     c.gpu->upload(c.B("wb8t"), wt.data(), wt.size());
                 }
@@ -191,7 +249,7 @@ struct ModelRrl : Model {
             fx = !tlay || getenv("OSR_RRL_EXACT") ? "" : fast ? "xf" : "x";
             nocl = fx == "xf" && bounded() && !getenv("OSR_RRL_CLAMP");
             nocl32 = P == 1 && fx == "xf" && bounded_st({"enc0", "dec0"}) && !getenv("OSR_RRL_CLAMP");
-            if (P == 1 && fx == "xf") {   // rrl_block_c32x.comp ld2a: the 32-byte chunks of wb8p start at the weight rows
+            if (P == 1 && fx == "xf") {   // rrl_block_c32x.comp: the 32-byte chunks start at the weight rows
                 for (const char* k : {"enc0.g1", "dec0.g1", "enc0.we1", "dec0.wu"})
                     if (blob.at(k) / 2 % 32) throw std::runtime_error(std::string("RRLite: ") + k + " not 32-element aligned");
                 c.log("RRLite L C=32 fast blocks: %s", nocl32 ? "E4M3 conversions without the clamp" : "clamped E4M3 conversions");
@@ -294,14 +352,37 @@ struct ModelRrl : Model {
         }
         c.mk("noise", 4096);
         c.gpu->upload(c.B("noise"), blob.noise.data(), 4096);
-        // activations (E4M3 arena tensors), one buffer per tensor (aliasing left to the optimisation work)
+        // activations (E4M3 arena tensors), optional arena aliasing via OSR_RRL_ARENA=1
+        const bool alias_acts = (tlay || h8) && getenv("OSR_RRL_ARENA") && !k_stats;
+        auto al256 = [](uint64_t sz) { return (sz + 255ull) & ~255ull; };
         if (P == 1) c.mk("e0", N * 32);
         if (!tlay && !h8) c.mk("p0", N / 4 * 64), c.mk("p1", N / 16 * 96), c.mk("p2", N / 64 * 128);   // tlay: merges in the blocks (MFUSE)
         c.mk("e1", N / 4 * 64), c.mk("e2", N / 16 * 96);
-        c.mk("tA", N / 64 * 128), c.mk("tB", N / 64 * 128), c.mk("u2", N / 16 * 96), c.mk("d2", N / 16 * 96), c.mk("u1", N / 4 * 64);
-        if (!hm) c.mk("d1", N / 4 * 64);   // M with the head in dec1 (hm): no d1 tensor
+        const uint64_t sz_t = N / 64 * 128, sz_m2 = N / 16 * 96, sz_m1 = N / 4 * 64;
+        const uint64_t sz_feat = uint64_t(Wn + 2) * (Hn + 2) * 20 * 2, sz_ohr = I * 4;
+        if (alias_acts) {
+            const uint64_t off_b1 = al256(hm ? std::max({sz_t, sz_m2, sz_ohr}) : std::max({sz_t, sz_m2, sz_m1}));
+            const uint64_t off_b2 = off_b1 + al256(hm ? std::max(sz_t, sz_m1) : std::max({sz_t, sz_m1, sz_ohr}));
+            const uint64_t arena_sz = std::max(sz_feat, off_b2 + al256(sz_m2));
+            c.mk("arena", arena_sz);
+            const Buffer& ar = c.B("arena");
+            auto alias = [&](const char* nm, uint64_t off, uint64_t sz) {
+                Buffer sub;
+                sub.addr = ar.addr + off;
+                sub.size = sz;
+                c.b[nm] = sub;
+            };
+            alias("feat", 0, sz_feat);
+            alias("tA", 0, sz_t), alias("d2", 0, sz_m2);
+            if (hm) alias("ohr", 0, sz_ohr);
+            else alias("d1", 0, sz_m1), alias("ohr", off_b1, sz_ohr);
+            alias("tB", off_b1, sz_t), alias("u1", off_b1, sz_m1), alias("u2", off_b2, sz_m2);
+        } else {
+            c.mk("tA", sz_t), c.mk("tB", sz_t), c.mk("u2", sz_m2), c.mk("d2", sz_m2), c.mk("u1", sz_m1);
+            if (!hm) c.mk("d1", sz_m1);   // M with the head in dec1 (hm): no d1 tensor
+            c.mk("feat", sz_feat);         // one pixel more on each far side (shifted windows)
+        }
         if (P == 2 && !fp8) c.mk("u0", N * 32);   // L: the dec0 up runs inside the dec0 block (rrl_blk32_2h UPFUSE), M FP8 in the head (rrl_head1u)
-        c.mk("feat", uint64_t(Wn + 2) * (Hn + 2) * 20 * 2);   // one pixel more on each far side (shifted windows)
         // frame state
         c.mk("expo2", 256), c.mk("lum", 4 * (gdiv(960 * 540, 512) + 16));
         {   // read from the process environment as it is now (the host may set it before each Create)
@@ -313,15 +394,15 @@ struct ModelRrl : Model {
             // them off whatever the host gave (diagnosis)
             const bool env0 = GetEnvironmentVariableA("OSR_RRL_TEX", v, sizeof v) && v[0] == '0';
             const bool t = !env0 && ((c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_HISTORY_TEX) != 0 : true);
-            tex = t && !blf.empty() && c.views_ok && !c.rdna3 && !c.gpu->vk();
-            const char* why = blf.empty() ? "the RTX history filter" : !c.views_ok ? "no views" : c.rdna3 ? "RX 7000" : c.gpu->vk() ? "Vulkan" : "";
+            tex = t && !blf.empty() && c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk();
+            const char* why = blf.empty() ? "the RTX history filter" : !c.views_ok ? "no views" : c.rdna3 ? "RX 7000" : c.rdna2 ? "RX 6000" : c.gpu->vk() ? "Vulkan" : "";
             c.log("history filter: %s%s%s%s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)",
                   tex ? ", history in textures (hardware sampler)" : t ? ", history in buffers (textures need the fast filter, views and an RX 9000 on D3D12: " : env0 ? ", history in buffers (OSR_RRL_TEX=0)" : ", history in buffers (turned off by the host)",
                   !tex && t ? why : "", !tex && t ? ")" : "");
         }
         for (const char* n : {"mve", "hid0", "hid1", "ajab", "mvec"}) c.mk(n, R * 4);
         for (const char* n : {"hidp", "aniso"}) c.mk(n, R * 8);
-        c.mk("ohr", I * 4);
+        if (!alias_acts) c.mk("ohr", sz_ohr);
         if (tex) {   // no address: the kernels reach them through views (frame block 0)
             c.b["ih0"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT), c.b["ih1"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT);
             c.b["dsh"] = c.gpu->create_tex(Wd, Hd, DXGI_FORMAT_R10G10B10A2_UNORM);
@@ -366,6 +447,81 @@ struct ModelRrl : Model {
             for (const char* n : {"rrl_fc2_0_64", fp8 ? (tlay && fxs("rrl_head1u") == "xf" ? "rrl_head1ux" : "rrl_head1u") : "rrl_head1"}) c.K(kname(n));
         if (tlay || h8)   // the merges in the staging of the next block (MFUSE)
             for (const char* n : {P == 1 ? "rrl_blk64_0m32f8t" : "rrl_blk64_0mf8t", "rrl_blk96_0mf8t", "rrl_blk128_0mf8t"}) c.K((h8 ? h8n(n) : n) + fxs(n));
+
+        // Cache kernel pointers, block/fc descriptors, and fixed buffer addresses once so evaluate() does zero getenv/map/string work
+        a_color_ = c.B("color").addr, a_depth_ = c.B("depth").addr, a_mv_ = c.B("mv").addr;
+        a_noise_ = c.B("noise").addr, a_expo2_ = c.B("expo2").addr, a_lum_ = c.B("lum").addr;
+        a_mvd_[0] = c.B("mvd0").addr, a_mvd_[1] = c.B("mvd1").addr;
+        a_mve_ = c.B("mve").addr, a_mvn_ = c.B("mvn").addr, a_dsh_ = c.B("dsh").addr;
+        a_hid_[0] = c.B("hid0").addr, a_hid_[1] = c.B("hid1").addr;
+        a_feat_ = c.B("feat").addr, a_hidp_ = c.B("hidp").addr;
+        a_u0_ = (P == 1 || fp8) ? 0 : c.B("u0").addr;
+        a_aniso_ = c.B("aniso").addr, a_ajab_ = c.B("ajab").addr, a_mvec_ = c.B("mvec").addr;
+        a_ih_[0] = c.B("ih0").addr, a_ih_[1] = c.B("ih1").addr;
+        a_ohr_ = c.B("ohr").addr, a_out_ = c.B("out").addr;
+
+        if (ldr.empty()) {
+            k_expo_[0] = &c.K("rrl_expo");
+            if (c.views_ok) k_expo_[1] = &c.K("rrl_expo_v");
+        }
+        if (!skip("rrl_feat")) {
+            const std::string fn = "rrl_feat" + ldr + (feat8 ? "_f8" : "") + blf + featx;
+            k_feat_[0] = &k64(c, fn + (tex ? "_tbv" : ""));
+            if (c.views_ok) k_feat_[1] = &k64(c, fn + (tex ? "_tv" : "_v"));
+        }
+        if (!skip("rrl_post")) {
+            const std::string pn = (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx;
+            k_post_[0] = &k64(c, pn + (tex ? "_tbv" : ""));
+            if (c.views_ok) k_post_[1] = &k64(c, pn + (tex ? "_tv" : "_v"));
+        }
+        if (!skip("rrl_down")) {
+            const std::string dn = "rrl_down" + ldr + featx;
+            k_down_[0] = &k64(c, dn);
+            if (c.views_ok) {
+                k_down_[1] = &k64(c, dn + "_v");
+                k_down_[2] = &k64(c, dn + "_i_v");
+                k_down_[3] = &k64(c, dn + "_io_v");
+                if (!c.gpu->vk()) {
+                    k_down_[4] = &k64(c, dn + "_op_v");
+                    k_down_[5] = &k64(c, dn + "_iop_v");
+                }
+            }
+        }
+        if (P == 1) prep_block(c, S_ENC0, "rrl_blk32_1", "feat", nullptr, "e0", true, "enc0");
+        if (tlay || h8) {
+            prep_block(c, S_ENC1, "rrl_blk64_0", P == 1 ? "e0" : "feat", nullptr, "e1", true, "enc1", "enc0");
+            prep_block(c, S_ENC2, "rrl_blk96_0", "e1", nullptr, "e2", true, "enc2", "enc1");
+            prep_block(c, S_TUBE0, "rrl_blk128_0", "e2", nullptr, "tA", true, "tube0", "enc2");
+        } else {
+            if (P == 1) prep_fc(c, FC_ENC0, "rrl_fc1_32_64", "e0", "p0", "enc0.wm", "enc0.bm");
+            else prep_fc(c, FC_ENC0, "rrl_fc2_0_64", "feat", "p0", "enc0.wm", "enc0.bm");
+            prep_block(c, S_ENC1, "rrl_blk64_0", "p0", nullptr, "e1", true, "enc1");
+            prep_fc(c, FC_ENC1, "rrl_fc1_64_96", "e1", "p1", "enc1.wm", "enc1.bm");
+            prep_block(c, S_ENC2, "rrl_blk96_0", "p1", nullptr, "e2", true, "enc2");
+            prep_fc(c, FC_ENC2, "rrl_fc1_96_128", "e2", "p2", "enc2.wm", "enc2.bm");
+            prep_block(c, S_TUBE0, "rrl_blk128_0", "p2", nullptr, "tA", true, "tube0");
+        }
+        const char* tsrc[6] = {"p2", "tA", "tB", "tA", "tB", "tA"};
+        const char* tdst[6] = {"tA", "tB", "tA", "tB", "tA", "tB"};
+        for (int k = 1; k < 6; ++k)
+            prep_block(c, StageId(S_TUBE0 + k), "rrl_blk128_0", tsrc[k], nullptr, tdst[k], k % 2 == 0, "tube" + std::to_string(k));
+        prep_fc(c, FC_DEC2, "rrl_fc3_128_96", "tB", "u2", "dec2.wu", "dec2.bu");
+        prep_block(c, S_DEC2, "rrl_blk96_2", "u2", "e2", "d2", false, "dec2");
+        prep_fc(c, FC_DEC1, "rrl_fc3_96_64", "d2", "u1", "dec1.wu", "dec1.bu");
+        prep_block(c, S_DEC1, "rrl_blk64_2", "u1", "e1", hm ? nullptr : "d1", false, "dec1");
+        if (P == 1) prep_block(c, S_DEC0, "rrl_blk32_2h", "d1", "e0", nullptr, false, "dec0");
+        else if (!hm && fp8) {
+            head_hx_ = tlay && fxs("rrl_head1u") == "xf";
+            if (!skip("rrl_head1u")) k_head_ = &c.K(head_hx_ ? "rrl_head1ux" : "rrl_head1u");
+            head_d1_ = c.B("d1").addr;
+            head_bias_buf_ = c.B(head_hx_ ? "bu32" : "wb").addr;
+            head_wb8_ = c.B("wb8").addr;
+            head_wu_ = int(blob.at("dec0.wu"));
+            head_bu_ = head_hx_ ? bu_off.at("dec0.bu") : int(blob.at("dec0.bu"));
+        } else if (!hm) {
+            prep_fc(c, FC_DEC0, "rrl_fc3_64_32", "d1", "u0", "dec0.wu", "dec0.bu");
+            if (!skip("rrl_head1")) k_head_ = &c.K("rrl_head1");
+        }
     }
 
     // window shifts (x86 0xad600 / 0xadb60, toggled every frame; RTX dumps): even frames encoders / even tube blocks
@@ -420,8 +576,7 @@ struct ModelRrl : Model {
     // OSR_K_STATS=1 (test kits): the network's tensors and the frame state frames 0 and 1 left (model_k.cpp stats): E4M3
     // tensors decoded per byte, the rest as f16
     void stats(OsrContext& c) override {
-        static const bool on = getenv("OSR_K_STATS") != nullptr;
-        if (!on || (c.frames != 1 && c.frames != 2)) return;
+        if (!k_stats || (c.frames != 1 && c.frames != 2)) return;
         auto one = [&](const char* n, bool e8) {
             if (!c.b.count(n)) return;
             const Buffer& b = c.B(n);
@@ -451,13 +606,12 @@ struct ModelRrl : Model {
         for (const char* n : {"e0", "e1", "e2", "tA", "tB", "u2", "d2", "u1", "d1"}) one(n, true);
         for (const char* n : {"hid0", "hid1", "aniso", "ajab", "mvec", "out"}) one(n, false);
     }
-    static bool skip(const char* k) { const char* sk = getenv("OSR_RRL_SKIP"); return sk && (strstr(sk, k) || strstr(k, sk)); }   // development: timing ablation
+    bool skip(const char* k) const { return !skip_env.empty() && (strstr(skip_env.c_str(), k) || strstr(k, skip_env.c_str())); }   // development: timing ablation
     std::string fxs(const std::string& n) const {   // development: OSR_RRL_FASTONLY=a,b,... limits the FAST kernels to names holding one of them
-        const char* o = getenv("OSR_RRL_FASTONLY");
         // the tube0 merge kernel always clamps; the others take the "xfc" twins when the bounds do not hold
         const std::string f = fx == "xf" && !nocl && n.find("rrl_blk128_0mf8t") == std::string::npos ? "xfc" : fx;
-        if (!o) return fx == "x" && n.find("rrl_blk128") == std::string::npos && n.find("_2f8t") == std::string::npos ? "" : f;
-        const std::string l = o;
+        if (fastonly_env.empty()) return fx == "x" && n.find("rrl_blk128") == std::string::npos && n.find("_2f8t") == std::string::npos ? "" : f;
+        const std::string& l = fastonly_env;
         for (size_t a = 0, b; a <= l.size(); a = b + 1) {
             b = l.find(',', a);
             if (b == std::string::npos) b = l.size();
@@ -467,8 +621,8 @@ struct ModelRrl : Model {
     }
     std::string kname(const char* n) const {   // FP8 twin of a C >= 64 block kernel
         const std::string s = n;
-        if (h8) {   // RDNA3: the h8 twins of the fast blocks and ups, the rest exact
-            if (s.rfind("rrl_blk32", 0) == 0) return fxs(s + "_f8t") != "" && !getenv("OSR_RRL_NO_C32X") ? s + (nocl32 ? "_h8txf" : "_h8txfc") : s;
+        if (h8) {   // RDNA3 / RX 6000: the h8 twins of the fast blocks and ups, the rest exact
+            if (s.rfind("rrl_blk32", 0) == 0) return fxs(s + "_f8t") != "" && !no_c32x ? s + (nocl32 ? "_h8txf" : "_h8txfc") : s;
             if (s.rfind("rrl_blk", 0) == 0 && s.rfind("rrl_blk32", 0) != 0) {
                 const std::string f = fxs(s + "f8t");
                 return f.empty() ? s : s + "h8t" + f;
@@ -478,83 +632,106 @@ struct ModelRrl : Model {
         if (s == "rrl_fc1_32_64") return s + l8 + (tlay && !l8.empty() ? "t" : "");   // _f8t: rrl_fc1_c32.comp
         if (s.rfind("rrl_blk32", 0) == 0) {   // _f8t: RRL_TLAY; _f8txf / _f8txfc: the fast profile (rrl_block_c32x.comp)
             const std::string k = s + l8 + (tlay && !l8.empty() ? "t" : "");
-            const bool off = getenv("OSR_RRL_NO_C32X") != nullptr;   // development: A/B against the standard C = 32 kernels
-            return tlay && !l8.empty() && fx == "xf" && !off && fxs(k) != "" ? k + (nocl32 ? "xf" : "xfc") : k;
+            return tlay && !l8.empty() && fx == "xf" && !no_c32x && fxs(k) != "" ? k + (nocl32 ? "xf" : "xfc") : k;
         }
         const bool twin = (s.rfind("rrl_blk", 0) == 0 && s.rfind("rrl_blk32", 0) != 0) || (s.rfind("rrl_fc", 0) == 0 && s != "rrl_fc1_32_64");
         if (fp8 && tlay && s.rfind("rrl_fc3", 0) == 0) return s + (fxs(s) == "xf" ? "f8x" : "f8");   // f8x: FAST up (RDNA4 element order)
         return fp8 && twin ? s + (tlay && s.rfind("rrl_blk", 0) == 0 ? "f8t" + fxs(s + "f8t") : "f8") : s;
     }
     std::string hmk() const {   // the M dec1 block with the head (OSR_RRL_HM_SFX: development A/B suffix, "_x" = rrl_head1ux bits)
-        const char* sf = getenv("OSR_RRL_HM_SFX");
-        return kname("rrl_blk64_2") + "h" + (sf ? sf : "");
+        return kname("rrl_blk64_2") + "h" + hm_sfx;
     }
     uint32_t rw_ = 0, rh_ = 0;   // this frame's render size
     uint32_t need(uint32_t n, bool x) const {   // pixels of a level n wide / high (n = the 32-aligned size >> k) that cover the render
         const uint32_t r = x ? rw_ : rh_, s = al32(r) / n;
         return (r + s - 1) / s;
     }
-    void block(OsrContext& c, const char* kern, const char* src, const char* skip, const char* dst, uint32_t w, uint32_t h, bool enc,
-               uint64_t frame, const std::string& st, uint64_t dst_addr = 0, const char* mst = nullptr) {
-        if (const char* sk = getenv("OSR_RRL_SKIP"); sk && strstr(kern, sk)) return;   // development: leave a kernel out (timing ablation)
-        if (const char* o = getenv("OSR_RRL_ONLY"); o && st != o) return;   // development: time one stage (output is garbage)
+    void prep_block(OsrContext& c, StageId id, const char* kern, const char* src, const char* skip_buf, const char* dst, bool enc,
+                    const std::string& st, const char* mst = nullptr) {
+        CachedBlock& b = bs_[id];
+        if (!skip_env.empty() && strstr(kern, skip_env.c_str())) return;
+        if (!only_env.empty() && st != only_env) return;
+        const bool up = P == 1 && st == "dec0";
+        const bool hd = hm && st == "dec1";
+        std::string kn = hd ? hmk() : mst ? std::string(kern) + (P == 1 && strstr(kern, "blk64") ? "m32" : "m") + (h8 ? "h8t" : "f8t") + fxs(std::string(kern) + "mf8t") + (feat8 && !strcmp(mst, "enc0") && P == 2 ? "e8" : "") : kname(kern);
+        const bool k80 = mst && P == 2 && !strcmp(mst, "enc0") && kn.find("txf") != std::string::npos && !no_k80;
+        if (feat8 && P == 1 && st == "enc0") kn += "e8";
+        if (!c32_sfx.empty() && kn.find("rrl_blk32") == 0 && kn.find("txf") != std::string::npos) kn += c32_sfx;
+        const bool x32 = strstr(kern, "blk32") && kn.find("txf") != std::string::npos;
+        b.k = &c.K(kn);
+        b.addr_src = c.B(src).addr;
+        b.addr_skip = skip_buf ? c.B(skip_buf).addr : 0;
+        b.addr_dst = dst ? c.B(dst).addr : 0;
+        b.addr_wb = c.B("wb").addr;
+        b.o_st = int(blob.at(st + ".g1"));
+        b.o_emb = st == "enc0" ? int(blob.at("enc0.we1")) : up ? int(blob.at("dec0.wu")) : mst ? int(blob.at(std::string(mst) + (k80 ? ".wm80" : ".wm"))) : 0;
+        b.fstride = up ? int(blob.at("dec0.bu")) : mst ? int(blob.at(std::string(mst) + ".bm")) : 20;
+        b.addr_aux = hd ? c.B("hu").addr : fp8 ? c.B("wb8").addr : 0;
+        if (P == 1 && fp8 && (st == "enc0" || st == "dec0")) {
+            b.extra = 1;
+            b.addr_bf = c.B("bf32").addr + (st == "dec0" ? 4096 : 0);
+            if (x32) b.extra = 2, b.addr_wb32 = c.B("wb32").addr, b.addr_wbp = c.B("wb8t").addr;
+        } else if (P == 1 && h8 && (st == "enc0" || st == "dec0")) {
+            if (x32) b.extra = 2, b.addr_bf = 0, b.addr_wb32 = c.B("wb32").addr, b.addr_wbp = 0;
+        } else if (fp8) {
+            b.extra = 3, b.addr_wb32 = c.B("wb32").addr, b.addr_wbp = c.B(strstr(kern, "blk32") ? "wb8p" : "wb8t").addr;
+        } else if (h8) {
+            b.extra = 3, b.addr_wb32 = c.B("wb32").addr, b.addr_wbp = c.B("wb16t").addr;
+        }
+        uint32_t wpg = strstr(kern, "blk64") || strstr(kern, "blk96") || (x32 && st == "enc0") ? 1 : strstr(kern, "blk128") ? (fp8 || kn.find("h8t") != std::string::npos ? 4 : 2) : 4;
+        if (dev_t1 && strstr(kern, "blk128") && !mst) wpg = 1;
+        const uint32_t nw = (wpg == 1 || x32) && kn.find("txf") != std::string::npos && (x32 || kn.find("h8t") == std::string::npos) ? 2 : 1;
+        b.wpg = wpg, b.nw = nw, b.is_enc = enc;
+        b.ks2 = (wpg == 4 && dev_ks && strstr(kern, "blk128") && kn.find("txf") != std::string::npos);
+    }
+    void prep_fc(OsrContext& c, FcId id, const char* kern, const char* src, const char* dst, const std::string& wk, const std::string& bk) {
+        CachedFc& f = fs_[id];
+        if (!skip_env.empty() && strstr(kern, skip_env.c_str())) return;
+        if (!only_env.empty() && ("up" + wk.substr(3, 1)) != only_env) return;
+        const std::string kn = kname(kern);
+        f.b32 = kn.size() > 3 && kn.compare(kn.size() - 2, 2, "8x") == 0;
+        f.k = &c.K(kn);
+        f.addr_src = c.B(src).addr;
+        f.addr_dst = c.B(dst).addr;
+        f.addr_bias = c.B(f.b32 ? "bu32" : "wb").addr;
+        f.o_w = int(blob.at(wk));
+        f.o_b = f.b32 ? bu_off.at(bk) : int(blob.at(bk));
+        f.addr_w = fp8 ? (f.b32 ? c.B("wb8t").addr : c.B("wb8").addr) : h8 ? c.B("wb").addr : 0;
+    }
+    void run_block(OsrContext& c, StageId id, uint32_t w, uint32_t h, uint64_t frame, uint64_t dst_addr = 0) const {
+        const CachedBlock& b = bs_[id];
+        if (!b.k) return;
         const bool odd = frame & 1;
-        const int sx = enc ? (odd ? 0 : 2) : (odd ? 2 : 0), sy = enc ? 2 : 0;
+        const int sx = b.is_enc ? (odd ? 0 : 2) : (odd ? 2 : 0), sy = b.is_enc ? 2 : 0;
         uint32_t nwx = (w + sx + 3) / 4, nwy = (h + sy + 3) / 4;
-        if ((fp8 || h8) && !enc) {   // decoders (RX 9000, RX 7000 fast): windows wholly in the 32-alignment padding feed nothing (the heads and the ups read render rows only)
+        if ((fp8 || h8) && !b.is_enc) {
             nwx = std::min(nwx, (need(w, true) + sx + 3) / 4);
             nwy = std::min(nwy, need(h, false) / 4 + (need(h, false) % 4 != 0));
         }
         PC pc;
-        pc.a(c.B(src)).a(skip ? c.B(skip).addr : 0).a(dst_addr ? dst_addr : c.B(dst).addr).a(c.B("wb"));
-        const bool up = P == 1 && st == "dec0";   // UPFUSE: o_emb / fstride = the up matrix / bias
-        pc.i(int(w)).i(int(h)).i(sx).i(sy).i(int(blob.at(st + ".g1")));
-        const bool hd = hm && st == "dec1";
-        std::string kn = hd ? hmk() : mst ? std::string(kern) + (P == 1 && strstr(kern, "blk64") ? "m32" : "m") + (h8 ? "h8t" : "f8t") + fxs(std::string(kern) + "mf8t") + (feat8 && !strcmp(mst, "enc0") && P == 2 ? "e8" : "") : kname(kern);
-        // the M enc1 fast kernels take the features' merge as 5 k tiles (wm80, rrl_block.comp stage_xf), the others the 4 x 32 of wm
-        const bool k80 = mst && P == 2 && std::string(mst) == "enc0" && kn.find("txf") != std::string::npos && !getenv("OSR_RRL_NO_K80");   // OSR_RRL_NO_K80: development (kernels built with NOK80)
-        // MFUSE (transposed-tile variants *mf8t / *m32f8t): o_emb / fstride = the merge before the block (stage mst's wm / bm)
-        pc.i(st == "enc0" ? int(blob.at("enc0.we1")) : up ? int(blob.at("dec0.wu")) : mst ? int(blob.at(std::string(mst) + (k80 ? ".wm80" : ".wm"))) : 0)
-            .i(up ? int(blob.at("dec0.bu")) : mst ? int(blob.at(std::string(mst) + ".bm")) : 20);
-        pc.a(hd ? c.B("hu").addr : fp8 ? c.B("wb8").addr : 0);
-        if (feat8 && P == 1 && st == "enc0") kn += "e8";
-        if (const char* sf = getenv("OSR_RRL_C32_SFX"); sf && kn.find("rrl_blk32") == 0 && kn.find("txf") != std::string::npos) kn += sf;   // development: A/B spv
-        const bool x32 = strstr(kern, "blk32") && kn.find("txf") != std::string::npos;   // rrl_block_c32x.comp
-        if (P == 1 && fp8 && (st == "enc0" || st == "dec0")) {
-            pc.a(c.B("bf32").addr + (st == "dec0" ? 4096 : 0));
-            if (x32) pc.a(c.B("wb32").addr).a(c.B("wb8p").addr);
-        } else if (P == 1 && h8 && (st == "enc0" || st == "dec0")) {
-            if (x32) pc.a(uint64_t(0)).a(c.B("wb32").addr).a(uint64_t(0));
-        } else if (fp8) pc.a(c.B("wb32").addr).a(c.B(strstr(kern, "blk32") ? "wb8p" : "wb8t").addr);
-        else if (h8) pc.a(c.B("wb32").addr).a(c.B("wb16t").addr);
-        // windows per group (RRL_WPG of the variant, runtime/CMakeLists.txt): 4 = 2 x 2, else a row of RRL_WPG
-        uint32_t wpg = strstr(kern, "blk64") || strstr(kern, "blk96") || (x32 && st == "enc0") ? 1 : strstr(kern, "blk128") ? (fp8 || kn.find("h8t") != std::string::npos ? 4 : 2) : 4;
-        if (getenv("OSR_RRL_T1") && strstr(kern, "blk128") && !mst) wpg = 1;   // development: tube1..5 built with RRL_WPG=1 NW=2
-        // the C 64 / 96 fast blocks and the L C = 32 ones: two windows per wave (NW=2; dec0: 4 x 2 windows per group)
-        const uint32_t nw = (wpg == 1 || x32) && kn.find("txf") != std::string::npos && (x32 || kn.find("h8t") == std::string::npos) ? 2 : 1;   // h8: NW 1 but C = 32
-        if (wpg == 4 && getenv("OSR_RRL_KS") && strstr(kern, "blk128") && kn.find("txf") != std::string::npos) c.run(kn, gdiv(nwx, 2), nwy, pc);   // development: KS=2 builds
-        else if (wpg == 4) c.run(kn, gdiv(nwx, 2 * nw), gdiv(nwy, 2), pc);
-        else c.run(kn, gdiv(nwx, wpg * nw), nwy, pc);
+        pc.a(b.addr_src).a(b.addr_skip).a(dst_addr ? dst_addr : b.addr_dst).a(b.addr_wb);
+        pc.i(int(w)).i(int(h)).i(sx).i(sy).i(b.o_st).i(b.o_emb).i(b.fstride).a(b.addr_aux);
+        if (b.extra == 1) pc.a(b.addr_bf);
+        else if (b.extra == 2) pc.a(b.addr_bf).a(b.addr_wb32).a(b.addr_wbp);
+        else if (b.extra == 3) pc.a(b.addr_wb32).a(b.addr_wbp);
+        const uint32_t gx = b.ks2 ? gdiv(nwx, 2) : (b.wpg == 4 ? gdiv(nwx, 2 * b.nw) : gdiv(nwx, b.wpg * b.nw));
+        const uint32_t gy = b.ks2 ? nwy : (b.wpg == 4 ? gdiv(nwy, 2) : nwy);
+        c.gpu->dispatch(*b.k, pc.b, pc.n, gx, gy, 1);
     }
-    void fc(OsrContext& c, const char* kern, int kind, const char* src, const char* dst, uint32_t iw, uint32_t ih, uint32_t ow_, uint32_t oh_,
-            const std::string& wk, const std::string& bk) {
-        if (const char* sk = getenv("OSR_RRL_SKIP"); sk && strstr(kern, sk)) return;   // development: leave a kernel out (timing ablation)
-        if (const char* o = getenv("OSR_RRL_ONLY"); o && "up" + wk.substr(3, 1) != o) return;   // the ups: up2, up1, up0
-        const uint32_t nx = kind == 3 ? iw : ow_, ny = kind == 3 ? (fp8 || h8 ? need(ih, false) : ih) : oh_;   // ups: only the rows the decoders read
-        const std::string kn = kname(kern);
-        const bool b32 = kn.size() > 3 && kn.compare(kn.size() - 2, 2, "8x") == 0;   // f8x / h8x: bias from bu32, 32 pixels per subgroup
+    void run_fc(OsrContext& c, FcId id, int kind, uint32_t iw, uint32_t ih, uint32_t ow_, uint32_t oh_) const {
+        const CachedFc& f = fs_[id];
+        if (!f.k) return;
+        const uint32_t nx = kind == 3 ? iw : ow_, ny = kind == 3 ? (fp8 || h8 ? need(ih, false) : ih) : oh_;
         PC pc;
-        pc.a(c.B(src)).a(c.B(dst)).a(c.B(b32 ? "bu32" : "wb")).i(int(iw)).i(int(ih)).i(int(ow_)).i(int(oh_)).i(int(blob.at(wk)));
-        pc.i(b32 ? bu_off.at(bk) : int(blob.at(bk))).i(20);
-        pc.a(fp8 ? c.B("wb8").addr : h8 ? c.B("wb").addr : 0);   // h8x: the f16 weights
-        c.run(kn, gdiv(nx, b32 ? 32 : 16), gdiv(ny, 2), pc);
+        pc.a(f.addr_src).a(f.addr_dst).a(f.addr_bias).i(int(iw)).i(int(ih)).i(int(ow_)).i(int(oh_)).i(f.o_w).i(f.o_b).i(20).a(f.addr_w);
+        c.gpu->dispatch(*f.k, pc.b, pc.n, gdiv(nx, f.b32 ? 32 : 16), gdiv(ny, 2), 1);
     }
 
     void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) override {
         const uint32_t rw = fr.render_width, rh = fr.render_height;
         // dynamic resolution: the render-size history (HiddenHistory, PrevMvec) is read with last frame's size
         // (rrl_feat: prev_render), last frame's jitter is moved into this frame's render pixels
-        if (last_rw == 0 || (getenv("OSR_RRL_DRS_RESET") && (rw != last_rw || rh != last_rh))) reset = true;
+        if (last_rw == 0 || (drs_reset && (rw != last_rw || rh != last_rh))) reset = true;
         const uint32_t prw = reset ? rw : last_rw, prh = reset ? rh : last_rh;
         last_rw = rw, last_rh = rh;
         const uint32_t Wn = al32(rw), Hn = al32(rh);
@@ -562,12 +739,12 @@ struct ModelRrl : Model {
         const uint64_t f = c.frames;
         const int cur = int(f & 1), prv = cur ^ 1;
         const char* mvd[2] = {"mvd0", "mvd1"};
-        const char* hid[2] = {"hid0", "hid1"};
         const char* ih[2] = {"ih0", "ih1"};
         // a NaN or infinite jitter from the game would index rrl_post's splat tile out of range: taken as 0 (as the K)
         const float jx = std::isfinite(fr.jitter_x) ? fr.jitter_x : 0.0f, jy = std::isfinite(fr.jitter_y) ? fr.jitter_y : 0.0f;
         if (reset) pjx = jx, pjy = jy;
 
+        const double mvx = fr.mv_scale_x != 0 ? double(fr.mv_scale_x) : 1.0, mvy = fr.mv_scale_y != 0 ? double(fr.mv_scale_y) : 1.0;
         uint8_t* pb = c.slot_ptr(slot);
         memset(pb, 0, 512);
         {
@@ -575,34 +752,44 @@ struct ModelRrl : Model {
             p.i(0, {int(rw), int(rh), int(Wn), int(Hn), int(Wi), int(Hi), int(Wd), int(Hd), int(c.ow), int(c.oh)});
             p.f2(40, jx, jy);
             p.f2(48, pjx * (float(rw) / float(prw)), pjy * (float(rh) / float(prh)));
-            p.f2(56, fr.mv_scale_x != 0 ? fr.mv_scale_x : 1.0, fr.mv_scale_y != 0 ? fr.mv_scale_y : 1.0);
+            p.f2(56, mvx, mvy);
             p.f2(352, float(rw) / float(c.ow), float(rh) / float(c.oh));   // after the frame block: rrl_down's alpha scale (render / output)
             p.f2(360, float(rw) / float(Wi), float(rh) / float(Hi));       // rrl_post: render / internal size
             p.f2(368, 1.0f / float(rw), 1.0f / float(rh));                 // rrl_post: 1 / render size
             if (tex) p.f2(376, 1.0 / c.mw, 1.0 / c.mh), p.f2(384, 1.0 / Wi, 1.0 / Hi);   // rrl_frame.glsl RrlTexX
+            p.f2(392, double(Wi) / double(rw), double(Hi) / double(rh));   // rrl_frame.glsl RrlFeatX
+            p.f2(400, double(rw) / double(Wi), double(rh) / double(Hi));
+            p.f2(408, 1.0 / double(rw), 1.0 / double(rh));
+            p.f2(416, 0.5 / double(Wd), 0.5 / double(Hd));
+            p.f2(424, 1.0 / double(Wi), 1.0 / double(Hi));
+            p.f2(432, double(float(double(Wi) / double(c.ow))) * mvx, double(float(double(Hi) / double(c.oh))) * mvy);
             p.i(64, {reset ? 1 : 0, int(f & 0x7fffffff), (c.flags & OSR_CREATE_DEPTH_INVERTED) ? 1 : 0, int(P)});
             if (P == 1) p.f2(80, 5.137703895568848, 0.08225890249013901);
             else p.f2(80, 9.045065879821777, 0.22356849908828735);
             p.f1(88, blob.gate), p.f1(92, blob.k_scale), p.f1(96, blob.k_tanh);
             p.i(100, {int(c.opitch)});
             p.i(296, {int(prw), int(prh), (c.flags & OSR_CREATE_MV_LOW_RES) ? 0 : 1});
-            // other output formats: rrl_down stores the game's format into raw_out
+            // other output formats: rrl_down stores the game's format into raw_out (or directly via OPACK)
             const bool pk = c.ofmt != F_RGBA16F;
             if (pk) p.i(308, {int(c.ofmt), int(pitch_of(c.ow, c.ofmt))});
             if (c.direct_out) p.i(316, {int(fr.output.x), int(fr.output.y)});   // rrl_down*_v: stored at the subrect
             if (c.direct_in) p.i(324, {int(fr.color.x), int(fr.color.y), int(fr.depth.x), int(fr.depth.y), int(fr.motion.x), int(fr.motion.y)});
-            const uint64_t e = c.B("expo2").addr;
-            const uint64_t a[] = {c.B("color").addr, c.B("depth").addr, c.B("mv").addr, c.B("noise").addr, e + 4 * cur, e + 4 * prv,
-                                  c.B("lum").addr, c.B(mvd[cur]).addr, c.B(mvd[prv]).addr, c.B("mve").addr, c.B("mvn").addr,
-                                  c.B("dsh").addr, c.B(hid[cur]).addr, c.B(hid[prv]).addr, c.B("feat").addr, c.B("hidp").addr,
-                                  P == 1 || fp8 ? 0 : c.B("u0").addr, c.B("aniso").addr, c.B("ajab").addr, c.B("mvec").addr,
-                                  c.B(ih[cur]).addr, c.B(ih[prv]).addr, c.B("ohr").addr, c.B(pk && !c.direct_out ? "raw_out" : "out").addr};
+            const uint64_t e = a_expo2_;
+            const uint64_t a[] = {a_color_, a_depth_, a_mv_, a_noise_, e + 4 * cur, e + 4 * prv,
+                                  a_lum_, a_mvd_[cur], a_mvd_[prv], a_mve_, a_mvn_,
+                                  a_dsh_, a_hid_[cur], a_hid_[prv], a_feat_, a_hidp_,
+                                  a_u0_, a_aniso_, a_ajab_, a_mvec_,
+                                  a_ih_[cur], a_ih_[prv], a_ohr_, (pk && !c.direct_out) ? c.B("raw_out").addr : a_out_};
             for (size_t i = 0; i < std::size(a); ++i) p.a(uint32_t(104 + 8 * i), a[i]);
         }
         const PC fb = PC().a(c.slot_addr(slot));
 
         // input stage: exposure, enc0 front
-        if (ldr.empty()) expo_dispatch(c, fb, rw, rh);
+        if (const Kernel* ke = k_expo_[c.direct_in ? 1 : 0]) {
+            const uint32_t G = gdiv(960 * 540, 512);
+            c.gpu->dispatch(*ke, fb.b, fb.n, G, 1, 1);
+            c.gpu->dispatch(*ke, fb.b, fb.n, 1, 2, 1);
+        }
         if (tex) {
             const uint32_t S = DXGI_FORMAT_R16G16B16A16_FLOAT, D = DXGI_FORMAT_R10G10B10A2_UNORM, V = DXGI_FORMAT_R16G16_FLOAT;
             auto r = [&](const char* n) { return static_cast<ID3D12Resource*>(c.B(n).res); };
@@ -610,52 +797,51 @@ struct ModelRrl : Model {
             c.gpu->uav(r(ih[cur]), kViewSrvs + 1, S), c.gpu->uav(r("dsh"), kViewSrvs + 2, D), c.gpu->uav(r(mvd[cur]), kViewSrvs + 3, V), c.gpu->uav(r("mvn"), kViewSrvs + 4, V);
             tex_move(c, false);
         }
-        if (!skip("rrl_feat")) run64(c, "rrl_feat" + ldr + (feat8 ? "_f8" : "") + blf + featx + vs(c), gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), fb);
+        if (const Kernel* kf = k_feat_[c.direct_in ? 1 : 0]) c.gpu->dispatch(*kf, fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1);
         c.gpu->stamp();
 
         // network
-        if (P == 1) block(c, "rrl_blk32_1", "feat", nullptr, "e0", Wn, Hn, true, f, "enc0");
+        if (P == 1) run_block(c, S_ENC0, Wn, Hn, f);
         if (tlay || h8) {   // transposed tiles: each merge runs in the staging of the block after it (rrl_block.comp MFUSE)
-            block(c, "rrl_blk64_0", P == 1 ? "e0" : "feat", nullptr, "e1", Wn / 2, Hn / 2, true, f, "enc1", 0, "enc0");
-            block(c, "rrl_blk96_0", "e1", nullptr, "e2", Wn / 4, Hn / 4, true, f, "enc2", 0, "enc1");
-            block(c, "rrl_blk128_0", "e2", nullptr, "tA", Wn / 8, Hn / 8, true, f, "tube0", 0, "enc2");
+            run_block(c, S_ENC1, Wn / 2, Hn / 2, f);
+            run_block(c, S_ENC2, Wn / 4, Hn / 4, f);
+            run_block(c, S_TUBE0, Wn / 8, Hn / 8, f);
         } else {
-            if (P == 1) fc(c, "rrl_fc1_32_64", 1, "e0", "p0", Wn, Hn, Wn / 2, Hn / 2, "enc0.wm", "enc0.bm");
-            else fc(c, "rrl_fc2_0_64", 2, "feat", "p0", Wn + 2, Hn + 2, Wn / 2, Hn / 2, "enc0.wm", "enc0.bm");
-            block(c, "rrl_blk64_0", "p0", nullptr, "e1", Wn / 2, Hn / 2, true, f, "enc1");
-            fc(c, "rrl_fc1_64_96", 1, "e1", "p1", Wn / 2, Hn / 2, Wn / 4, Hn / 4, "enc1.wm", "enc1.bm");
-            block(c, "rrl_blk96_0", "p1", nullptr, "e2", Wn / 4, Hn / 4, true, f, "enc2");
-            fc(c, "rrl_fc1_96_128", 1, "e2", "p2", Wn / 4, Hn / 4, Wn / 8, Hn / 8, "enc2.wm", "enc2.bm");
-            block(c, "rrl_blk128_0", "p2", nullptr, "tA", Wn / 8, Hn / 8, true, f, "tube0");
+            run_fc(c, FC_ENC0, P == 1 ? 1 : 2, P == 1 ? Wn : Wn + 2, P == 1 ? Hn : Hn + 2, Wn / 2, Hn / 2);
+            run_block(c, S_ENC1, Wn / 2, Hn / 2, f);
+            run_fc(c, FC_ENC1, 1, Wn / 2, Hn / 2, Wn / 4, Hn / 4);
+            run_block(c, S_ENC2, Wn / 4, Hn / 4, f);
+            run_fc(c, FC_ENC2, 1, Wn / 4, Hn / 4, Wn / 8, Hn / 8);
+            run_block(c, S_TUBE0, Wn / 8, Hn / 8, f);
         }
-        const char* tsrc[6] = {"p2", "tA", "tB", "tA", "tB", "tA"};
-        const char* tdst[6] = {"tA", "tB", "tA", "tB", "tA", "tB"};
-        for (int k = 1; k < 6; ++k)
-            block(c, "rrl_blk128_0", tsrc[k], nullptr, tdst[k], Wn / 8, Hn / 8, k % 2 == 0, f, "tube" + std::to_string(k));
-        fc(c, "rrl_fc3_128_96", 3, "tB", "u2", Wn / 8, Hn / 8, Wn / 4, Hn / 4, "dec2.wu", "dec2.bu");
-        block(c, "rrl_blk96_2", "u2", "e2", "d2", Wn / 4, Hn / 4, false, f, "dec2");
-        fc(c, "rrl_fc3_96_64", 3, "d2", "u1", Wn / 4, Hn / 4, Wn / 2, Hn / 2, "dec1.wu", "dec1.bu");
-        block(c, "rrl_blk64_2", "u1", "e1", "d1", Wn / 2, Hn / 2, false, f, "dec1", hm ? c.slot_addr(slot) : 0);
+        for (int k = 1; k < 6; ++k) run_block(c, StageId(S_TUBE0 + k), Wn / 8, Hn / 8, f);
+        run_fc(c, FC_DEC2, 3, Wn / 8, Hn / 8, Wn / 4, Hn / 4);
+        run_block(c, S_DEC2, Wn / 4, Hn / 4, f);
+        run_fc(c, FC_DEC1, 3, Wn / 4, Hn / 4, Wn / 2, Hn / 2);
+        run_block(c, S_DEC1, Wn / 2, Hn / 2, f, hm ? c.slot_addr(slot) : 0);
         // L: the up runs in the dec0 block's staging from d1 (UPFUSE) and the head in its epilogue (HEADFUSE, out_ = the
         // frame block)
-        if (P == 1) block(c, "rrl_blk32_2h", "d1", "e0", nullptr, Wn, Hn, false, f, "dec0", c.slot_addr(slot));
+        if (P == 1) run_block(c, S_DEC0, Wn, Hn, f, c.slot_addr(slot));
         else if (hm) {   // M fast profile: the up and the head ran in the dec1 epilogue
         } else if (fp8) {   // M FP8: the up runs in the head (rrl_head.comp UPFUSE) from d1
-            const bool hx = tlay && fxs("rrl_head1u") == "xf";   // rrl_head1ux: bias from bu32
-            PC pc;
-            pc.a(c.slot_addr(slot)).a(c.B("d1")).a(c.B(hx ? "bu32" : "wb")).a(c.B("wb8")).i(int(blob.at("dec0.wu")));
-            pc.i(hx ? bu_off.at("dec0.bu") : int(blob.at("dec0.bu")));
-            if (!skip("rrl_head1u")) c.run(hx ? "rrl_head1ux" : "rrl_head1u", gdiv(rw, 16), gdiv(rh, 16), pc);
+            if (k_head_) {
+                PC pc;
+                pc.a(c.slot_addr(slot)).a(head_d1_).a(head_bias_buf_).a(head_wb8_).i(head_wu_).i(head_bu_);
+                c.gpu->dispatch(*k_head_, pc.b, pc.n, gdiv(rw, 16), gdiv(rh, 16), 1);
+            }
         } else {
-            fc(c, "rrl_fc3_64_32", 3, "d1", "u0", Wn / 2, Hn / 2, Wn, Hn, "dec0.wu", "dec0.bu");
-            c.run("rrl_head1", gdiv(rw, 16), gdiv(rh, 16), fb);
+            run_fc(c, FC_DEC0, 3, Wn / 2, Hn / 2, Wn, Hn);
+            if (k_head_) c.gpu->dispatch(*k_head_, fb.b, fb.n, gdiv(rw, 16), gdiv(rh, 16), 1);
         }
         c.gpu->stamp();
 
-        // post + downsample into "out"
+        // post + downsample into "out" (or directly into the game's output texture via _v / _io_v / _op_v / _iop_v)
         if (tex) tex_move(c, true);
-        if (!skip("rrl_post")) post_dispatch(c, fb);
-        if (!skip("rrl_down")) down_dispatch(c, fb);
+        if (const Kernel* kp = k_post_[c.direct_in ? 1 : 0]) c.gpu->dispatch(*kp, fb.b, fb.n, gdiv(Wi, 16), gdiv(Hi, 32), 1);
+        const bool pk_out = c.direct_out && c.ofmt != F_RGBA16F && k_down_[4] != nullptr;
+        const int di = pk_out ? (c.direct_in ? 5 : 4) : ((c.direct_in ? 2 : 0) | (c.direct_out ? 1 : 0));
+        if (const Kernel* kd = k_down_[di])
+            c.gpu->dispatch(*kd, fb.b, fb.n, gdiv(c.ow, 16), gdiv(c.oh, 16), 1);
         pjx = jx, pjy = jy;
     }
 
@@ -663,33 +849,12 @@ struct ModelRrl : Model {
     // half the instruction stream per pixel, the same results (measured M 1080p Q: -0,009 feat, -0,018 post, -0,009 down).
     // rrl_post / rrl_down too on RX 9000 (RX 7000: OSR_RRL_WAVE64_ALL=1). OSR_RRL_WAVE32=1 keeps wave32.
     // (create loads them here too: a kernel loaded once through c.K stays wave32)
-    void k64(OsrContext& c, const std::string& n) {
-        if (c.k.count(n)) return;
-        if (!getenv("OSR_RRL_WAVE32") && (n.rfind("rrl_feat", 0) == 0 || !c.rdna3 || getenv("OSR_RRL_WAVE64_ALL"))) c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64);
-        else c.K(n);
+    const Kernel& k64(OsrContext& c, const std::string& n) {
+        if (auto it = c.k.find(n); it != c.k.end()) return it->second;
+        if (!wave32 && (n.rfind("rrl_feat", 0) == 0 || !c.rdna3 || wave64_all)) return (c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64));
+        return c.K(n);
     }
-    void run64(OsrContext& c, const std::string& n, uint32_t gx, uint32_t gy, const PC& pc) {
-        k64(c, n);
-        c.run(n, gx, gy, pc);
-    }
-    // geometry of the front / back kernels (gpu/shaders/rrl_expo.comp, rrl_post.comp, rrl_down.comp headers)
-    void expo_dispatch(OsrContext& c, const PC& fb, uint32_t rw, uint32_t rh);
-    void post_dispatch(OsrContext& c, const PC& fb);
-    void down_dispatch(OsrContext& c, const PC& fb);
 };
-
-void ModelRrl::expo_dispatch(OsrContext& c, const PC& fb, uint32_t rw, uint32_t rh) {
-    const uint32_t G = gdiv(960 * 540, 512);   // luma grid 960 x 540 for every render size, 512 samples per group
-    const char* n = c.direct_in ? "rrl_expo_v" : "rrl_expo";
-    c.run(n, G, 1, fb);
-    c.run(n, 1, 2, fb);
-}
-void ModelRrl::post_dispatch(OsrContext& c, const PC& fb) { run64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + vs(c), gdiv(Wi, 16), gdiv(Hi, 32), fb); }
-void ModelRrl::down_dispatch(OsrContext& c, const PC& fb) { 
-    // a game texture of another format than rgba16f: *_op_v / *_iop_v (OsrContext::plan_views)
-    const bool pk = c.direct_out && c.ofmt != F_RGBA16F;
-    run64(c, "rrl_down" + ldr + featx + (c.direct_in ? (pk ? "_iop_v" : c.direct_out ? "_io_v" : "_i_v") : pk ? "_op_v" : c.direct_out ? "_v" : ""), gdiv(c.ow, 16), gdiv(c.oh, 16), fb);
-}
 
 }  // namespace
 

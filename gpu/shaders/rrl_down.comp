@@ -62,7 +62,11 @@ f16vec3 filt5(f16vec3 v[5], int parity) {
     f16vec3 acc = f16vec3(0.0), mn = f16vec3(65504.0), mx = f16vec3(-65504.0);
     [[unroll]] for (int k = 0; k < 5; ++k) {
         float16_t w = wgt(k, parity);
+#ifdef FAST
+        f16vec3 a = fma(f16vec3(w), v[k], acc);
+#else
         precise f16vec3 a = fma(f16vec3(w), v[k], acc);
+#endif
         acc = a;
         mn = min(mn, v[k]);
         mx = max(mx, v[k]);
@@ -107,8 +111,13 @@ float alpha_at(RrlFrame F, int ox, int oy) {
     const ivec2 R = F.render;
 #if RRL_DOWN_HOIST
     const vec2 asc = RrlDownX(rrl_push.frame + 352ul).ascale;
+#ifdef FAST
+    float ax = fma(asc.x, float(ox) + 0.5, F.jitter.x);
+    float ay = fma(asc.y, float(oy) + 0.5, F.jitter.y);
+#else
     precise float ax = fma(asc.x, float(ox) + 0.5, F.jitter.x);
     precise float ay = fma(asc.y, float(oy) + 0.5, F.jitter.y);
+#endif
 #else
     precise float ax = fma(div_rn(float(R.x), float(F.outsz.x)), float(ox) + 0.5, F.jitter.x);
     precise float ay = fma(div_rn(float(R.y), float(F.outsz.y)), float(oy) + 0.5, F.jitter.y);
@@ -145,7 +154,11 @@ void main() {
             const int x = clamp(X0 + tx, 0, I.x - 1), y = clamp(Y0 + ty, 0, I.y - 1);
             uint u = RU32(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
             const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
+#ifdef FAST
+            float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+#else
             precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+#endif
             s_in_rg[ty * TS + tx] = f16vec2(r, g);
             s_in_b[ty * TS + tx] = float16_t(b);
         }
@@ -200,7 +213,7 @@ void main() {
         rows[j] = f16vec3(s_h_rg[idx], s_h_b[idx]);
     }
     f16vec3 c = filt5(rows, oy & 1);
-#if defined(FAST) && defined(VOUT) && !defined(RRL_LDR)
+#if defined(FAST) && !defined(RRL_LDR)
     float e = RF32(F.expo_cur).v[0];
     e = e == 0.0 ? 1.0 : e;
     const float s = 0.01 / e;
@@ -231,7 +244,11 @@ void main() {
     imageStore(rrl_outs[0], F.obase + ivec2(ox, oy), vec4(rz16(lin.x), rz16(lin.y), rz16(lin.z), alpha));
     return;
 #endif
+#ifdef FAST
+    const f16vec4 o16 = f16vec4(float16_t(rz16(lin.x)), float16_t(rz16(lin.y)), float16_t(rz16(lin.z)), float16_t(alpha));
+#else
     const f16vec4 o16 = f16vec4(h_rz(lin.x), h_rz(lin.y), h_rz(lin.z), h_rz(alpha));
+#endif
 #ifdef VOUT   // the f16 value stored as is (rgba16f UAV: exact, OsrContext::check_views)
     imageStore(rrl_outs[0], F.obase + ivec2(ox, oy), vec4(o16));
     return;

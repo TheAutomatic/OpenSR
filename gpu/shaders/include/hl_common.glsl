@@ -58,15 +58,16 @@ int hl_mul16(int a, int b) { return int((uint(a) & 0xFFFFu) * (uint(b) & 0xFFFFu
 // sampled images, binding 1: storage images, the layout of runtime/src/gpu.hpp kViews), the output stored into the
 // game's texture. Only formats whose texel fetch gives the f32 value the copy path builds are viewed (f16 / f11 / f10
 // / f32 channels: exact), so the kernels see the same values; the runtime keeps the copy path for the rest.
-// TEX_HIST (*_tv, and *_tbv with the inputs from the copies; OSR_K_TEX=1, RX 9000): the chroma history and the hidden
-// state are textures, views 3 / 4, read through the immutable linear clamp sampler; their new values go out through
-// UAVs 1 / 2 (the layout of the L / M *_tv kernels, runtime/src/gpu.hpp). The luma history stays a buffer.
-#if defined(TEX_HIST)
+// TEX_HIST (*_tv, and *_tbv with the inputs from the copies; RX 9000): the chroma history and the 2x luma history
+// are textures, views 3 / 4, read through the immutable linear clamp sampler (and textureGather on luma); their new
+// values go out through UAVs 1 / 2 (the layout of the L / M *_tv kernels, runtime/src/gpu.hpp).
+#if defined(TEX_HIST) && TEX_HIST != 0
 #extension GL_EXT_samplerless_texture_functions : require
 layout(set = 0, binding = 0) uniform texture2D hl_views[16];
 layout(set = 0, binding = 1) uniform writeonly image2D hl_outs[8];
 layout(set = 0, binding = 2) uniform sampler hl_lin_clamp;
-const int HL_V_COLOR = 0, HL_V_DEPTH = 1, HL_V_MV = 2, HL_V_CHROMA = 3, HL_V_HIDDEN = 4;
+const int HL_V_COLOR = 0, HL_V_DEPTH = 1, HL_V_MV = 2, HL_V_CHROMA = 3, HL_V_LUMA = 4;
+const int HL_O_CHROMA = 1, HL_O_LUMA = 2;
 vec4 hl_bilin4_hw(int view, float u, float v) { return textureLod(sampler2D(hl_views[view], hl_lin_clamp), vec2(u, v), 0.0); }
 #define hl_outs_p hl_outs   // *_p_tv: these UAVs already take f32 data (osr_pack_value)
 #elif defined(VIEWS)

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Preset K (DLSS SR "K", PaddedWindow transformer): hiluma input (hand-written), the 11-layer network
 // (gpu/tools/net_fast.py record()), hiluma output (hand-written). Temporal state (chroma / luma history in ping-pong,
-// hidden state) lives here. docs/FASE4-K-RUNTIME.md. Moved out of runtime.cpp unchanged (bit exact with the Vulkan
-// harness, tools/sr_rt.py).
+// hidden state) lives here. docs/FASE4-K-RUNTIME.md.
 #include "context.hpp"
 
 #include <algorithm>
@@ -27,15 +26,42 @@ const int kShiftT[8][2] = {{0, 2}, {5, 6}, {4, 0}, {1, 4}, {7, 5}, {2, 1}, {3, 7
 // (the game recreates the feature on a resolution or mode change and OptiScaler keeps the old context two seconds,
 // so the new one finds them uploaded). Freed with the last context; that context holds the device.
 struct SharedWeights {
-    Buffer wblob, lut, wbt, wq;
+    Buffer wblob, lut, wbt, wq, wbf8, wsf8;
+    std::map<std::string, std::pair<uint32_t, uint32_t>> f8_off;
     int refs = 0;
 };
 std::mutex g_sw_m;
 std::map<const void*, SharedWeights> g_sw;   // by D3dGpu::key(): the device the buffers are of
 
+uint8_t k_e4m3_q(float x) {
+    static const struct E4Tab {
+        float vals[127];
+        E4Tab() {
+            vals[0] = 0.0f;
+            for (int c = 1; c < 127; ++c) {
+                int e = c >> 3, m = c & 7;
+                vals[c] = e == 0 ? std::ldexp(float(m), -9) : std::ldexp(1.0f + float(m) * 0.125f, e - 7);
+            }
+        }
+    } tab;
+    const uint8_t sgn = x < 0.0f ? 0x80u : 0u;
+    const float a = std::min(std::fabs(x), 448.0f);
+    const auto* it = std::lower_bound(tab.vals, tab.vals + 127, a);
+    int idx = int(it - tab.vals);
+    if (idx >= 127) idx = 126;
+    else if (idx > 0) {
+        const float hi = tab.vals[idx] - a, lo = a - tab.vals[idx - 1];
+        if (lo < hi || (lo == hi && ((idx - 1) & 1) == 0)) --idx;
+    }
+    return uint8_t(sgn | uint8_t(idx));
+}
+
 struct ModelK : Model {
     Blob blob;
-    Buffer wblob, lut, wbt, wq;   // g_sw's, while shared
+    Buffer wblob, lut, wbt, wq, wbf8, wsf8;   // g_sw's, while shared
+    std::map<std::string, std::pair<uint32_t, uint32_t>> f8_off;
+    bool fp8 = false;
+    std::string fp8_skip;
     bool i8 = false;              // RX 6000 int8 kernels (default c64, OSR_RDNA2_INT8): blk_<layer>_i8 where built, wq their weights
     bool i8c64 = false;           // c64 (the RX 6000 default): only the C = 64 blocks (enc2, dec2, dec1); enc0 / dec0 stay f16
     const void* wdev = nullptr;
@@ -43,7 +69,10 @@ struct ModelK : Model {
     uint32_t tok_max = 64;   // workgroups in one round of the GPU: pwin_tok.comp up to there (build_network)
     std::map<std::string, std::pair<uint32_t, uint32_t>> sz;   // block size of every layer
     Buffer chroma[2], luma[2];
+    uint32_t tst_c[2] = {}, tst_l[2] = {};
     int cur = 0;
+    bool tex = false;
+    bool wave32 = false;
     struct Disp {
         const Kernel* k;
         PC pc;
@@ -51,15 +80,16 @@ struct ModelK : Model {
     };
     std::vector<Disp> net[8];   // the block dispatches of each window-shift phase (frame & 7), recorded once in create
 
+    const Kernel* k_expo_ = nullptr;
+    const Kernel* k_in_[2]{};
+    const Kernel* k_out_[2]{};
+    const Kernel* k_out_p_ = nullptr;
+
     bool mvhi = false;   // motion vectors at output resolution (MVLowRes off): hl_*_mvhi kernels
     bool ldr = false;    // colour already tone mapped (IsHDR off): hl_*_ldr kernels
     bool ae = false;     // auto exposure (HDR only, as the DLL)
     uint64_t ae_calls = 0;
     uint32_t aw = 0, ah = 0;   // auto exposure luma grid
-    // OSR_K_TEX=1 (RX 9000, views; off by default): chroma[] and "hidden" are RGBA16F textures the hl_*_tv / _tbv kernels
-    // read through the hardware linear sampler (views 3 / 4) and store through UAVs 1 / 2; not the same bits
-    bool tex = false;
-    uint32_t tst[3] = {};   // their states: chroma[0], chroma[1], hidden
 
     uint32_t preset() const override { return OSR_PRESET_K; }
     void check_flags(uint32_t flags) const override {
@@ -76,7 +106,7 @@ struct ModelK : Model {
             SharedWeights& s = g_sw[wdev];
             if (--s.refs == 0) {
                 c.gpu->destroy(s.wblob), c.gpu->destroy(s.lut);
-                for (Buffer* x : {&s.wbt, &s.wq})
+                for (Buffer* x : {&s.wbt, &s.wq, &s.wbf8, &s.wsf8})
                     if (x->res) c.gpu->destroy(*x);
                 g_sw.erase(wdev);
             }
@@ -104,17 +134,22 @@ struct ModelK : Model {
             i8 = !l.empty();
         }
         const uint64_t N = uint64_t(c.nw) * c.nh;
-        c.mk("x16", N * 32), c.mk("pdl", N * 80);
+        c.mk("x16", N * 32), c.mk("pdl", N * 80), c.mk("hidden", N * 8);
         {
             char v[8] = {};
-            tex = GetEnvironmentVariableA("OSR_K_TEX", v, sizeof v) && v[0] == '1' && c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk();
-            if (tex) c.log("OSR_K_TEX=1: chroma history and hidden state in textures (hardware sampler)");
+            const bool tex_off = getenv("OSR_K_NO_TEX") != nullptr || (GetEnvironmentVariableA("OSR_K_TEX", v, sizeof v) && v[0] == '0');
+            tex = c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk() && !tex_off;
         }
-        if (tex) c.b["hidden"] = c.gpu->create_tex(c.nw, c.nh, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        else c.mk("hidden", N * 8);
-        for (int i = 0; i < 2; ++i) {
-            chroma[i] = tex ? c.gpu->create_tex(ow16, oh16, DXGI_FORMAT_R16G16B16A16_FLOAT) : c.gpu->create(uint64_t(ow16) * oh16 * 8);
-            luma[i] = c.gpu->create(uint64_t(ow16) * oh16 * 8);
+        wave32 = c.rdna3 || c.rdna2 || getenv("OSR_K_WAVE32") != nullptr;
+        if (tex) {
+            for (int i = 0; i < 2; ++i) {
+                chroma[i] = c.gpu->create_tex(ow16, oh16, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                luma[i] = c.gpu->create_tex(2 * ow16, 2 * oh16, DXGI_FORMAT_R16_FLOAT);
+                tst_c[i] = tst_l[i] = D3D12_RESOURCE_STATE_COMMON;
+            }
+            c.log("preset K history in textures (hardware sampler + gather)");
+        } else {
+            for (int i = 0; i < 2; ++i) chroma[i] = c.gpu->create(uint64_t(ow16) * oh16 * 8), luma[i] = c.gpu->create(uint64_t(ow16) * oh16 * 8);
         }
         static const std::vector<uint16_t> table = filter_table();   // the same for every context
         {
@@ -131,6 +166,58 @@ struct ModelK : Model {
                         const std::vector<uint8_t> t = tile_major();
                         s.wbt = c.gpu->create(t.size());
                         c.gpu->upload(s.wbt, t.data(), t.size());
+                        std::vector<uint8_t> wb8;
+                        std::vector<float> ws8;
+                        auto pack_mat = [&](const std::string& key, int rows, int K, float s_act) {
+                            const uint32_t byte_off = blob.at(key);
+                            std::vector<float> rowf(static_cast<size_t>(K));
+                            std::vector<uint8_t> qm(static_cast<size_t>(rows) * static_cast<size_t>(K));
+                            for (int r = 0; r < rows; ++r) {
+                                float mx = 0.0f;
+                                for (int k = 0; k < K; ++k) {
+                                    const size_t o = byte_off + size_t(r * K + k) * 2u;
+                                    const uint16_t h = uint16_t(blob.bytes[o] | (blob.bytes[o + 1] << 8));
+                                    const float v = half_to_float(h);
+                                    rowf[k] = v;
+                                    mx = std::max(mx, std::fabs(v));
+                                }
+                                const float s_raw = std::max(mx / 448.0f, 1e-8f);
+                                ws8.push_back(s_raw / s_act);
+                                const float inv = 1.0f / s_raw;
+                                for (int k = 0; k < K; ++k) qm[size_t(r) * size_t(K) + size_t(k)] = k_e4m3_q(rowf[k] * inv);
+                            }
+                            const size_t base = wb8.size();
+                            wb8.resize(base + size_t(rows) * size_t(K));
+                            size_t out_i = base;
+                            for (int r0 = 0; r0 < rows; r0 += 16) {
+                                for (int k0 = 0; k0 < K; k0 += 32) {
+                                    for (int ll = 0; ll < 32; ++ll) {
+                                        const int r = r0 + (ll & 15), kb0 = k0 + ((ll >> 4) * 8), kb1 = kb0 + 16;
+                                        for (int i = 0; i < 8; ++i) wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb0 + i)];
+                                        for (int i = 0; i < 8; ++i) wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb1 + i)];
+                                    }
+                                }
+                            }
+                        };
+                        for (int idx = 1; idx <= 9; ++idx) {
+                            if (idx == 5) continue;
+                            const LayerDef& L = kLayers[idx];
+                            const std::string n = L.name;
+                            const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                            const int H = C == 64 ? 2 : 4, X = 32 * H;
+                            while ((ws8.size() * 4u) & 255u) ws8.push_back(0.0f);
+                            s.f8_off[n] = {uint32_t(wb8.size()), uint32_t(ws8.size() * 4u)};
+                            if (L.kind == 'd') pack_mat(n + ".wu", 4 * C, L.Cin, 8.0f);
+                            pack_mat(n + ".qkv", 3 * X, C, 32.0f);
+                            pack_mat(n + ".wo", C, X, 8.0f);
+                            pack_mat(n + ".w1", 4 * C, C, 8.0f);
+                            pack_mat(n + ".w2", C, 4 * C, 8.0f);
+                            if (L.kind == 'e') pack_mat(n + ".wm", L.Cout, 4 * C, 8.0f);
+                        }
+                        s.wbf8 = c.gpu->create(wb8.size());
+                        c.gpu->upload(s.wbf8, wb8.data(), wb8.size());
+                        s.wsf8 = c.gpu->create(ws8.size() * sizeof(float));
+                        c.gpu->upload(s.wsf8, ws8.data(), ws8.size() * sizeof(float));
                     }
                     if (i8) {   // the same environment for every context of the process
                         const std::vector<uint8_t> t = int8_copy();
@@ -138,13 +225,19 @@ struct ModelK : Model {
                         c.gpu->upload(s.wq, t.data(), t.size());
                     }
                 } catch (...) {
-                    for (Buffer* x : {&s.wblob, &s.lut, &s.wbt, &s.wq})
+                    for (Buffer* x : {&s.wblob, &s.lut, &s.wbt, &s.wq, &s.wbf8, &s.wsf8})
                         if (x->res) c.gpu->destroy(*x);
                     g_sw.erase(c.gpu->key());
                     throw;
                 }
             }
             ++s.refs, wdev = c.gpu->key(), wblob = s.wblob, lut = s.lut, wbt = s.wbt, wq = s.wq;
+            wbf8 = s.wbf8, wsf8 = s.wsf8, f8_off = s.f8_off;
+            if (const char* sk = getenv("OSR_K_FP8_SKIP")) fp8_skip = sk;
+            fp8 = !c.rdna3 && !c.rdna2 && wbf8.res && !getenv("OSR_NO_FP8") && !getenv("OSR_K_NO_FP8") &&
+                  (c.gpu->host() ? c.gpu->vk_family() == 4 : c.vkc ? c.vkc->fp8
+                   : c.gpu->elf_cached(osr::u8::text(c.spv / "blk_enc2_f8.spv"), 32) || c.gpu->compiler().fp8);
+            c.log("preset K inner blocks: %s%s", fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
         }
         if (const char* dd = getenv("OSR_DEBUG_DUMP")) {   // development only: blob and table for tools/sr_rt_check.py
             FILE* f = _wfopen((std::filesystem::path(dd) / "blob.bin").c_str(), L"wb");
@@ -167,8 +260,13 @@ struct ModelK : Model {
                 if (L.kind == 'e') c.mk(std::string("pool_") + L.name, uint64_t(lw / 2) * (lh / 2) * L.Cout * 2);
             }
         }
-        for (const auto& L : kLayers)
+        auto use_f8 = [&](const std::string& n) {
+            return fp8 && n != "enc0" && n != "dec5" && n != "dec0" && fp8_skip.find(n) == std::string::npos;
+        };
+        for (const auto& L : kLayers) {
             if (!lanes(c, L.name, "_la")) c.K(kname(c, L.name));
+            if (use_f8(L.name)) c.K(std::string("blk_") + L.name + "_f8");
+        }
         if (!c.rdna2)   // never run there (build_network)
             for (const char* n : {"enc3", "enc4", "dec4", "dec3"}) c.K(std::string("blk_") + n + "_t");
         {   // layers split by head (build_network): O of every head ([window][head][token block][16][32] f16) and
@@ -196,9 +294,20 @@ struct ModelK : Model {
         // auto exposure grid: max(render / 2, 256) per axis (DLL 0x6c0b0)
         aw = std::max<uint32_t>(c.mw / 2, 256), ah = std::max<uint32_t>(c.mh / 2, 256);
         if (ae) c.mk("ae_part", uint64_t(gdiv(aw, 16)) * gdiv(ah, 16) * 4);
-        c.K(hl_in(false)), c.K(hl_out(false)), c.K("k_expo");
-        if (c.views_ok) c.K(hl_in(true)), c.K(hl_out(true));
-        if (c.views_ok && !c.gpu->vk() && !c.rdna2) c.K(hl_out_p());   // opensr-gfx103 has no *_p_v
+        k_in_[0] = &k64(c, hl_in(false));
+        k_out_[0] = &k64(c, hl_out(false));
+        k_expo_ = &c.K("k_expo");
+        if (c.views_ok) {
+            k_in_[1] = &k64(c, hl_in(true));
+            k_out_[1] = &k64(c, hl_out(true));
+        }
+        if (c.views_ok && !c.gpu->vk() && !c.rdna2) k_out_p_ = &k64(c, hl_out_p());   // opensr-gfx103 has no *_p_v
+    }
+
+    const Kernel& k64(OsrContext& c, const std::string& n) {
+        if (auto it = c.k.find(n); it != c.k.end()) return it->second;
+        if (!wave32) return (c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64));
+        return c.K(n);
     }
 
     // the blob with the f16 weight matrices of the pwin_reg.comp layers tile-major: tile (r0, k0) of a [rows][K] matrix is
@@ -233,7 +342,7 @@ struct ModelK : Model {
                 for (uint32_t k = 0; k < K; ++k) {
                     uint16_t h;
                     memcpy(&h, &blob.bytes[m + 2 * (size_t(r) * K + k)], 2);
-                    w[k] = h2f(h), amax = std::max(amax, std::abs(w[k]));
+                    w[k] = half_to_float(h), amax = std::max(amax, std::abs(w[k]));
                 }
                 const float sc = amax > 0 ? amax / 127.0f : 1.0f;
                 for (uint32_t k = 0; k < K; ++k) t[m + size_t(r) * K + k] = uint8_t(int8_t(std::clamp(std::nearbyint(w[k] / sc), -127.0f, 127.0f)));
@@ -246,11 +355,6 @@ struct ModelK : Model {
             q(n + ".qkv", 96 * H, C), q(n + ".wov", H * C, C), q(n + ".w1", 4 * C, C), q(n + ".w2", C, 4 * C);
         }
         return t;
-    }
-    static float h2f(uint16_t h) {
-        const int e = (h >> 10) & 31, m = h & 1023;
-        const float v = e ? std::ldexp(float(m | 1024), e - 25) : std::ldexp(float(m), -24);
-        return (h & 0x8000) ? -v : v;
     }
 
     // RX 6000 on the Vulkan executor: the one token per lane kernels (pwin_lane.comp, and enc0 / dec0 of pwin_reg_r2.comp
@@ -288,11 +392,13 @@ struct ModelK : Model {
         if (ae) {
             src = 2;
             if (ae_calls++ % 2 == 0) {
-                c.run("k_expo", gdiv(aw, 16), gdiv(ah, 16), pc(0, 2));
-                c.run("k_expo", 1, 1, pc(1, 2));
+                const PC p0 = pc(0, 2), p1 = pc(1, 2);
+                c.gpu->dispatch(*k_expo_, p0.b, p0.n, gdiv(aw, 16), gdiv(ah, 16), 1);
+                c.gpu->dispatch(*k_expo_, p1.b, p1.n, 1, 1, 1);
             }
         } else if (!ldr && fr.exposure.resource) src = 1;
-        c.run("k_expo", 1, 1, pc(2, src));
+        const PC p2 = pc(2, src);
+        c.gpu->dispatch(*k_expo_, p2.b, p2.n, 1, 1, 1);
     }
 
     // the per-frame push constants of the network only change with frame & 7 (window shifts): built once in create,
@@ -341,6 +447,12 @@ struct ModelK : Model {
                 out.push_back({&c.K("blk_" + n + (la ? "_lb" : "_b")), pc, gx, gy, la ? 2u : 4u});
                 return;
             }
+            if (!tok && fp8 && n != "enc0" && n != "dec5" && n != "dec0" && fp8_skip.find(n) == std::string::npos) {
+                auto [wo8, so8] = f8_off.at(n);
+                pc.a(wbf8.addr + wo8).a(wsf8.addr + so8).a(wbt.res ? wbt.addr : 0);
+                out.push_back({&c.K("blk_" + n + "_f8"), pc, gx, gy, 1u});
+                return;
+            }
             pc.a(0).a(0).a(wbt.res ? wbt.addr : wq.res ? wq.addr : 0);   // the tile-major (or int8) copy after the head buffers' place
             out.push_back({&c.K(tok && n != "dec5" ? "blk_" + n + "_t" : kname(c, n)), pc, gx, gy, tok ? 4u : 1u});
         };
@@ -385,8 +497,9 @@ struct ModelK : Model {
         one("x16", c.B("x16"));
         for (const auto& L : kLayers)
             if (strcmp(L.name, "dec0")) one(std::string("y_") + L.name, c.B(std::string("y_") + L.name));
-        one("pdl", c.B("pdl")), one("luma", luma[cur]), one("out", c.B("out"));
-        if (!tex) one("hidden", c.B("hidden")), one("chroma", chroma[cur]);
+        one("pdl", c.B("pdl")), one("hidden", c.B("hidden"));
+        if (!tex) one("chroma", chroma[cur]), one("luma", luma[cur]);
+        one("out", c.B("out"));
     }
 
     void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) override {
@@ -460,20 +573,26 @@ struct ModelK : Model {
             if (c.direct_in) p.i(320, {int(fr.color.x), int(fr.color.y), int(fr.depth.x), int(fr.depth.y), int(fr.motion.x), int(fr.motion.y)});
             if (c.direct_out) p.i(144, {int(fr.output.x), int(fr.output.y), int(ow), int(oh)}), p.i(344, {1});   // stored at the subrect
         }
-        exposure(c, fr, reset);
-        const uint32_t TR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, TU = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, TF = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        auto tr = [](const Buffer& x) { return static_cast<ID3D12Resource*>(x.res); };
-        if (tex) {   // the input kernel reads the last chroma and the hidden state, the output kernel stores the new ones
-            c.gpu->srv(tr(chroma[cur]), 3, TF), c.gpu->srv(tr(c.B("hidden")), 4, TF);
-            c.gpu->uav(tr(chroma[1 - cur]), kViewSrvs + 1, TF), c.gpu->uav(tr(c.B("hidden")), kViewSrvs + 2, TF);
-            c.gpu->move(chroma[cur], tst[cur], TR), c.gpu->move(c.B("hidden"), tst[2], TR);
+        if (tex) {
+            const auto R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, U = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            c.gpu->srv(static_cast<ID3D12Resource*>(chroma[cur].res), 3, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            c.gpu->srv(static_cast<ID3D12Resource*>(luma[cur].res), 4, DXGI_FORMAT_R16_FLOAT);
+            c.gpu->uav(static_cast<ID3D12Resource*>(chroma[1 - cur].res), kViewSrvs + 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            c.gpu->uav(static_cast<ID3D12Resource*>(luma[1 - cur].res), kViewSrvs + 2, DXGI_FORMAT_R16_FLOAT);
+            c.gpu->move(chroma[cur], tst_c[cur], R);
+            c.gpu->move(luma[cur], tst_l[cur], R);
+            c.gpu->move(chroma[1 - cur], tst_c[1 - cur], U);
+            c.gpu->move(luma[1 - cur], tst_l[1 - cur], U);
         }
-        c.run(hl_in(c.direct_in), gdiv(4 * nw, 16), gdiv(2 * nh, 32), PC().a(c.slot_addr(slot)));
+        exposure(c, fr, reset);
+        const PC pc_in = PC().a(c.slot_addr(slot));
+        c.gpu->dispatch(*k_in_[c.direct_in ? 1 : 0], pc_in.b, pc_in.n, gdiv(4 * nw, 16), gdiv(2 * nh, 32), 1);
         c.gpu->stamp();
         for (const Disp& d : net[c.frames & 7]) c.gpu->dispatch(*d.k, d.pc.b, d.pc.n, d.gx, d.gy, d.gz);
         c.gpu->stamp();
-        if (tex) c.gpu->move(chroma[1 - cur], tst[1 - cur], TU), c.gpu->move(c.B("hidden"), tst[2], TU);
-        c.run(c.direct_out && c.ofmt != F_RGBA16F ? hl_out_p() : hl_out(c.direct_in), ow16 / 16, oh16 / 16, PC().a(c.slot_addr(slot) + 512));
+        const PC pc_out = PC().a(c.slot_addr(slot) + 512);
+        const Kernel* ko = (c.direct_out && c.ofmt != F_RGBA16F && k_out_p_) ? k_out_p_ : k_out_[c.direct_in ? 1 : 0];
+        c.gpu->dispatch(*ko, pc_out.b, pc_out.n, ow16 / 16, oh16 / 16, 1);
         cur ^= 1;
     }
 };
