@@ -7,6 +7,10 @@
 #define NOMINMAX
 #include "vk_host.hpp"
 
+#ifdef OPENSR_VK_LAZY
+extern "C" void osr_vk_load(void);
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -72,6 +76,9 @@ bool has_ext(const std::vector<VkExtensionProperties>& e, const char* n) {
 }  // namespace
 
 bool prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreateInfo* out, void** token, std::string& why) {
+#ifdef OPENSR_VK_LAZY
+    osr_vk_load();
+#endif
     *out = *in;
     *token = nullptr;
     VkPhysicalDeviceProperties props{};

@@ -16,9 +16,9 @@ mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/opensr-amd/shaders" "$sta
 jobs=${OPENSR_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}
 cxx=${OPENSR_MINGW:-x86_64-w64-mingw32-g++}
 cc=${OPENSR_MINGW_CC:-x86_64-w64-mingw32-gcc}
-objdump=${OPENSR_OBJDUMP:-x86_64-w64-mingw32-objdump}
-objcopy=${OPENSR_OBJCOPY:-x86_64-w64-mingw32-objcopy}
-strip=${OPENSR_STRIP:-x86_64-w64-mingw32-strip}
+objdump=${OPENSR_OBJDUMP:-$(command -v x86_64-w64-mingw32-objdump || command -v objdump)}
+objcopy=${OPENSR_OBJCOPY:-$(command -v x86_64-w64-mingw32-objcopy || command -v objcopy)}
+strip=${OPENSR_STRIP:-$(command -v x86_64-w64-mingw32-strip || command -v strip)}
 glslang=${OPENSR_GLSLANG:-$(command -v glslangValidator || command -v glslang)}
 
 command -v "$cxx" >/dev/null || { echo "missing mingw cross compiler ($cxx)" >&2; exit 1; }
@@ -79,6 +79,9 @@ pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_k.cpp -o "$out/rt_model_
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_rrl.cpp -o "$out/rt_model_rrl.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/d3d12.cpp -o "$out/rt_d3d12.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkc.cpp -o "$out/rt_vkc.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkexec.cpp -o "$out/rt_vkexec.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vk_host.cpp -o "$out/rt_vk_host.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/split.cpp -o "$out/rt_split.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights.cpp -o "$out/rt_weights.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights_rrl.cpp -o "$out/rt_weights_rrl.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/dll_find.cpp -o "$out/rt_dll_find.o"
@@ -99,10 +102,11 @@ pool_wait
 
 objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
       "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
-      "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
+      "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_split.o"
+      "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
       "$out/mh_hook.o" "$out/mh_trampoline.o" "$out/mh_buffer.o" "$out/mh_hde.o")
 
-ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -ladvapi32 -static -static-libgcc -static-libstdc++)
+ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -ladvapi32 -lcfgmgr32 -static -static-libgcc -static-libstdc++)
 
 cat > "$out/opensr.def" << 'EOF'
 LIBRARY "opensr-amd.asi"
@@ -126,7 +130,8 @@ rm -f "$out/opensr-amd.debug"
 if [[ -f "$out/test_opensr_units.o" ]]; then
     test_objs=("$out/test_opensr_units.o"
                "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
-               "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
+               "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_split.o"
+               "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
     bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" "${ldflags[@]}" >/dev/null
     "$cxx" -std=c++20 -O2 "${test_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
@@ -140,7 +145,8 @@ fi
 if [[ -f "$out/test_stage_b.o" ]]; then
     sb_objs=("$out/test_stage_b.o"
              "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
-             "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
+             "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_split.o"
+             "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
     bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "${ldflags[@]}" >/dev/null
     "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
@@ -149,12 +155,24 @@ fi
 
 echo "[4/4] Compiling SPIR-V shaders & staging self-contained package..."
 python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders" --jobs "$jobs" --prune
+python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders" "$stage/opensr-amd/shaders/radv"
 mkdir -p -- "$stage/opensr-amd/shaders/aco"
 cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders/aco/aco.txt"
 if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx11" --gfx11 --jobs "$jobs" --prune
+    python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders-gfx11" "$stage/opensr-amd/shaders-gfx11/radv"
     mkdir -p -- "$stage/opensr-amd/shaders-gfx11/aco"
     cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"
+fi
+build_rdna2=${OPENSR_BUILD_RDNA2:-auto}
+spirv_opt=${OPENSR_SPIRV_OPT:-$(command -v spirv-opt || true)}
+if [[ "$build_rdna2" == "auto" ]]; then
+    [[ -n "$spirv_opt" ]] && build_rdna2=1 || build_rdna2=0
+fi
+if [[ "$build_rdna2" == "1" ]]; then
+    [[ -n "$spirv_opt" ]] || { echo "FATAL: OPENSR_BUILD_RDNA2=1 requires spirv-opt" >&2; exit 1; }
+    python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx103" --rdna2 --spirv-opt "$spirv_opt" --jobs "$jobs" --prune
+    python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders-gfx103" "$stage/opensr-amd/shaders-gfx103/radv"
 fi
 python3 asi/build/make_lang.py "$stage/opensr-amd/lang/English.txt" asi/src/osr_opti_plugin.cpp
 cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt asi/lang/pt-BR.txt "$stage/opensr-amd/lang/"
@@ -173,12 +191,14 @@ cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
 cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
 cp -- asi/package/README_OpenSR.txt "$stage/README_OpenSR.txt"
 
-# Post-stage completeness checks for RDNA4 + RDNA3 (rdna3_dir() contract: shaders-gfx11/ + rdna3.txt) + i18n + legal assets
+# Post-stage completeness checks for RDNA4 + RDNA3 + RDNA2 + RADV + OPACK + i18n + legal assets
 for req in \
     "$stage/README_OpenSR.txt" \
     "$stage/opensr-amd/shaders/osr_pack.spv" \
-    "$stage/opensr-amd/shaders/osr_scheck_tv.spv" \
+    "$stage/opensr-amd/shaders/hl_output_p_v.spv" \
+    "$stage/opensr-amd/shaders/rrl_downx_op_v.spv" \
     "$stage/opensr-amd/shaders/rrl_post3_b0x_tv.spv" \
+    "$stage/opensr-amd/shaders/radv/blk_enc0.spv" \
     "$stage/opensr-amd/shaders/aco/aco.txt" \
     "$stage/opensr-amd/lang/English.txt" \
     "$stage/opensr-amd/lang/zh-CN.txt" \
@@ -200,11 +220,24 @@ if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     for req in \
         "$stage/opensr-amd/shaders-gfx11/rdna3.txt" \
         "$stage/opensr-amd/shaders-gfx11/osr_pack.spv" \
-        "$stage/opensr-amd/shaders-gfx11/osr_scheck_tv.spv" \
-        "$stage/opensr-amd/shaders-gfx11/rrl_post3_b0x_tv.spv" \
+        "$stage/opensr-amd/shaders-gfx11/hl_output_p_v.spv" \
+        "$stage/opensr-amd/shaders-gfx11/rrl_downx_op_v.spv" \
+        "$stage/opensr-amd/shaders-gfx11/radv/blk_enc0.spv" \
         "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"; do
         if [[ ! -s "$req" ]]; then
             echo "FATAL: missing required RDNA3 staged asset: $req" >&2
+            exit 1
+        fi
+    done
+fi
+if [[ "$build_rdna2" == "1" ]]; then
+    for req in \
+        "$stage/opensr-amd/shaders-gfx103/rdna2.txt" \
+        "$stage/opensr-amd/shaders-gfx103/osr_pack.spv" \
+        "$stage/opensr-amd/shaders-gfx103/blk_enc0_l.spv" \
+        "$stage/opensr-amd/shaders-gfx103/radv/blk_enc0_l.spv"; do
+        if [[ ! -s "$req" ]]; then
+            echo "FATAL: missing required RDNA2 staged asset: $req" >&2
             exit 1
         fi
     done
@@ -255,7 +288,7 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
         if [[ "$exact_tag" == v* ]]; then
             pkg_name="OpenSR-${exact_tag}-OptiScaler"
         else
-            pkg_name="OpenSR-v0.1.0-${stamp}-OptiScaler"
+            pkg_name="OpenSR-v0.1.4-${stamp}-OptiScaler"
         fi
     fi
     mkdir -p -- dist

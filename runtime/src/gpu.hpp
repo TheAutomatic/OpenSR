@@ -5,9 +5,11 @@
 // with the push constants moved to root constants; buffers are reached by GPU virtual address, no descriptor heap.
 // Trimmed here: no image views, no sampler table, no indirect dispatch.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -52,6 +54,28 @@ constexpr uint32_t kViewSrvs = 16, kViews = kViewSrvs + 8;
 inline bool ends(const std::string& s, const char* e) { const size_t n = strlen(e); return s.size() > n && !s.compare(s.size() - n, n, e); }
 inline bool tex_kernel(const std::string& stem) { return ends(stem, "_tv") || ends(stem, "_tbv"); }
 inline bool views_kernel(const std::string& stem) { return ends(stem, "_v") || tex_kernel(stem); }
+
+// Unified boolean environment flag helper: unset, empty, or "0" -> false; any other non-empty value -> true.
+bool env_flag_on(const char* name);
+
+// Accumulate |got - ref| into max_err, returning false immediately on any non-finite value.
+inline bool accum_finite_abs_err(float& max_err, float got, float ref) {
+    if (!std::isfinite(got) || !std::isfinite(ref)) return false;
+    const float err = std::abs(got - ref);
+    if (!std::isfinite(err)) return false;
+    if (err > max_err) max_err = err;
+    return true;
+}
+
+// Exact IEEE-754 binary16 -> binary32 decode (preserves subnormals, +/-Inf, and NaN).
+inline float half_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 31 ? (m ? std::numeric_limits<float>::quiet_NaN()
+                                 : std::numeric_limits<float>::infinity())
+                    : e     ? std::ldexp(float(m | 1024), e - 25)
+                            : std::ldexp(float(m), -24);
+    return (h & 0x8000u) ? -v : v;
+}
 
 // A Vulkan device on the same adapter that only compiles: SPIR-V -> the driver's pipeline ELF.
 class VkCompiler {

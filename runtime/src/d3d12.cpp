@@ -6,8 +6,6 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
-#include <winternl.h>
-#include <d3dkmthk.h>
 #include <cfgmgr32.h>
 #include <initguid.h>
 #include <devpkey.h>
@@ -36,11 +34,14 @@
 
 namespace osr {
 
-namespace {
+// The AMD D3D12 driver extension (amdxc64.dll, AmdExtD3DCreateInterface). Kept outside the anonymous namespace
+// with explicit GUID constants so MinGW/GCC 16+ builds cleanly without uuid attribute warnings or pure-virtual
+// devirtualization (ported from OpenRR gpu/src/d3d12.cpp).
+constexpr GUID kIID_AmdFactory = {0x014937EC, 0x9288, 0x446F, {0xA9, 0xAC, 0xD7, 0x5A, 0x8E, 0x3A, 0x98, 0x4F}};
+constexpr GUID kIID_AmdDevice5 = {0xBDC14598, 0xB7D2, 0x4A8D, {0x9C, 0xA5, 0x67, 0x84, 0x8E, 0x2A, 0xF7, 0x45}};
+constexpr GUID kIID_IDXGIDevice = {0x54EC77FA, 0x1377, 0x44E6, {0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C}};
 
-// The AMD D3D12 driver extension (amdxc64.dll, AmdExtD3DCreateInterface). Only the vtable order and the structure
-// used here, as in OpenRR (layout of the Radeon Developer Tool Suite samples, AmdDxExt).
-struct __declspec(uuid("014937EC-9288-446F-A9AC-D75A8E3A984F")) AmdFactory : IUnknown {
+struct AmdFactory : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateInterface(IUnknown* outer, REFIID riid, void** out) = 0;
 };
 struct AmdElfInfo {
@@ -50,7 +51,7 @@ struct AmdElfInfo {
     size_t size = 0;
     uint32_t threads[3] = {1, 1, 1};
 };
-struct __declspec(uuid("BDC14598-B7D2-4A8D-9CA5-67848E2AF745")) AmdDevice5 : IUnknown {
+struct AmdDevice5 : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const void*, const void*, REFIID, void**) = 0;
     virtual void STDMETHODCALLTYPE PushMarker(ID3D12GraphicsCommandList*, const char*) = 0;
     virtual void STDMETHODCALLTYPE PopMarker(ID3D12GraphicsCommandList*) = 0;
@@ -61,6 +62,8 @@ struct __declspec(uuid("BDC14598-B7D2-4A8D-9CA5-67848E2AF745")) AmdDevice5 : IUn
     virtual void STDMETHODCALLTYPE SetPrimitiveTopology(ID3D12GraphicsCommandList*, uint32_t) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateComputePipelineFromElf(AmdElfInfo*, REFIID, void**) = 0;
 };
+
+namespace {
 
 constexpr uint8_t kNopCs[] = {
 #include "nop_cs.inc"
@@ -454,7 +457,7 @@ void D3dGpu::prof_stamp(uint32_t i) {
 void D3dGpu::prof_write() {
     Prof& p = *prof_;
     if (!p.frames) return;
-    FILE* f = _wfopen(std::filesystem::u8path(p.file).c_str(), L"a");
+    FILE* f = osr::u8::fopen(p.file, "a");
     if (!f) return;
     const double n = double(p.frames);
     fprintf(f, "# OpenSR per dispatch profile (OSR_VK_PROFILE), %s, %llu frames (%llu without the game queue's stamps)\n", p.device.c_str(),
@@ -490,17 +493,43 @@ D3dGpu::~D3dGpu() {
 
 // The adapter's PCI vendor from Plug and Play (the display interface whose adapter has this LUID), 0 when unknown: a GPU
 // spoofer that rewrites DXGI's or D3DKMT's ids (AmdSpoofing.asi) does not change the device's instance id
+bool env_flag_on(const char* name) {
+    if (!name || !*name) return false;
+    char buf[16] = {};
+    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
+    if (n == 0) return false;
+    if (n == 1 && buf[0] == '0') return false;
+    return true;
+}
+
 static uint32_t pnp_vendor(const void* luid) {
+    struct KmtOpenAdapterFromDeviceName {
+        PCWSTR pDeviceName;
+        UINT hAdapter;
+        LUID AdapterLuid;
+    };
+    struct KmtCloseAdapter {
+        UINT hAdapter;
+    };
+    using PfnOpen = LONG(APIENTRY*)(KmtOpenAdapterFromDeviceName*);
+    using PfnClose = LONG(APIENTRY*)(const KmtCloseAdapter*);
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    if (!gdi) return 0;
+    auto fn_open = reinterpret_cast<PfnOpen>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromDeviceName"));
+    auto fn_close = reinterpret_cast<PfnClose>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+    if (!fn_open || !fn_close) return 0;
+
     GUID display = {0x1ca05180, 0xa699, 0x450a, {0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89}};   // GUID_DISPLAY_DEVICE_ARRIVAL
     ULONG n = 0;
     if (CM_Get_Device_Interface_List_SizeW(&n, &display, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || n < 2) return 0;
     std::vector<wchar_t> list(n);
     if (CM_Get_Device_Interface_ListW(&display, nullptr, list.data(), n, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return 0;
     for (const wchar_t* i = list.data(); *i; i += wcslen(i) + 1) {
-        D3DKMT_OPENADAPTERFROMDEVICENAME o{i};
-        if (D3DKMTOpenAdapterFromDeviceName(&o) != 0) continue;
-        D3DKMT_CLOSEADAPTER c{o.hAdapter};
-        D3DKMTCloseAdapter(&c);
+        KmtOpenAdapterFromDeviceName o{i, 0, {}};
+        if (fn_open(&o) != 0) continue;
+        KmtCloseAdapter c{o.hAdapter};
+        fn_close(&c);
         if (memcmp(&o.AdapterLuid, luid, sizeof(LUID))) continue;
         wchar_t id[512] = {};
         DEVPROPTYPE t;
@@ -532,7 +561,7 @@ std::string session_info(ID3D12Device* dev) {
         LARGE_INTEGER v{};
         DXGI_QUERY_VIDEO_MEMORY_INFO m{};
         if (SUCCEEDED(fac->EnumAdapterByLuid(dev->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) {
-            if (SUCCEEDED(ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &v))) {
+            if (SUCCEEDED(ad->CheckInterfaceSupport(kIID_IDXGIDevice, &v))) {
                 snprintf(b, sizeof b, ", driver %u.%u.%u.%u", HIWORD(v.HighPart), LOWORD(v.HighPart), HIWORD(v.LowPart), LOWORD(v.LowPart));
                 s += b;
             }
@@ -725,16 +754,16 @@ RegAmdAdapter registry_amd_adapter(const void* luid, uint32_t reported_vendor) {
 AdapterInfo adapter_info(const void* luid, const std::wstring& cache_base) {
     AdapterInfo a;
     if (!luid) return a;
+    const bool wine = is_wine_runtime();
     const auto fill = [&](UINT vendor, UINT device, UINT subsys, UINT revision, LONGLONG umd, const char* name) {
         a.ok = true;
-        const uint32_t real = pnp_vendor(luid);
+        const uint32_t real = wine ? 0 : pnp_vendor(luid);
         a.vendor = real ? real : vendor;
         a.name = name;
         const std::string key = std::to_string(vendor) + "|" + std::to_string(device) + "|" + std::to_string(subsys) + "|" +
                                 std::to_string(revision) + "|" + std::to_string(umd) + "|patch 1|d3d key";
         if (!cache_base.empty()) a.cache = cache_base + L"\\elf-" + std::filesystem::path(hex(fnv(key.data(), key.size()))).wstring();
     };
-    const bool wine = is_wine_runtime();
     bool primary_ok = false;
     UINT p_vendor = 0, p_device = 0, p_subsys = 0, p_rev = 0;
     LONGLONG p_umd = 0;
@@ -757,7 +786,7 @@ AdapterInfo adapter_info(const void* luid, const std::wstring& cache_base) {
                 DXGI_ADAPTER_DESC1 d{};
                 LARGE_INTEGER umd{};
                 if (SUCCEEDED(ad->GetDesc1(&d))) {
-                    const bool umd_ok = SUCCEEDED(ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd));
+                    const bool umd_ok = SUCCEEDED(ad->CheckInterfaceSupport(kIID_IDXGIDevice, &umd));
                     if (umd_ok || wine) {
                         primary_ok = true;
                         p_vendor = d.VendorId; p_device = d.DeviceId; p_subsys = d.SubSysId;
@@ -886,9 +915,9 @@ bool D3dGpu::init(ID3D12Device* dev, std::unique_ptr<VkCompiler>* compiler, cons
         HRESULT hr = S_OK;
         // Proton brings an amdxc64.dll of its own without IAmdExtD3DDevice5: that is no AMD driver either
         AmdFactory* f = nullptr;
-        if (create && !getenv("OSR_NO_AMD_EXT") && SUCCEEDED(create(dev_, __uuidof(AmdFactory), (void**)&f))) {   // OSR_NO_AMD_EXT=1: that path on Windows (tests)
+        if (create && !getenv("OSR_NO_AMD_EXT") && SUCCEEDED(create(dev_, kIID_AmdFactory, (void**)&f))) {   // OSR_NO_AMD_EXT=1: that path on Windows (tests)
             AmdDevice5* x = nullptr;
-            hr = f->CreateInterface(dev_, __uuidof(AmdDevice5), (void**)&x);
+            hr = f->CreateInterface(dev_, kIID_AmdDevice5, (void**)&x);
             f->Release();
             if (SUCCEEDED(hr)) ext_ = x;
         }

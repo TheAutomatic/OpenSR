@@ -13,6 +13,9 @@
 #include <windows.h>
 #include <d3d12.h>
 #define VK_USE_PLATFORM_WIN32_KHR
+#ifdef OPENSR_VK_LAZY
+extern "C" void osr_vk_load(void);
+#endif
 #include <vulkan/vulkan.h>
 
 #include "gpu.hpp"
@@ -46,8 +49,10 @@ struct VkBuf {
 // External linkage is required so GCC 16+ does not devirtualize calls on an
 // anonymous-namespace pure virtual interface to __cxa_pure_virtual.
 // vkd3d-proton's interop interfaces (include/vkd3d_device_vkd3d_ext.idl, LGPL-2.1-or-later, the vkd3d-proton authors)
-MIDL_INTERFACE("39da4e09-bd1c-4198-9fae-86bbe3be41fd")
-ID3D12DXVKInteropDevice : public IUnknown {
+constexpr GUID kIIDInteropDevice = {0x39da4e09, 0xbd1c, 0x4198, {0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd}};
+constexpr GUID kIIDInteropDevice1 = {0x902d8115, 0x59eb, 0x4406, {0x95, 0x18, 0xfe, 0x00, 0xf9, 0x91, 0xee, 0x65}};
+
+struct ID3D12DXVKInteropDevice : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetDXGIAdapter(REFIID iid, void** object) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetInstanceExtensions(UINT* count, const char** extensions) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetDeviceExtensions(UINT* count, const char** extensions) = 0;
@@ -59,8 +64,7 @@ ID3D12DXVKInteropDevice : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE LockCommandQueue(ID3D12CommandQueue* queue) = 0;
     virtual HRESULT STDMETHODCALLTYPE UnlockCommandQueue(ID3D12CommandQueue* queue) = 0;
 };
-MIDL_INTERFACE("902d8115-59eb-4406-9518-fe00f991ee65")
-ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
+struct ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
     virtual HRESULT STDMETHODCALLTYPE GetVulkanResourceInfo1(ID3D12Resource* resource, UINT64* handle, UINT64* offset, VkFormat* format) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandQueue(const D3D12_COMMAND_QUEUE_DESC* desc, UINT32 family, ID3D12CommandQueue** queue) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandAllocator(D3D12_COMMAND_LIST_TYPE type, UINT32 family, ID3D12CommandAllocator** allocator) = 0;
@@ -420,11 +424,14 @@ VkExec::~VkExec() = default;
 bool VkExec::init(ID3D12Device* d3d, const std::wstring& cache, std::string& err) {
     Impl& x = *p_;
     try {
+#ifdef OPENSR_VK_LAZY
+        osr_vk_load();
+#endif
         x.d3d = d3d;
-        if (SUCCEEDED(d3d->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), reinterpret_cast<void**>(&x.vi))) && x.vi) {
+        if (SUCCEEDED(d3d->QueryInterface(kIIDInteropDevice1, reinterpret_cast<void**>(&x.vi))) && x.vi) {
             init_vkd3d();
         } else {
-            if (ID3D12DXVKInteropDevice* old = nullptr; SUCCEEDED(d3d->QueryInterface(__uuidof(ID3D12DXVKInteropDevice), reinterpret_cast<void**>(&old))) && old) {
+            if (ID3D12DXVKInteropDevice* old = nullptr; SUCCEEDED(d3d->QueryInterface(kIIDInteropDevice, reinterpret_cast<void**>(&old))) && old) {
                 old->Release();
                 throw std::runtime_error("vkd3d-proton without ID3D12DXVKInteropDevice1 (too old: use a current Proton)");
             }
@@ -658,7 +665,7 @@ void VkExec::init_common(const std::wstring& cache) {
         vcheck(vkCreateQueryPool(x.dev, &qpi, nullptr, &x.pq), "vkCreateQueryPool");
         vkResetQueryPool(x.dev, x.pq, 0, kSlots * kProfQueries);
     }
-    if (const char* f = getenv("OSR_VK_STATS"); f && *f && x.exec_props) x.stats_file = std::filesystem::u8path(f);
+    if (const char* f = getenv("OSR_VK_STATS"); f && *f && x.exec_props) x.stats_file = osr::u8::path(f);
     // the driver builds a pipeline in up to ~1 s (the RX 6000 set's unrolled loops): kept across runs. The data
     // carries the driver's own identity; another driver's is refused by it and rebuilt
     std::vector<char> pd;
@@ -1260,6 +1267,9 @@ void VkExec::handover(ID3D12GraphicsCommandList* cl, bool reset) {
 bool VkExec::init_host(const OsrVkDevice& vd, const std::wstring& cache, std::string& err) {
     Impl& x = *p_;
     try {
+#ifdef OPENSR_VK_LAZY
+        osr_vk_load();
+#endif
         vk_host::DeviceInfo di;
         x.hosted = true;   // before anything can throw: ~Impl destroys a device that is not the game's
         x.dev = static_cast<VkDevice>(vd.device);

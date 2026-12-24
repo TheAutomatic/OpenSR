@@ -13,7 +13,7 @@ add_library(OpenSR_asi SHARED
 target_include_directories(OpenSR_asi PRIVATE
     ${RT}/include ${RT}/src ${CMAKE_CURRENT_SOURCE_DIR}/src ${MH}/include ${CMAKE_BINARY_DIR}/gen)
 target_compile_definitions(OpenSR_asi PRIVATE OPENSR_STATIC)
-target_link_libraries(OpenSR_asi PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32 bcrypt gdi32 version advapi32)
+target_link_libraries(OpenSR_asi PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32 bcrypt gdi32 version advapi32 cfgmgr32)
 set_target_properties(OpenSR_asi PROPERTIES OUTPUT_NAME opensr-amd SUFFIX ".asi"
     RUNTIME_OUTPUT_DIRECTORY ${STAGE}/OptiScaler/plugins RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE}/OptiScaler/plugins
     RUNTIME_OUTPUT_DIRECTORY_DEBUG ${STAGE}/OptiScaler/plugins ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib-asi)
