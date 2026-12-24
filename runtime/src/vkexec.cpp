@@ -41,6 +41,10 @@ struct VkBuf {
     uint64_t off = 0;                // vkd3d-proton: the resource's place in its VkBuffer (not ours to destroy)
 };
 
+}  // namespace
+
+// External linkage is required so GCC 16+ does not devirtualize calls on an
+// anonymous-namespace pure virtual interface to __cxa_pure_virtual.
 // vkd3d-proton's interop interfaces (include/vkd3d_device_vkd3d_ext.idl, LGPL-2.1-or-later, the vkd3d-proton authors)
 MIDL_INTERFACE("39da4e09-bd1c-4198-9fae-86bbe3be41fd")
 ID3D12DXVKInteropDevice : public IUnknown {
@@ -63,6 +67,8 @@ ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
     virtual HRESULT STDMETHODCALLTYPE BeginVkCommandBufferInterop(ID3D12CommandList* list, VkCommandBuffer* cmd) = 0;
     virtual HRESULT STDMETHODCALLTYPE EndVkCommandBufferInterop(ID3D12CommandList* list) = 0;
 };
+
+namespace {
 
 // the Vulkan format of a view format of runtime.cpp view_format
 VkFormat vk_format(DXGI_FORMAT f) {
@@ -446,6 +452,9 @@ void VkExec::init_vkd3d() {
     vkGetPhysicalDeviceProperties2(x.phys, &p2);
     name = p2.properties.deviceName;
     driver_info = drv.driverInfo;
+    if (drv.driverID != 0 && drv.driverID != VK_DRIVER_ID_MESA_RADV &&
+        drv.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && drv.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE)
+        throw std::invalid_argument("GPU " + name + " is not an AMD Radeon");
     if (p2.properties.limits.timestampPeriod <= 0) throw std::runtime_error("the Vulkan device has no timestamps");
     frequency = uint64_t(1e9 / double(p2.properties.limits.timestampPeriod) + 0.5);
     x.radv = drv.driverID == VK_DRIVER_ID_MESA_RADV;

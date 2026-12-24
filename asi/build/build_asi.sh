@@ -102,7 +102,7 @@ objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
       "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
       "$out/mh_hook.o" "$out/mh_trampoline.o" "$out/mh_buffer.o" "$out/mh_hde.o")
 
-ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -static -static-libgcc -static-libstdc++)
+ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -ladvapi32 -static -static-libgcc -static-libstdc++)
 
 cat > "$out/opensr.def" << 'EOF'
 LIBRARY "opensr-amd.asi"
@@ -223,6 +223,27 @@ if echo "$imports" | grep -iqE '(vulkan-1|OpenSrRuntime)'; then
     echo "FATAL: forbidden static import detected in opensr-amd.asi: $imports" >&2
     exit 1
 fi
+
+sign_pe=${OPENSR_SIGN:-auto}
+case "$sign_pe" in
+    1)
+        python3 asi/build/sign_pe.py "$stage"
+        ;;
+    auto)
+        if command -v openssl >/dev/null 2>&1 && command -v osslsigncode >/dev/null 2>&1; then
+            python3 asi/build/sign_pe.py "$stage"
+        else
+            echo "Skipping self-signing (openssl or osslsigncode not found; set OPENSR_SIGN=1 to require it)"
+        fi
+        ;;
+    0)
+        echo "Skipping self-signing (OPENSR_SIGN=0)"
+        ;;
+    *)
+        echo "FATAL: invalid OPENSR_SIGN='$sign_pe' (expected auto, 1, or 0)" >&2
+        exit 1
+        ;;
+esac
 
 if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
     pkg_name="${OPENSR_PACKAGE_NAME:-}"

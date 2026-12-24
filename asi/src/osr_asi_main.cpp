@@ -1354,30 +1354,34 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_shutdown1(ID3D12Device* dev, unsig
 
 void* opensr_provider_get_proc(void*, const char* export_name) {
     if (!export_name) return nullptr;
-    auto ret = [&](void* fn) -> void* {
-        if (fn) log_msg("[opensr] GetProc(\"%s\") -> %p", export_name, fn);
+    // OptiScaler resolves provider exports frequently (including every menu frame); log each export once.
+    static std::atomic<uint32_t> logged_mask{0};
+    auto ret = [&](void* fn, uint32_t slot) -> void* {
+        const uint32_t bit = 1u << slot;
+        if (fn && !(logged_mask.fetch_or(bit, std::memory_order_relaxed) & bit))
+            log_msg("[opensr] GetProc(\"%s\") -> %p", export_name, fn);
         return fn;
     };
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Init") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_init));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_init), 0);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Init_Ext") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_init_ext));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_init_ext), 1);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Init_ProjectID") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_init_project_id));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_init_project_id), 2);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Shutdown") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown), 3);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Shutdown1") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown1));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown1), 4);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_GetScratchBufferSize") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_get_scratch));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_get_scratch), 5);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_CreateFeature") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_create));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_create), 6);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_ReleaseFeature") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_release));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_release), 7);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_GetFeatureRequirements") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_get_feat_req));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_get_feat_req), 8);
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_EvaluateFeature") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_evaluate));
+        return ret(reinterpret_cast<void*>(&provider_d3d12_evaluate), 9);
     return nullptr;
 }
 
