@@ -69,7 +69,7 @@ layout(local_size_x = 32 * UPW) in;
 #if defined(TM) && !OSR_FRAG
 #define TMK 1
 #define TT(mat, K, r0, k0) ((mat) / 2 + (((r0) >> 4) * ((K) >> 4) + ((k0) >> 4)) * 256)
-#define WT Ha(p.wbt).v
+#define WT Ha(p.wbt)
 #ifdef FBK
 #define FENCEK() subgroupMemoryBarrierBuffer()
 #else
@@ -87,8 +87,8 @@ layout(push_constant) uniform PC {
     int o_we, o_be, o_g1, o_g2;
     uint64_t out2;
     int o_wf, o_bf, o_wp, o_bp;
-#if TMK
-    uint64_t hob_, hxb_, wbt;
+#if TMK || defined(OSR_I8)
+    uint64_t hob_, hxb_, wbt;   // OSR_I8: wbt is the int8 copy of the blob (osr_frag.glsl osr_wa)
 #endif
 } p;
 
@@ -117,6 +117,16 @@ layout(push_constant) uniform PC {
 #endif
 #define LN0 (64 * C + XTRA)
 #define LN (LN0 > VBUF * 2048 ? LN0 : VBUF * 2048)
+// the decoder's idle up waves (UPW > NW) skip the compute parts but meet every barrier, so the barriers stay in
+// workgroup-uniform control flow
+#if UPW > NW
+#if !SWAP || VBUF != 2 || !defined(FUSE_PDL)
+#error the idle up waves assume SWAP, VBUF 2 and FUSE_PDL
+#endif
+#define CWAVE if (s < uint(NW))
+#else
+#define CWAVE
+#endif
 shared float16_t L[LN];
 
 void main() {
@@ -155,7 +165,7 @@ void main() {
             MC r = CF(0.0);
 #if TMK
             MB wb_[CIN / 16];
-            [[unroll]] for (int k = 0; k < CIN; k += 16) coopMatLoad(wb_[k / 16], WT, TT(p.o_wf, CIN, n0, k), 16, CM);
+            [[unroll]] for (int k = 0; k < CIN; k += 16) GLD(wb_[k / 16], WT, TT(p.o_wf, CIN, n0, k), 16, CM);
             FENCEK();
             [[unroll]] for (int k = 0; k < CIN; k += 16) {
                 MA a;
@@ -167,7 +177,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, L, 64 * C + AM(0, k, CIN), 16, RM);
-                coopMatLoad(b, WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+                GLD(b, WU, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
                 r = coopMatMulAdd(a, b, r);
             }
 #endif
@@ -196,15 +206,6 @@ void main() {
         }
         barrier();
     }
-#if UPW > NW
-    if (s >= uint(NW)) {   // the same barriers as the compute waves (SWAP: one per head, none after the heads)
-#if !SWAP || VBUF != 2 || !defined(FUSE_PDL)
-#error the idle up waves assume SWAP, VBUF 2 and FUSE_PDL
-#endif
-        [[unroll]] for (int hh = 0; hh < H; ++hh) barrier();
-        return;
-    }
-#endif
 #elif MODE == 0
     {   // the wave's 16 tokens, 8 channels (16 bytes) per load
         U4a IN8 = U4a(p.in_);
@@ -247,10 +248,10 @@ void main() {
         [[unroll]] for (int b = 0; b < NB; ++b) ss[b] = 0.0;
         [[unroll]] for (int j = 0; j < NT; ++j) {
             MA wh;
-            coopMatLoad(wh, Ha(p.wb).v, p.o_g1 / 2 + 16 * j * 16, 16, RM);
+            GLD(wh, Ha(p.wb), p.o_g1 / 2 + 16 * j * 16, 16, RM);
             MC be, bo;
-            coopMatLoad(be, Fa(p.wb + p.o_be).v, 16 * j, 0, CM);
-            coopMatLoad(bo, Fa(p.wb + p.o_bo).v, 16 * j, 0, CM);
+            GLD(be, Fa(p.wb + p.o_be), 16 * j, 0, CM);
+            GLD(bo, Fa(p.wb + p.o_bo), 16 * j, 0, CM);
             [[unroll]] for (int b = 0; b < NB; ++b) {
                 e[b * NT + j] = coopMatMulAdd(wh, xin[b], be);
 #if OSR_FRAG
@@ -290,12 +291,12 @@ void main() {
     // (bias down the rows)
     MC acc[NB * NT];
     MA xa[NB * NT];
-    [[unroll]] for (int b = 0; b < NB; ++b) {
+    CWAVE [[unroll]] for (int b = 0; b < NB; ++b) {
         int tb = NB * int(s) + b;
         float ss = 0.0;
         [[unroll]] for (int j = 0; j < NT; ++j) {
             MC bo;
-            coopMatLoad(bo, Fa(p.wb + p.o_bo).v, 16 * j, 0, CM);
+            GLD(bo, Fa(p.wb + p.o_bo), 16 * j, 0, CM);
             MH t;
             coopMatLoad(t, L, AN(16 * tb, 16 * j), 16, CM);
             acc[b * NT + j] = MADD(CF(t), bo);
@@ -325,15 +326,55 @@ void main() {
 #endif
 
     Ha W = Ha(p.wb);
+#ifdef OSR_I8
+    // int8 (OSR_I8): the wave's normalised tokens once as int8 B operands of xn^T (the registers of the A operands xa:
+    // element i is channel 8 h + i of token l & 15), one scale per token
+    uvec2 xq[NB * NT];
+    float sx[NB];
+    [[unroll]] for (int b = 0; b < NB; ++b) {
+        float m = 0.0, t[NT][8];
+        [[unroll]] for (int k = 0; k < NT; ++k) {
+            [[unroll]] for (int i = 0; i < 8; ++i) t[k][i] = float(xa[b * NT + k][i >> 1][i & 1]);
+            m = osr_amax(t[k], m);
+        }
+        m = osr_cmax(m);
+        const float inv = osr_inv(m);
+        sx[b] = m / 127.0;
+        [[unroll]] for (int k = 0; k < NT; ++k) xq[b * NT + k] = osr_qf(t[k], inv);
+    }
+#endif
     [[unroll]] for (int hh = 0; hh < H; ++hh) {
         const int vo = VBUF == 2 ? ((hh + SWAP) & 1) * 2048 : 0;
         // U_h = xn M_h^T for the wave's tokens, stored column-major as the U^T tiles (one 16-byte store per lane)
+        CWAVE {
 #if TMK
         MB wv_[2][NT];
         [[unroll]] for (int nt = 0; nt < 2; ++nt)
-            [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(wv_[nt][k], WT, TT(p.o_wo, C, 32 * hh + 16 * nt, 16 * k), 16, CM);
+            [[unroll]] for (int k = 0; k < NT; ++k) GLD(wv_[nt][k], WT, TT(p.o_wo, C, 32 * hh + 16 * nt, 16 * k), 16, CM);
         FENCEK();
 #endif
+#ifdef OSR_I8
+#define D0(b, r) MC r = CF(0.0);
+        // U_h^T = M_h xn^T: M_h's rows (channels 16 nt ..) as int8 A operands, U^T stored row-major (U column-major)
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            int ri[NB][8];
+            [[unroll]] for (int b = 0; b < NB; ++b) ri[b] = CI();
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+                const uvec2 a = osr_wa(p.wbt, p.o_wo, C, 32 * hh + 16 * nt, 16 * k);
+#if NB == 2
+                osr_mmai2(a, xq[k], xq[NT + k], ri[0], ri[1]);
+#else
+                ri[0] = osr_mmai(a, xq[k], ri[0]);
+#endif
+            }
+            const float ws[8] = osr_ws(p.wbt, p.o_wo, H * C, C, 32 * hh + 16 * nt);
+            [[unroll]] for (int b = 0; b < NB; ++b) {
+                float u[8];
+                [[unroll]] for (int i = 0; i < 8; ++i) u[i] = float(ri[b][i]) * (ws[i] * sx[b]);
+                coopMatStore(HF(u), L, vo + VT(NB * int(s) + b, nt), 16, RM);
+            }
+        }
+#else
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
 #define D0(b, r) MC r = CF(0.0);
 #define U1(b, r) r = coopMatMulAdd(xa[b * NT + k], w, r);
@@ -348,24 +389,26 @@ void main() {
             const int wv0 = p.o_wo / 2 + (32 * hh + 16 * nt) * C;
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MB w;
-                coopMatLoad(w, W.v, wv0 + 16 * k, C, CM);
+                GLD(w, W, wv0 + 16 * k, C, CM);
                 FORB(U1)
             }
 #endif
             FORB(U2)
         }
+#endif
+        }
         barrier();
         // x1^T += U_h^T P_h^T
-        [[unroll]] for (int nt = 0; nt < 2; ++nt)
+        CWAVE [[unroll]] for (int nt = 0; nt < 2; ++nt)
             [[unroll]] for (int k = 0; k < 4; ++k) {
                 MA a;
                 coopMatLoad(a, L, vo + VT(k, nt), 16, RM);
                 [[unroll]] for (int b = 0; b < NB; ++b) {
                     MB pt;
 #if TMK
-                    coopMatLoad(pt, WT, TT(p.o_tab, 64, 64 * hh + 16 * (NB * int(s) + b), 16 * k), 16, CM);
+                    GLD(pt, WT, TT(p.o_tab, 64, 64 * hh + 16 * (NB * int(s) + b), 16 * k), 16, CM);
 #else
-                    coopMatLoad(pt, Ha(p.wb + p.o_tab).v, hh * 4096 + (16 * (NB * int(s) + b)) * 64 + 16 * k, 64, CM);
+                    GLD(pt, Ha(p.wb + p.o_tab), hh * 4096 + (16 * (NB * int(s) + b)) * 64 + 16 * k, 64, CM);
 #endif
                     acc[b * NT + nt] = coopMatMulAdd(a, pt, acc[b * NT + nt]);
                 }
@@ -374,12 +417,82 @@ void main() {
         barrier();
 #endif
     }
+#if UPW > NW
+    if (s >= uint(NW)) return;   // past the last barrier
+#endif
 
+#ifdef OSR_I8
+    // MLP in int8: x1^T (rounded to f16 as the f16 path does) once as int8 B operands, one scale per token; per chunk of
+    // 32 neurons h^T = gelu(W1 x1^T + b1) from the int8 sums, h^T to int8 with one scale per token and chunk, then
+    // acc += W2 h^T
+    uvec2 xq1[NB * NT];
+    float s1[NB];
+    [[unroll]] for (int b = 0; b < NB; ++b) {
+        float m = 0.0, t[NT][8];
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            [[unroll]] for (int i = 0; i < 8; ++i) t[j][i] = float(float16_t(acc[b * NT + j][i]));
+            m = osr_amax(t[j], m);
+        }
+        m = osr_cmax(m);
+        const float inv = osr_inv(m);
+        s1[b] = m / 127.0;
+        [[unroll]] for (int j = 0; j < NT; ++j) xq1[b * NT + j] = osr_qf(t[j], inv);
+    }
+    [[unroll]] for (int j = 0; j < NT; ++j) {
+        MC b2;
+        GLD(b2, Fa(p.wb + p.o_b2), 16 * j, 0, CM);
+        [[unroll]] for (int b = 0; b < NB; ++b) MADDTO(acc[b * NT + j], b2);
+    }
+    float w2s[NT][8];
+    [[unroll]] for (int j = 0; j < NT; ++j) w2s[j] = osr_ws(p.wbt, p.o_w2, C, 4 * C, 16 * j);
+    [[unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+        float g[NB][2][8];
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            int ri[NB][8];
+            [[unroll]] for (int b = 0; b < NB; ++b) ri[b] = CI();
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+                const uvec2 a = osr_wa(p.wbt, p.o_w1, C, n0 + 16 * nt, 16 * k);
+#if NB == 2
+                osr_mmai2(a, xq1[k], xq1[NT + k], ri[0], ri[1]);
+#else
+                ri[0] = osr_mmai(a, xq1[k], ri[0]);
+#endif
+            }
+            const float ws[8] = osr_ws(p.wbt, p.o_w1, 4 * C, C, n0 + 16 * nt);
+            MC bt;
+            GLD(bt, Fa(p.wb + p.o_b1), n0 + 16 * nt, 0, CM);
+            [[unroll]] for (int b = 0; b < NB; ++b)
+                [[unroll]] for (int i = 0; i < 8; ++i) g[b][nt][i] = gelu_poly(fma(float(ri[b][i]), ws[i] * s1[b], bt[i]));
+        }
+        uvec2 hq[NB][2];
+        float sh[NB];
+        [[unroll]] for (int b = 0; b < NB; ++b) {
+            const float m = osr_cmax(osr_amax(g[b][1], osr_amax(g[b][0], 0.0)));
+            const float inv = osr_inv(m);
+            sh[b] = m / 127.0;
+            hq[b][0] = osr_qf(g[b][0], inv), hq[b][1] = osr_qf(g[b][1], inv);
+        }
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            int ri[NB][8];
+            [[unroll]] for (int b = 0; b < NB; ++b) ri[b] = CI();
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                const uvec2 a = osr_wa(p.wbt, p.o_w2, 4 * C, 16 * j, n0 + 16 * k);
+#if NB == 2
+                osr_mmai2(a, hq[0][k], hq[1][k], ri[0], ri[1]);
+#else
+                ri[0] = osr_mmai(a, hq[0][k], ri[0]);
+#endif
+            }
+            [[unroll]] for (int b = 0; b < NB; ++b)
+                [[unroll]] for (int i = 0; i < 8; ++i) acc[b * NT + j][i] = fma(float(ri[b][i]), w2s[j][i] * sh[b], acc[b * NT + j][i]);
+        }
+    }
+#else
     // MLP: x1 (f16) as B operands, acc += b2, then per chunk of 32 neurons h^T = gelu(W1 x1^T + b1) and acc += W2 h^T
     MB xb[NB * NT];
     [[unroll]] for (int j = 0; j < NT; ++j) {
         MC b2;
-        coopMatLoad(b2, Fa(p.wb + p.o_b2).v, 16 * j, 0, CM);
+        GLD(b2, Fa(p.wb + p.o_b2), 16 * j, 0, CM);
         [[unroll]] for (int b = 0; b < NB; ++b) {
 #if OSR_FRAG
             CPB(xb[b * NT + j], HF(acc[b * NT + j]))
@@ -394,7 +507,7 @@ void main() {
 #if TMK
         MA w1_[2][NT];
         [[unroll]] for (int nt = 0; nt < 2; ++nt)
-            [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(w1_[nt][k], WT, TT(p.o_w1, C, n0 + 16 * nt, 16 * k), 16, RM);
+            [[unroll]] for (int k = 0; k < NT; ++k) GLD(w1_[nt][k], WT, TT(p.o_w1, C, n0 + 16 * nt, 16 * k), 16, RM);
         FENCEK();
 #endif
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
@@ -410,18 +523,18 @@ void main() {
                 MA a = w1_[nt][k];
 #else
                 MA a;
-                coopMatLoad(a, W.v, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
+                GLD(a, W, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
 #endif
                 FORB(M1)
             }
             MC bt;
-            coopMatLoad(bt, Fa(p.wb + p.o_b1).v, n0 + 16 * nt, 0, CM);
+            GLD(bt, Fa(p.wb + p.o_b1), n0 + 16 * nt, 0, CM);
             FORB(M2)
         }
 #if TMK
         MA w2_[NT][2];
         [[unroll]] for (int j = 0; j < NT; ++j)
-            [[unroll]] for (int k = 0; k < 2; ++k) coopMatLoad(w2_[j][k], WT, TT(p.o_w2, 4 * C, 16 * j, n0 + 16 * k), 16, RM);
+            [[unroll]] for (int k = 0; k < 2; ++k) GLD(w2_[j][k], WT, TT(p.o_w2, 4 * C, 16 * j, n0 + 16 * k), 16, RM);
         FENCEK();
 #endif
         [[unroll]] for (int j = 0; j < NT; ++j)
@@ -430,12 +543,13 @@ void main() {
                 MA a = w2_[j][k];
 #else
                 MA a;
-                coopMatLoad(a, W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + n0 + 16 * k, 4 * C, RM);
+                GLD(a, W, p.o_w2 / 2 + (16 * j) * (4 * C) + n0 + 16 * k, 4 * C, RM);
 #endif
                 [[unroll]] for (int b = 0; b < NB; ++b) acc[b * NT + j] = coopMatMulAdd(a, hb[b * 2 + k], acc[b * NT + j]);
             }
     }
 
+#endif
     // output straight from the accumulators: lane l holds token 16 tb + (l & 15), channels 16j + 8 (l >> 4) .. + 7
 #ifdef FUSE_PDL
     {   // pdl head (48 rows of which 40 kept) on the wave's tokens, transposed: pdl^T = Wp x^T with x^T rounded to f16
@@ -460,7 +574,7 @@ void main() {
             FORB(D0)
 #if TMK
             MA wp_[NT];
-            [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(wp_[k], WT, TT(p.o_wp, C, n0, 16 * k), 16, RM);
+            [[unroll]] for (int k = 0; k < NT; ++k) GLD(wp_[k], WT, TT(p.o_wp, C, n0, 16 * k), 16, RM);
             FENCEK();
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a = wp_[k];
@@ -469,7 +583,7 @@ void main() {
 #else
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
-                coopMatLoad(a, WF.v, p.o_wp / 2 + n0 * C + 16 * k, C, RM);
+                GLD(a, WF, p.o_wp / 2 + n0 * C + 16 * k, C, RM);
                 FORB(P1)
             }
 #endif
@@ -512,7 +626,7 @@ void main() {
             MC r = CF(0.0);
 #if TMK
             MA wm_[4 * C / 16];
-            [[unroll]] for (int k = 0; k < 4 * C; k += 16) coopMatLoad(wm_[k / 16], WT, TT(p.o_wf, 4 * C, n0, k), 16, RM);
+            [[unroll]] for (int k = 0; k < 4 * C; k += 16) GLD(wm_[k / 16], WT, TT(p.o_wf, 4 * C, n0, k), 16, RM);
             FENCEK();
 #endif
             [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
@@ -520,7 +634,7 @@ void main() {
                 MA a = wm_[k / 16];
 #else
                 MA a;
-                coopMatLoad(a, WF.v, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, RM);
+                GLD(a, WF, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, RM);
 #endif
                 MB b;
                 coopMatLoad(b, L, SWAP * 2048 + AM(0, k, 4 * C), 16, CM);

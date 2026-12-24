@@ -79,8 +79,6 @@ pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_k.cpp -o "$out/rt_model_
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_rrl.cpp -o "$out/rt_model_rrl.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/d3d12.cpp -o "$out/rt_d3d12.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkc.cpp -o "$out/rt_vkc.o"
-pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkexec.cpp -o "$out/rt_vkexec.o"
-pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/split.cpp -o "$out/rt_split.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights.cpp -o "$out/rt_weights.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights_rrl.cpp -o "$out/rt_weights_rrl.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/dll_find.cpp -o "$out/rt_dll_find.o"
@@ -102,10 +100,9 @@ pool_wait
 objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
       "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
       "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
-      "$out/rt_vkexec.o" "$out/rt_split.o"
       "$out/mh_hook.o" "$out/mh_trampoline.o" "$out/mh_buffer.o" "$out/mh_hde.o")
 
-ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -ladvapi32 -static -static-libgcc -static-libstdc++)
+ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -static -static-libgcc -static-libstdc++)
 
 cat > "$out/opensr.def" << 'EOF'
 LIBRARY "opensr-amd.asi"
@@ -129,8 +126,7 @@ rm -f "$out/opensr-amd.debug"
 if [[ -f "$out/test_opensr_units.o" ]]; then
     test_objs=("$out/test_opensr_units.o"
                "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
-               "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
-               "$out/rt_vkexec.o" "$out/rt_split.o")
+               "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
     bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" "${ldflags[@]}" >/dev/null
     "$cxx" -std=c++20 -O2 "${test_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
@@ -144,8 +140,7 @@ fi
 if [[ -f "$out/test_stage_b.o" ]]; then
     sb_objs=("$out/test_stage_b.o"
              "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
-             "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
-             "$out/rt_vkexec.o" "$out/rt_split.o")
+             "$out/rt_vkc.o" "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
     bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "${ldflags[@]}" >/dev/null
     "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
@@ -154,12 +149,10 @@ fi
 
 echo "[4/4] Compiling SPIR-V shaders & staging self-contained package..."
 python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders" --jobs "$jobs" --prune
-python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders"
 mkdir -p -- "$stage/opensr-amd/shaders/aco"
 cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders/aco/aco.txt"
 if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx11" --gfx11 --jobs "$jobs" --prune
-    python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders-gfx11"
     mkdir -p -- "$stage/opensr-amd/shaders-gfx11/aco"
     cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"
 fi
@@ -231,27 +224,6 @@ if echo "$imports" | grep -iqE '(vulkan-1|OpenSrRuntime)'; then
     exit 1
 fi
 
-sign_pe=${OPENSR_SIGN:-auto}
-case "$sign_pe" in
-    1)
-        python3 asi/build/sign_pe.py "$stage"
-        ;;
-    auto)
-        if command -v openssl >/dev/null 2>&1 && command -v osslsigncode >/dev/null 2>&1; then
-            python3 asi/build/sign_pe.py "$stage"
-        else
-            echo "Skipping self-signing (openssl or osslsigncode not found; set OPENSR_SIGN=1 to require it)"
-        fi
-        ;;
-    0)
-        echo "Skipping self-signing (OPENSR_SIGN=0)"
-        ;;
-    *)
-        echo "FATAL: invalid OPENSR_SIGN='$sign_pe' (expected auto, 1, or 0)" >&2
-        exit 1
-        ;;
-esac
-
 if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
     pkg_name="${OPENSR_PACKAGE_NAME:-}"
     if [[ -z "$pkg_name" ]]; then
@@ -262,7 +234,7 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
         if [[ "$exact_tag" == v* ]]; then
             pkg_name="OpenSR-${exact_tag}-OptiScaler"
         else
-            pkg_name="OpenSR-v0.1.2-${stamp}-OptiScaler"
+            pkg_name="OpenSR-v0.1.0-${stamp}-OptiScaler"
         fi
     fi
     mkdir -p -- dist

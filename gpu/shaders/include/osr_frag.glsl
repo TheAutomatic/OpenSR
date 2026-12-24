@@ -109,7 +109,11 @@ shared uvec4 osr_as[32 * FRAG_NSUB];
 float osr_dot8(uint a0[4], f16vec2 b[4], float acc) {
     [[unroll]] for (int q = 0; q < 4; ++q) {
         f16vec2 x = unpackFloat2x16(a0[q]);
+#ifdef OSR_ACO
+        acc = dot2_acc(x, b[q], acc);
+#else
         acc = fma(float(x.x), float(b[q].x), fma(float(x.y), float(b[q].y), acc));
+#endif
     }
     return acc;
 }
@@ -172,6 +176,82 @@ void osr_mma2(f16vec2 a[4], float16_t b0[8], float16_t b1[8], inout float c0[8],
     }
 }
 #define MMA2(a, b0, b1, c0, c1) osr_mma2(a, b0, b1, c0, c1);
+#endif
+#if defined(OSR_I8) && defined(FRAG_R2LDS) && !defined(OSR_R2_SHUF)
+// OSR_I8 (RX 6000, int8 set): products of an int8 weight matrix W (A operand, scale per row) and an int8 activation
+// tile X^T (B operand, scale per column = per token): 4 v_dot4_i32_i8 per output element and k tile, the i32 sum carried
+// over the whole k chain, one f32 multiply by (row scale x column scale) at its end. An int8 fragment is 8 values a lane
+// in two dwords, the f16 fragment's elements: A row l % 16, columns 8 h .. + 7; B column l % 16, rows 8 h .. + 7. The A
+// rows go through LDS as the f16 ones (8 bytes a lane, one 16-byte read per row). Weights: the host's int8 copy of the
+// blob (model_k.cpp int8_copy): an [rows][K] matrix at its f16 byte offset, int8 row-major, then one f32 scale a row.
+#extension GL_EXT_integer_dot_product : require
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2a { uvec2 v[]; };
+shared uvec2 osr_a8[32 * FRAG_NSUB];
+// A fragment of rows r0 .. r0 + 15, columns k0 .. k0 + 15 of the int8 [rows][K] matrix at byte offset off
+uvec2 osr_wa(uint64_t wq, int off, int K, int r0, int k0) {
+    return U2a(wq + uint64_t(off)).v[((r0 + int(FL_)) * K + k0 + 8 * int(FH_)) >> 3];
+}
+// scales of the rows r0 + 8 h + j of the lane's accumulator elements j
+float[8] osr_ws(uint64_t wq, int off, int rows, int K, int r0) {
+    U4a s = U4a(wq + uint64_t(off + rows * K));
+    const int i = (r0 + 8 * int(FH_)) >> 2;
+    const uvec4 a = s.v[i], b = s.v[i + 1];
+    return float[8](uintBitsToFloat(a.x), uintBitsToFloat(a.y), uintBitsToFloat(a.z), uintBitsToFloat(a.w),
+                    uintBitsToFloat(b.x), uintBitsToFloat(b.y), uintBitsToFloat(b.z), uintBitsToFloat(b.w));
+}
+int[8] CI() { return int[8](0, 0, 0, 0, 0, 0, 0, 0); }
+// B column: k 0..7 (k0) and 8..15 (k1), half from lane l ^ 16
+void osr_kk8(uvec2 b, out uvec2 k0, out uvec2 k1) {
+    const uvec2 x = uvec2(subgroupShuffleXor(b.x, 16u), subgroupShuffleXor(b.y, 16u));
+    const bool hi = FH_ != 0u;
+    k0 = hi ? x : b, k1 = hi ? b : x;
+}
+void osr_put8(uvec2 a) {
+    subgroupMemoryBarrierShared();
+    osr_a8[32u * gl_SubgroupID + 2u * FL_ + FH_] = a;
+    subgroupMemoryBarrierShared();
+}
+// the clamped accumulating form (v_dot4_i32_i8 ... clamp on gfx1030): one instruction per 4 products. The plain sum of
+// dotPacked4x8EXT left an add after each dot4 and more VGPRs (gfx1030 llc, blk_enc0_i8); |sum| < 2^21 here, no clamping
+int osr_dot16(uvec4 r, uvec2 k0, uvec2 k1, int s) {
+    s = dotPacked4x8AccSatEXT(int(r.x), int(k0.x), s);
+    s = dotPacked4x8AccSatEXT(int(r.y), int(k0.y), s);
+    s = dotPacked4x8AccSatEXT(int(r.z), int(k1.x), s);
+    return dotPacked4x8AccSatEXT(int(r.w), int(k1.y), s);
+}
+uvec4 osr_row8(int j) {
+    const uint i = 32u * gl_SubgroupID + 2u * (8u * FH_ + uint(j));
+    return uvec4(osr_a8[i], osr_a8[i + 1u]);
+}
+int[8] osr_mmai(uvec2 a, uvec2 b, int c[8]) {
+    uvec2 k0, k1;
+    osr_kk8(b, k0, k1);
+    osr_put8(a);
+    [[unroll]] for (int j = 0; j < 8; ++j) c[j] = osr_dot16(osr_row8(j), k0, k1, c[j]);
+    return c;
+}
+// the same A with two B tiles (each A row read once)
+void osr_mmai2(uvec2 a, uvec2 b0, uvec2 b1, inout int c0[8], inout int c1[8]) {
+    uvec2 k0, k1, m0, m1;
+    osr_kk8(b0, k0, k1);
+    osr_kk8(b1, m0, m1);
+    osr_put8(a);
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uvec4 r = osr_row8(j);
+        c0[j] = osr_dot16(r, k0, k1, c0[j]);
+        c1[j] = osr_dot16(r, m0, m1, c1[j]);
+    }
+}
+// activations: int8 of v / s to nearest even, clamped to +-127 (the low byte of the f32 sum); inv = 127 / amax of the
+// token's values (its column: the lane's and lane l ^ 16's), s = amax / 127
+uint osr_q8(float v, float inv) { return floatBitsToUint(clamp(fma(v, inv, 12582912.0), 12582785.0, 12583039.0)); }
+uint osr_pk4(float a, float b, float c, float d, float inv) {
+    return (osr_q8(a, inv) & 0xFFu) | ((osr_q8(b, inv) & 0xFFu) << 8) | ((osr_q8(c, inv) & 0xFFu) << 16) | (osr_q8(d, inv) << 24);
+}
+uvec2 osr_qf(float m[8], float inv) { return uvec2(osr_pk4(m[0], m[1], m[2], m[3], inv), osr_pk4(m[4], m[5], m[6], m[7], inv)); }
+float osr_amax(float m[8], float x) { [[unroll]] for (int i = 0; i < 8; ++i) x = max(x, abs(m[i])); return x; }
+float osr_cmax(float x) { return max(x, subgroupShuffleXor(x, 16u)); }
+float osr_inv(float amax) { return amax > 0.0 ? 127.0 / amax : 0.0; }
 #endif
 float16_t[8] osr_mma(f16vec2 a[4], float16_t b[8], float16_t c[8]) { return HF(osr_mma(a, b, CF(c))); }
 #define coopMatMulAdd(a, b, c) osr_mma(a, b, c)

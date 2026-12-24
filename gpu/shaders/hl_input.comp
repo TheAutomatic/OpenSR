@@ -47,18 +47,57 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
 };
 layout(push_constant) uniform PC { OSR_PC0 uint64_t prm; } pc;
 
+#ifdef OSR_RDNA2
+// RX 6000: the parameter fields through subgroupBroadcastFirst into scalar registers once (the driver reads the block
+// with vector loads and keeps it in VGPRs), the output store as dwords (it split the f16 vector store into 16-bit ones);
+// as in hl_output.comp
+#extension GL_KHR_shader_subgroup_ballot : require
+#define HU(x) subgroupBroadcastFirst(x)
+uint64_t HU64(uint64_t a) { return packUint2x32(subgroupBroadcastFirst(unpackUint2x32(a))); }
+struct HlInV {
+    vec2 rscale, jitter, mvscale, mvoff, histuv, uvscale, feeduv, expk0, expk1;
+    float rcpfloor;
+    int reset;
+    ivec4 crect, drect, mrect;
+    int nw, pitch, chw, chh, nh, dinv, mvpitch;
+    float ldrfloor;
+    uint64_t color, depth, mv, expo, chroma, hidden, x16;
+    ivec2 corg, dorg, morg;
+};
+HlInV hl_params(HlInP B) {
+    HlInV P;
+    P.rscale = HU(B.rscale), P.jitter = HU(B.jitter), P.mvscale = HU(B.mvscale), P.mvoff = HU(B.mvoff);
+    P.histuv = HU(B.histuv), P.uvscale = HU(B.uvscale), P.feeduv = HU(B.feeduv), P.expk0 = HU(B.expk0), P.expk1 = HU(B.expk1);
+    P.rcpfloor = HU(B.rcpfloor), P.reset = HU(B.reset);
+    P.crect = HU(B.crect), P.drect = HU(B.drect), P.mrect = HU(B.mrect);
+    P.nw = HU(B.nw), P.pitch = HU(B.pitch), P.chw = HU(B.chw), P.chh = HU(B.chh), P.nh = HU(B.nh), P.dinv = HU(B.dinv);
+    P.mvpitch = HU(B.mvpitch), P.ldrfloor = HU(B.ldrfloor);
+    P.color = HU64(B.color), P.depth = HU64(B.depth), P.mv = HU64(B.mv), P.expo = HU64(B.expo);
+    P.chroma = HU64(B.chroma), P.hidden = HU64(B.hidden), P.x16 = HU64(B.x16);
 #ifdef VIEWS
-vec3 color_at(HlInP P, int x, int y) { return texelFetch(hl_views[HL_V_COLOR], ivec2(x, y) + P.corg, 0).xyz; }
-float depth_at(HlInP P, int x, int y) { return texelFetch(hl_views[HL_V_DEPTH], ivec2(x, y) + P.dorg, 0).x; }
-vec2 mv_at(HlInP P, int x, int y) { return texelFetch(hl_views[HL_V_MV], ivec2(x, y) + P.morg, 0).xy; }
+    P.corg = HU(B.corg), P.dorg = HU(B.dorg), P.morg = HU(B.morg);
+#endif
+    return P;
+}
+#define HlInQ HlInV
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer HlU32x2 { uvec2 v[]; };
 #else
-vec3 color_at(HlInP P, int x, int y) { return vec3(HlF16x4(hl_el(P.color, y * P.pitch + x, 8u)).v[0].xyz); }
-float depth_at(HlInP P, int x, int y) { return HlF32(hl_el(P.depth, y * P.pitch + x, 4u)).v[0]; }
-vec2 mv_at(HlInP P, int x, int y) { return HlF32x2(hl_el(P.mv, y * P.pitch + x, 8u)).v[0]; }
+#define HU(x) (x)
+#define HlInQ HlInP
+#endif
+
+#ifdef VIEWS
+vec3 color_at(HlInQ P, int x, int y) { return texelFetch(hl_views[HL_V_COLOR], ivec2(x, y) + P.corg, 0).xyz; }
+float depth_at(HlInQ P, int x, int y) { return texelFetch(hl_views[HL_V_DEPTH], ivec2(x, y) + P.dorg, 0).x; }
+vec2 mv_at(HlInQ P, int x, int y) { return texelFetch(hl_views[HL_V_MV], ivec2(x, y) + P.morg, 0).xy; }
+#else
+vec3 color_at(HlInQ P, int x, int y) { return vec3(HlF16x4(hl_el(P.color, y * P.pitch + x, 8u)).v[0].xyz); }
+float depth_at(HlInQ P, int x, int y) { return HlF32(hl_el(P.depth, y * P.pitch + x, 4u)).v[0]; }
+vec2 mv_at(HlInQ P, int x, int y) { return HlF32x2(hl_el(P.mv, y * P.pitch + x, 8u)).v[0]; }
 #endif
 
 // nearest render pixel of output position (px, py) (pixel centres), relative to the rect origin
-ivec2 render_px(HlInP P, float px, float py) {
+ivec2 render_px(HlInQ P, float px, float py) {
     precise float x = fma(px, P.rscale.x, -0.5);
     precise float y = fma(py, P.rscale.y, -0.5);
     precise float xj = P.jitter.x + x;
@@ -67,7 +106,7 @@ ivec2 render_px(HlInP P, float px, float py) {
 }
 
 // motion vector (output pixels) at render pixel r with depth dilation; rx / ry may come from different samples
-vec2 dilated_mv(HlInP P, int rx, int ry) {
+vec2 dilated_mv(HlInQ P, int rx, int ry) {
     int x0 = P.drect.x, y0 = P.drect.y, xm = P.drect.z, ym = P.drect.w;
     int cx = hl_clampi(x0, rx, 0, xm), cy = hl_clampi(y0, ry, 0, ym);
     int lx = hl_clampi(x0, rx, -1, xm), hx = hl_clampi(x0, rx, 1, xm);
@@ -88,7 +127,7 @@ vec2 dilated_mv(HlInP P, int rx, int ry) {
 
 // MVHI (motion vectors at output resolution, flag MVLowRes off): the vector at the output pixel itself, no depth
 // dilation, no jitter (hiluma_engine_input_*_mvhi_*; depth is not read, so depthinv and depthreg are the same kernel)
-vec2 mv_hi(HlInP P, int px, int py) {
+vec2 mv_hi(HlInQ P, int px, int py) {
     int ix = hl_clampi(P.mrect.x, px, 0, P.mrect.z), iy = hl_clampi(P.mrect.y, py, 0, P.mrect.w);
 #ifdef VIEWS
     vec2 v = mv_at(P, ix, iy);
@@ -105,10 +144,14 @@ float rcpn(float x) { precise float r = 1.0 / x; return r; }
 float divn(float a, float b) { precise float r = a * rcpn(b); return r; }
 
 // inverse of the history tone map, times the exposure ratio
-vec3 hist_sample(HlInP P, float px, float py, float k3) {
+vec3 hist_sample(HlInQ P, float px, float py, float k3) {
     precise float u = px * P.histuv.x;
     precise float v = py * P.histuv.y;
+#ifdef TEX_HIST
+    vec4 h = hl_bilin4_hw(HL_V_CHROMA, u, v);
+#else
     vec4 h = hl_bilin4(P.chroma, P.chw, P.chh, u, v);
+#endif
 #ifdef LDR
     return h.xyz;       // LDR: the history is kept without tone map, no re-exposure
 #endif
@@ -139,7 +182,11 @@ float logk(float y) {
 }
 
 void main() {
+#ifdef OSR_RDNA2
+    const HlInV P = hl_params(HlInP(pc.prm));
+#else
     HlInP P = HlInP(pc.prm);
+#endif
     uint tx = gl_LocalInvocationID.x;
     int gx = int(gl_WorkGroupID.x * 16u + tx), gy = int(gl_WorkGroupID.y * 16u + gl_LocalInvocationID.y);
     int j = int(tx & 3u), j0 = j & 1, j1 = j >> 1;
@@ -148,14 +195,14 @@ void main() {
 
     // exposure
     HlF32 E = HlF32(P.expo);
-    float e0 = hl_expo(E.v[0]), e1 = hl_expo(E.v[1]), e2 = hl_expo(E.v[2]);
+    float e0 = hl_expo(HU(E.v[0])), e1 = hl_expo(HU(E.v[1])), e2 = hl_expo(HU(E.v[2]));
     precise float f152 = P.expk0.x * e1;
     precise float f158 = P.expk0.x * e0;
     precise float f162 = P.expk1.y * f158;
-    float k1 = f162 == 0.0 ? 1.0 : f162;
+    float k1 = HU(f162 == 0.0 ? 1.0 : f162);
     precise float f168 = P.expk0.y * e2;
-    float k2 = divn(f168, f158);
-    float k3 = divn(f158, f152);
+    float k2 = HU(divn(f168, f158));
+    float k3 = HU(divn(f158, f152));
 
     // the four samples of the quad: (qx + s0, qy + s1)
     float cx0 = float(qx) + 0.5, cy0 = float(qy) + 0.5;
@@ -198,7 +245,7 @@ void main() {
         int iy = hl_clampi(y0, rc.y, dy, P.crect.w);
         for (int dx = -1; dx <= 1; ++dx) {
             int ix = hl_clampi(x0, rc.x, dx, P.crect.z);
-            vec3 c = max(color_at(P, ix, iy), vec3(0.0));
+            vec3 c = hl_fincol(color_at(P, ix, iy));
 #ifdef LDR
             float R = c.x, G = c.y, B = c.z;
 #else
@@ -283,7 +330,7 @@ void main() {
     float hy = hist[sel].x;
     ivec2 rp = render_px(P, float(qx + 1 - j1) + 0.5, float(qy + j0) + 0.5);
     int px_ = hl_clampi(x0, rp.x, 0, P.crect.z), py_ = hl_clampi(y0, rp.y, 0, P.crect.w);
-    vec3 c = max(color_at(P, px_, py_), vec3(0.0));
+    vec3 c = hl_fincol(color_at(P, px_, py_));
 #ifdef LDR
     float R = c.x, G = c.y, B = c.z;
 #else
@@ -292,7 +339,11 @@ void main() {
     precise float B = k1 * c.z;
 #endif
     precise float Yc = fma(B, 0.25, fma(R, 0.25, G * 0.5));
+#ifdef TEX_HIST
+    vec4 feed = hl_bilin4_hw(HL_V_HIDDEN, fuv[sel].x, fuv[sel].y);
+#else
     vec4 feed = hl_bilin4(P.hidden, P.nw, P.nh, fuv[sel].x, fuv[sel].y);
+#endif
     float ch3 = disagree, yh = hy;
     if (invalid) { ch3 = 0.0; yh = Yc; feed = vec4(0.0); }
     // sum of the four lanes (xor 3, then xor 1, as the PTX)
@@ -318,5 +369,10 @@ void main() {
     o.y = hl_srgb(th);
     o.z = abs(fj) < uintBitsToFloat(0x7F800000u) ? fj : 0.0;
     o.w = abs(ch3) < uintBitsToFloat(0x7F800000u) ? ch3 : 0.0;
+#ifdef OSR_RDNA2
+    const f16vec4 oh = f16vec4(o);
+    HlU32x2(hl_el(P.x16, (P.nw * ny + nx) * 4 + j, 8u)).v[0] = uvec2(packFloat2x16(oh.xy), packFloat2x16(oh.zw));
+#else
     HlF16x4(hl_el(P.x16, (P.nw * ny + nx) * 4 + j, 8u)).v[0] = f16vec4(o);
+#endif
 }

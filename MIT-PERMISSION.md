@@ -1,12 +1,18 @@
 # Permission under MIT terms
 
-The OpenNR project, copyright holder of OpenSR, grants mochizuki0323 (DLSSNR-AMD) and TheAutomatic (OpenRR-ASI and
-related projects) permission to use, copy, modify, merge, publish, distribute, sublicense and/or sell the code of OpenSR,
-including the versions released under GPL-3.0-or-later, under the terms of the MIT License below. The copyright notice
-and this permission notice must be kept in all copies or substantial portions. This grant is to these two only; everyone
-else receives the code under the license in [`LICENSE`](LICENSE).
+The OpenNR project, copyright holder of OpenSR, grants mochizuki0323 (DLSSNR-AMD), TheAutomatic (OpenRR-ASI and
+related projects) and PotterSkxawng (a Metal port inside MLX-DLSS) permission to use, copy, modify, merge, publish,
+distribute, sublicense and/or sell the code of OpenSR, including the versions released under GPL-3.0-or-later, under the
+terms of the MIT License below. The copyright notice and this permission notice must be kept in all copies or
+substantial portions. This grant is to these three only; everyone else receives the code under the license in
+[`LICENSE`](LICENSE).
 
-Date: 2026-11-30
+The grant covers OpenNR's own code. It does not cover parts co-authored by other contributors (the RX 6000 kernels
+written with Emion and the changes based on j0nsh1n's rdna4-study) or third-party code listed in
+[`THIRD_PARTY.md`](THIRD_PARTY.md); those keep their own terms. No NVIDIA material is in this repository or covered by
+this grant.
+
+Date: 2026-11-30; PotterSkxawng added 2026-12-18
 
 ---
 

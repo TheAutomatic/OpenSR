@@ -143,3 +143,4 @@ msgstr "No CJK font file found in opensr-amd\\lang\\fonts or C:\\Windows\\Fonts.
 
 msgid "Could not write OptiScaler.ini. Check file permissions."
 msgstr "Could not write OptiScaler.ini. Check file permissions."
+

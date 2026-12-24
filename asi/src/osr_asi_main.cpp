@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <combaseapi.h>
 
 #include "MinHook.h"
 #include "embed.hpp"
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,6 +35,13 @@
 
 #ifndef OPENSR_BUILD_STAMP
 #define OPENSR_BUILD_STAMP "dev"
+#endif
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#define OSR_RETURN_ADDRESS() _ReturnAddress()
+#else
+#define OSR_RETURN_ADDRESS() __builtin_return_address(0)
 #endif
 
 namespace fs = std::filesystem;
@@ -485,7 +494,14 @@ struct FeatureCtx {
 
 std::mutex g_retire_m;
 std::unordered_map<ID3D12Device*, DeviceFence> g_dev_fences;
-std::unordered_map<ID3D12GraphicsCommandList*, std::vector<uint64_t>> g_recorded_lists;
+// Contexts recorded into a list not seen in ExecuteCommandLists yet, by the list's tag (or the list, if it takes no tag).
+struct RecordedList {
+    IUnknown* tag = nullptr;           // AddRef'd
+    ID3D12Device* dev = nullptr;
+    bool covered = false;              // the hook sees the queues this list can run on
+    std::vector<uint64_t> uids;
+};
+std::unordered_map<void*, RecordedList> g_recorded_lists;
 std::unordered_map<unsigned int, std::unique_ptr<FeatureCtx>> g_features;
 std::unordered_map<uint64_t, FeatureCtx*> g_uid_to_feature;
 std::vector<RetiringOsr> g_retiring;
@@ -515,7 +531,52 @@ void destroy_retired_batch(std::vector<RetiringOsr>& ready) {
     ready.clear();
 }
 
+// The object kept in the list's private data: the same through a layer that wraps the list and forwards its private data,
+// and only our reference is left once the list is destroyed. Made by ole32, so it outlives this module.
+IUnknown* list_tag(ID3D12CommandList* list, bool make) {
+    static const GUID kListTag = {0x5d3c1a70, 0x8e42, 0x4b0f, {0x9a, 0x61, 0x0c, 0x7e, 0x24, 0xb8, 0xf3, 0x15}};
+    IUnknown* tag = nullptr;
+    UINT size = sizeof tag;
+    if (SUCCEEDED(list->GetPrivateData(kListTag, &size, &tag)) && size == sizeof tag && tag) return tag;
+    IStream* fresh = nullptr;
+    if (!make || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &fresh))) return nullptr;
+    if (SUCCEEDED(list->SetPrivateDataInterface(kListTag, fresh))) return fresh;
+    fresh->Release();
+    return nullptr;
+}
+
+// One recording of context `uid` is accounted for: submitted under fence value `val`, or never to run (0).
+void settle_locked(uint64_t uid, ID3D12Fence* fence, uint64_t val) {
+    if (auto ait = g_uid_to_feature.find(uid); ait != g_uid_to_feature.end() && ait->second) {
+        FeatureCtx* fc = ait->second;
+        if (val > fc->last_submitted_val) fc->last_submitted_val = val;
+        if (fc->pending_unsubmitted > 0) --fc->pending_unsubmitted;
+        if (fc->osr && val) osr::embed::set_retirement_fence(fc->osr, fence, val);
+        return;
+    }
+    for (auto& r : g_retiring) {
+        if (r.uid == uid) {
+            if (val > r.target_val) r.target_val = val;
+            if (r.pending_unsubmitted > 0) --r.pending_unsubmitted;
+            break;
+        }
+    }
+}
+
 void collect_retired_locked(std::vector<RetiringOsr>& ready) {
+    // lists destroyed without passing through the hook never ran, where the hook is known to see their queues
+    for (auto it = g_recorded_lists.begin(); it != g_recorded_lists.end();) {
+        RecordedList& l = it->second;
+        const auto fit = g_dev_fences.find(l.dev);
+        const bool proven = l.covered && fit != g_dev_fences.end() && fit->second.next_val > 0;
+        if (l.tag && proven && (l.tag->AddRef(), l.tag->Release()) == 1) {
+            for (uint64_t uid : l.uids) settle_locked(uid, nullptr, 0);
+            l.tag->Release();
+            it = g_recorded_lists.erase(it);
+        } else {
+            ++it;
+        }
+    }
     for (auto it = g_retiring.begin(); it != g_retiring.end();) {
         const bool removed = it->dev && it->dev->GetDeviceRemovedReason() != S_OK;
         const bool submitted_done = (it->target_val == 0) ||
@@ -551,12 +612,14 @@ void STDMETHODCALLTYPE hk_execute_command_lists(ID3D12CommandQueue* q, UINT num,
         std::vector<uint64_t> matched_uids;
         if (lists && num && !g_recorded_lists.empty()) {
             for (UINT i = 0; i < num; ++i) {
-                auto* cl = reinterpret_cast<ID3D12GraphicsCommandList*>(lists[i]);
-                auto it = g_recorded_lists.find(cl);
+                IUnknown* tag = lists[i] ? list_tag(lists[i], false) : nullptr;
+                auto it = g_recorded_lists.find(tag ? static_cast<void*>(tag) : lists[i]);
                 if (it != g_recorded_lists.end()) {
-                    matched_uids.insert(matched_uids.end(), it->second.begin(), it->second.end());
+                    matched_uids.insert(matched_uids.end(), it->second.uids.begin(), it->second.uids.end());
+                    if (it->second.tag) it->second.tag->Release();
                     g_recorded_lists.erase(it);
                 }
+                if (tag) tag->Release();
             }
         }
         if (!matched_uids.empty() && q) {
@@ -566,22 +629,7 @@ void STDMETHODCALLTYPE hk_execute_command_lists(ID3D12CommandQueue* q, UINT num,
                 if (fit != g_dev_fences.end() && fit->second.fence) {
                     const uint64_t val = ++fit->second.next_val;
                     if (SUCCEEDED(q->Signal(fit->second.fence, val))) {
-                        for (uint64_t uid : matched_uids) {
-                            if (auto ait = g_uid_to_feature.find(uid); ait != g_uid_to_feature.end() && ait->second) {
-                                FeatureCtx* fc = ait->second;
-                                if (val > fc->last_submitted_val) fc->last_submitted_val = val;
-                                if (fc->pending_unsubmitted > 0) --fc->pending_unsubmitted;
-                                if (fc->osr) osr::embed::set_retirement_fence(fc->osr, fit->second.fence, val);
-                            } else {
-                                for (auto& r : g_retiring) {
-                                    if (r.uid == uid) {
-                                        if (val > r.target_val) r.target_val = val;
-                                        if (r.pending_unsubmitted > 0) --r.pending_unsubmitted;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        for (uint64_t uid : matched_uids) settle_locked(uid, fit->second.fence, val);
                     }
                 }
                 qdev->Release();
@@ -590,6 +638,22 @@ void STDMETHODCALLTYPE hk_execute_command_lists(ID3D12CommandQueue* q, UINT num,
         if (!g_retiring.empty()) collect_retired_locked(ready);
     }
     destroy_retired_batch(ready);
+}
+
+// Whether queues of this type run ExecuteCommandLists through the hooked function (asked once per device and type).
+bool hook_covers(ID3D12Device* dev, D3D12_COMMAND_LIST_TYPE type) {
+    static std::map<std::pair<ID3D12Device*, D3D12_COMMAND_LIST_TYPE>, bool> known;
+    std::lock_guard<std::mutex> l(g_hook_m);
+    const auto [it, fresh] = known.try_emplace({dev, type}, false);
+    if (!fresh || !g_hooked_exec_cl_target) return it->second;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = type;
+    ID3D12CommandQueue* q = nullptr;
+    if (SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) && q) {
+        it->second = (*reinterpret_cast<void***>(q))[10] == g_hooked_exec_cl_target;
+        q->Release();
+    }
+    return it->second;
 }
 
 ID3D12Fence* ensure_device_fence_and_hook(ID3D12Device* dev) {
@@ -771,10 +835,8 @@ bool create_runtime_ctx(const FeatureCtx& c, ID3D12Device* dev, const NVSDK_NGX_
                ((f & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? OSR_CREATE_DEPTH_INVERTED : 0) |
                ((f & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? OSR_CREATE_MV_JITTERED : 0) |
                (c.auto_exposure ? OSR_CREATE_AUTO_EXPOSURE : 0);
-    ci.options = OSR_OPTION_GIVEN | (s.fast ? OSR_OPTION_FAST : 0) | (s.history_filter ? 0 : OSR_OPTION_FILTER_FAST);
-    char history_tex[2] = {};
-    if (GetEnvironmentVariableA("OSR_RRL_TEX", history_tex, sizeof history_tex) == 1 && history_tex[0] == '1')
-        ci.options |= OSR_OPTION_HISTORY_TEX;
+    ci.options = OSR_OPTION_GIVEN | (s.fast ? OSR_OPTION_FAST : 0) | (s.history_filter ? 0 : OSR_OPTION_FILTER_FAST) |
+                 (s.history_texture ? OSR_OPTION_HISTORY_TEX : 0);
 
     out_osr = nullptr;
     const int32_t rc = g_api.Create(&ci, &out_osr);
@@ -1167,8 +1229,13 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
 
         // Bind recorded command list to this context UID before ExecuteCommandLists runs
         {
+            IUnknown* tag = list_tag(list, true);
+            const bool covered = tag && hook_covers(c->dev, list->GetType());
             std::lock_guard<std::mutex> l(g_retire_m);
-            g_recorded_lists[list].push_back(c->uid);
+            RecordedList& rec = g_recorded_lists[tag ? static_cast<void*>(tag) : list];
+            if (tag && rec.tag) tag->Release();
+            rec.tag = tag, rec.dev = c->dev, rec.covered = covered;
+            rec.uids.push_back(c->uid);
             ++c->pending_unsubmitted;
         }
 
@@ -1287,34 +1354,30 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_shutdown1(ID3D12Device* dev, unsig
 
 void* opensr_provider_get_proc(void*, const char* export_name) {
     if (!export_name) return nullptr;
-    // OptiScaler resolves provider exports frequently (including every menu frame); log each export once.
-    static std::atomic<uint32_t> logged_mask{0};
-    auto ret = [&](void* fn, uint32_t slot) -> void* {
-        const uint32_t bit = 1u << slot;
-        if (fn && !(logged_mask.fetch_or(bit, std::memory_order_relaxed) & bit))
-            log_msg("[opensr] GetProc(\"%s\") -> %p", export_name, fn);
+    auto ret = [&](void* fn) -> void* {
+        if (fn) log_msg("[opensr] GetProc(\"%s\") -> %p", export_name, fn);
         return fn;
     };
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Init") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_init), 0);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_init));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Init_Ext") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_init_ext), 1);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_init_ext));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Init_ProjectID") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_init_project_id), 2);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_init_project_id));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Shutdown") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown), 3);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_Shutdown1") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown1), 4);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_shutdown1));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_GetScratchBufferSize") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_get_scratch), 5);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_get_scratch));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_CreateFeature") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_create), 6);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_create));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_ReleaseFeature") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_release), 7);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_release));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_GetFeatureRequirements") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_get_feat_req), 8);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_get_feat_req));
     if (std::strcmp(export_name, "NVSDK_NGX_D3D12_EvaluateFeature") == 0)
-        return ret(reinterpret_cast<void*>(&provider_d3d12_evaluate), 9);
+        return ret(reinterpret_cast<void*>(&provider_d3d12_evaluate));
     return nullptr;
 }
 
@@ -1402,14 +1465,14 @@ Status status_snapshot() {
 
 extern "C" void InitializeASI() {
     try {
-        initialize_asi_from(__builtin_return_address(0));
+        initialize_asi_from(OSR_RETURN_ADDRESS());
     } catch (...) {
     }
 }
 
 extern "C" bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
     try {
-        initialize_asi_from(__builtin_return_address(0));
+        initialize_asi_from(OSR_RETURN_ADDRESS());
         return osr::plugin::init(api, plugin, &opensr_provider_get_proc);
     } catch (...) {
         return false;

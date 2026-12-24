@@ -171,7 +171,7 @@ void head_xf1(int wx, int wy, MC x0[4]) {
     hm_b(x0, b0);
     float f0[40];
     MC ub[5];   // the bias tiles at once (each is 8 separate 4-byte loads on RDNA3)
-    [[unroll]] for (int tt = 0; tt < 5; ++tt) coopMatLoad(ub[tt], RF32(p.wb8 + uint64_t(HU_B)).v, 16 * tt, 0, CM);
+    [[unroll]] for (int tt = 0; tt < 5; ++tt) GLD(ub[tt], RF32(p.wb8 + uint64_t(HU_B)), 16 * tt, 0, CM);
     subgroupMemoryBarrierBuffer();
     [[unroll]] for (int tt = 0; tt < 5; ++tt) {
         MC u = ub[tt];
@@ -193,7 +193,7 @@ void head_xf(int wx, int wy, MC x0[4], MC x1[4]) {
     hm_b(x1, b1);
     MC u0[5], u1[5];
     [[unroll]] for (int tt = 0; tt < 5; ++tt) {
-        coopMatLoad(u0[tt], RF32(p.wb8 + uint64_t(HU_B)).v, 16 * tt, 0, CM);
+        GLD(u0[tt], RF32(p.wb8 + uint64_t(HU_B)), 16 * tt, 0, CM);
         u1[tt] = u0[tt];
         [[unroll]] for (int c = 0; c < 2; ++c) {
             MAA a0, a1;

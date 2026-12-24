@@ -47,17 +47,22 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer RU64 { uvec2
 #define MAA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MBB coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer RE8 { floate4m3_t v[]; };
-#define WB RE8(p.wb8).v
+#define WBR RE8(p.wb8)
+#define WB WBR.v
+#define ACO_E4M3 1
 AT a_code(uint b) { return (b & 0x7Fu) == 0x7Fu ? floate4m3_t(0.0) : uintBitsToFloate4m3EXT(uint8_t(b)); }   // NaN code -> 0 as e4m3_to_h
 AT a_q8(float16_t x) { return floate4m3_t(x == x ? clamp(x, float16_t(-448.0), float16_t(448.0)) : float16_t(0.0)); }
 #else
 #define AT float16_t
 #define MAA MA
 #define MBB MB
+#define WBR W
 #define WB W.v
 #define a_code e4m3_to_h
 #define a_q8 q8h
 #endif
+
+#include "osr_aco.glsl"
 
 #if FC == 3
 #define K KIN
@@ -138,11 +143,11 @@ void main() {
             MC acc[2][FX_PS];
             [[unroll]] for (int j = 0; j < 2; ++j) {
                 const int nt = sp * (NOUT / 16) + 2 * pl + j;
-                coopMatLoad(acc[j][0], RF32(p.wb).v, p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
+                GLD(acc[j][0], RF32(p.wb), p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
                 [[unroll]] for (int s = 1; s < FX_PS; ++s) acc[j][s] = acc[j][0];
                 [[unroll]] for (int kb = 0; kb < K / 16; ++kb) {
                     MA a;
-                    coopMatLoad(a, RF16(p.wb8).v, ow_ + (16 * nt) * K + 16 * kb, K, RM);
+                    GLD(a, RF16(p.wb8), ow_ + (16 * nt) * K + 16 * kb, K, RM);
                     [[unroll]] for (int s = 0; s < FX_PS; ++s) acc[j][s] = coopMatMulAdd(a, b[s][kb], acc[j][s]);
                 }
             }
@@ -191,11 +196,11 @@ void main() {
             MC acc[2][FX_PS];
             [[unroll]] for (int j = 0; j < 2; ++j) {
                 const int nt = sp * (NOUT / 16) + 2 * pl + j;
-                coopMatLoad(acc[j][0], RF32(p.wb).v, p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
+                GLD(acc[j][0], RF32(p.wb), p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
                 [[unroll]] for (int s = 1; s < FX_PS; ++s) acc[j][s] = acc[j][0];
                 [[unroll]] for (int kb = 0; kb < K / 16; ++kb) {
                     MAA a;
-                    coopMatLoad(a, WB, ow_ + (16 * nt) * K + 16 * kb, K, RM);
+                    GLD(a, WBR, ow_ + (16 * nt) * K + 16 * kb, K, RM);
                     [[unroll]] for (int s = 0; s < FX_PS; ++s) acc[j][s] = coopMatMulAdd(a, b[s][kb], acc[j][s]);
                 }
             }
@@ -203,7 +208,7 @@ void main() {
                 const int x = x0 + 16 * s + int(lane & 15u);
                 const int X = 2 * x + (sp & 1), Y = 2 * y + (sp >> 1);
                 uvec4 w4;
-#ifdef FX_PAIR
+#if defined(FX_PAIR) && !defined(OSR_ACO)
                 [[unroll]] for (int m = 0; m < 4; ++m)
                     w4[m] = uint(pack16(floate4m3BitsToUintEXT(fe4m3vec2(clamp(vec2(acc[0][s][2 * m], acc[0][s][2 * m + 1]), -448.0, 448.0))))) |
                             (uint(pack16(floate4m3BitsToUintEXT(fe4m3vec2(clamp(vec2(acc[1][s][2 * m], acc[1][s][2 * m + 1]), -448.0, 448.0))))) << 16);
@@ -290,7 +295,7 @@ void main() {
         [[unroll]] for (int nl = 0; nl < NC / 16; ++nl) {
             const int nt = ch * (NC / 16) + nl;
             MH acc;
-            coopMatLoad(acc, W.v, ob_ + 16 * nt, 0, RM);
+            GLD(acc, W, ob_ + 16 * nt, 0, RM);
             [[unroll]] for (int kc = 0; kc < K / 32; ++kc) {
                 MC r = MC(acc);
                 [[unroll]] for (int kk = 0; kk < 2; ++kk) {
@@ -300,7 +305,7 @@ void main() {
 #else
                     coopMatLoad(a, sa, int(A0) + 32 * kc + 16 * kk, K, RM);
 #endif
-                    coopMatLoad(b, WB, ow_ + (16 * nt) * K + 32 * kc + 16 * kk, K, CM);
+                    GLD(b, WBR, ow_ + (16 * nt) * K + 32 * kc + 16 * kk, K, CM);
                     r = coopMatMulAdd(a, b, r);
                 }
                 acc = MH(r);

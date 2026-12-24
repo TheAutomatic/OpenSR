@@ -19,7 +19,7 @@ set(STAGE ${CMAKE_BINARY_DIR}/stage)
 option(OSR_GFX11 "build the RX 7000 (RDNA3) kernel set" OFF)
 option(OSR_LDS_COPY "build the layout-free test kernel set" OFF)
 # RX 6000 (OSR_RDNA2): no matrix instructions, the fragments emulated with v_dot2 (include/osr_frag.glsl) in opensr-gfx103;
-# L / M: the RX 7000 fast-profile kernels ("h8") only
+# preset K only (L / M, the RX 7000 fast-profile "h8" kernels, took 20-28 ms at 1080p Quality on an RX 6800)
 option(OSR_RDNA2 "build the RX 6000 (RDNA2) kernel set" OFF)
 set(FRAG_DEF)
 if(OSR_RDNA2)
@@ -54,7 +54,7 @@ function(spv name src)
     if(FRAG_DEF AND (name MATCHES "f8" OR name MATCHES "tlay"))
         return()
     endif()
-    if(OSR_RDNA2 AND name MATCHES "^rrl_(blk|fc|head)" AND NOT name MATCHES "h8")   # RX 6000: no cooperative matrices
+    if(OSR_RDNA2 AND name MATCHES "^rrl_")   # RX 6000: preset K only
         return()
     endif()
     set(o ${SPV_DIR}/${name}.spv)
@@ -62,12 +62,20 @@ function(spv name src)
     foreach(d ${ARGN})
         list(APPEND defs -D${d})
     endforeach()
+    if(OSR_RDNA2 AND name MATCHES "^blk_(enc1|dec1|dec1_i8)$")   # RX 6000 enc1 / dec1 (pwin_block.comp R2DE)
+        list(APPEND defs -DR2DE=1)
+    endif()
     if(OSR_RDNA2)   # constant loops unrolled before the driver sees them (cmake/spv_unroll.py)
+        set(passes ${UNROLL_PASSES})
+        if(name MATCHES "^blk_.*_l[ab]?$")   # and their arrays to values: half the file, the same machine code
+            list(APPEND passes --scalar-replacement=0 --ssa-rewrite --simplify-instructions --redundancy-elimination
+                --eliminate-dead-code-aggressive --strip-debug --compact-ids)
+        endif()
         add_custom_command(OUTPUT ${o}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}
             COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -I${GPU_SH}/include -o ${o}.0 ${src}
             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py ${o}.0 ${o}.0
-            COMMAND ${SPIRV_OPT} --target-env=vulkan1.3 --scalar-block-layout ${UNROLL_PASSES} ${o}.0 -o ${o}
+            COMMAND ${SPIRV_OPT} --target-env=vulkan1.3 --scalar-block-layout ${passes} ${o}.0 -o ${o}
             COMMAND ${CMAKE_COMMAND} -E rm ${o}.0
             DEPENDS ${src} ${SHADER_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py VERBATIM)
     else()
@@ -76,7 +84,26 @@ function(spv name src)
         COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -I${GPU_SH}/include -o ${o} ${src}
         DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
     endif()
-    set(SPVS ${SPVS} ${o} PARENT_SCOPE)
+    # the network once more for Mesa's RADV (include/osr_aco.glsl), used by the Vulkan executor (vkexec.cpp load); same bits.
+    # RX 6000: the kernels that run there, the _l ones
+    set(o ${SPV_DIR}/radv/${name}.spv)
+    if(OSR_RDNA2 AND name MATCHES "^blk_.*_l[ab]?$")
+        add_custom_command(OUTPUT ${o}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}/radv
+            COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -DOSR_ACO=1 -I${GPU_SH}/include -o ${o}.0 ${src}
+            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py ${o}.0 ${o}.0
+            COMMAND ${SPIRV_OPT} --target-env=vulkan1.3 --scalar-block-layout ${passes} ${o}.0 -o ${o}
+            COMMAND ${CMAKE_COMMAND} -E rm ${o}.0
+            DEPENDS ${src} ${SHADER_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py VERBATIM)
+        list(APPEND SPVS ${o})
+    elseif(NOT OSR_RDNA2 AND NOT OSR_LDS_COPY AND name MATCHES "^(blk_|rrl_blk|rrl_fc)")
+        add_custom_command(OUTPUT ${o}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}/radv
+            COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -DOSR_ACO=1 -I${GPU_SH}/include -o ${o} ${src}
+            DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
+        list(APPEND SPVS ${o})
+    endif()
+    set(SPVS ${SPVS} ${SPV_DIR}/${name}.spv PARENT_SCOPE)
 endfunction()
 
 # network: one block kernel per layer (C, heads, positional-only attention, mode 1 = embedding in, 2 = up + skip),
@@ -97,14 +124,52 @@ spv(blk_dec3_t ${GPU_SH}/pwin_tok.comp C=96 H=4 NW=16 MODE=2 FUSE_UP=1 CIN=128)
 spv(blk_dec2 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=96)
 spv(blk_dec1 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=64)
 spv(blk_dec0 ${GPU_SH}/pwin_reg.comp C=32 H=2 MODE=2 IN32=1 CIN=64 FUSE_PDL=1 TM=1)
+if(OSR_RDNA2)   # RX 6000: int8 variants (OSR_I8, osr_frag.glsl), the RX 6000 default on enc2 / dec2 / dec1, OSR_RDNA2_INT8 (model_k.cpp)
+    spv(blk_enc0_i8 ${GPU_SH}/pwin_reg.comp C=32 H=2 MODE=1 FUSE_MERGE=1 NOUT=64 OSR_I8=1)
+    spv(blk_dec0_i8 ${GPU_SH}/pwin_reg.comp C=32 H=2 MODE=2 IN32=1 CIN=64 FUSE_PDL=1 OSR_I8=1)
+    spv(blk_enc2_i8 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=0 SPLIT=2 FUSE_MERGE=1 NOUT=96 OSR_I8=1)
+    spv(blk_dec2_i8 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=96 OSR_I8=1)
+    spv(blk_dec1_i8 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=64 OSR_I8=1)
+endif()
+# RX 6000: one token per lane (model_k.cpp lanes). WVM: the weights by a vector load and readlane (osr_lane.glsl). Scalar
+# loads are 8 % faster on an RX 6800, but gave wrong pictures there under a lowered voltage and these did not (kit 10)
+if(OSR_RDNA2)
+    spv(blk_enc0_l ${GPU_SH}/pwin_reg_r2.comp C=32 H=2 MODE=1 FUSE_MERGE=1 NOUT=64 WVM=1)
+    spv(blk_dec0_l ${GPU_SH}/pwin_reg_r2.comp C=32 H=2 MODE=2 IN32=1 CIN=64 FUSE_PDL=1 WVM=1)
+    set(LANE ${GPU_SH}/pwin_lane.comp)
+    spv(blk_enc1_l ${LANE} C=64 H=2 G=2 LIN=1 MODE=0 CHN=128 XR=1 FUSE_MERGE=1 NOUT=64 WVM=1)
+    spv(blk_enc2_l ${LANE} C=64 H=2 G=2 LIN=0 MODE=0 CHN=128 XR=1 FUSE_MERGE=1 NOUT=96)
+    spv(blk_enc3_l ${LANE} C=96 H=4 G=4 LIN=0 MODE=0 CHN=384 FUSE_MERGE=1 NOUT=128 WVM=1)
+    spv(blk_enc4_la ${LANE} PART=1 C=128 H=4 G=1 NW=6 LIN=0 MODE=0 CHN=512)
+    spv(blk_enc4_lb ${LANE} PART=2 C=128 H=4 G=8 LIN=0 MODE=0 CHN=512 FUSE_MERGE=1 NOUT=160 WVM=1)
+    spv(blk_dec5_la ${LANE} PART=1 C=160 H=8 G=1 NW=6 LIN=0 MODE=0 CHN=640)
+    spv(blk_dec5_lb ${LANE} PART=2 C=160 H=8 G=10 LIN=0 MODE=0 CHN=640 WVM=1)
+    spv(blk_dec4_la ${LANE} PART=1 C=128 H=4 G=1 NW=12 LIN=0 MODE=2 CIN=160 CHN=512)
+    spv(blk_dec4_lb ${LANE} PART=2 C=128 H=4 G=8 LIN=0 MODE=2 CIN=160 CHN=512 WVM=1)
+    spv(blk_dec3_l ${LANE} C=96 H=4 G=4 LIN=0 MODE=2 CIN=128 CHN=384 WVM=1)
+    spv(blk_dec2_l ${LANE} C=64 H=2 G=2 LIN=0 MODE=2 CIN=96 CHN=128 XR=1)
+    spv(blk_dec1_l ${LANE} C=64 H=2 G=2 LIN=0 MODE=2 CIN=64 CHN=128 XR=1 WVM=1)
+endif()
 # enc4, dec5, dec4 split by head (model_k.cpp): pwin_head.comp (window, head) writes O, pwin_tok.comp OBUF (window,
 # token block) runs Wo, the MLP and the output
-spv(blk_enc4_a ${GPU_SH}/pwin_head.comp C=128 H=4 NW=16)
-spv(blk_enc4_b ${GPU_SH}/pwin_tok.comp C=128 H=4 NW=16 OBUF=1 FUSE_MERGE=1 NOUT=160)
-spv(blk_dec5_a ${GPU_SH}/pwin_head.comp C=160 H=8 NW=16)
-spv(blk_dec5_b ${GPU_SH}/pwin_tok.comp C=160 H=8 NW=16 OBUF=1)
-spv(blk_dec4_a ${GPU_SH}/pwin_head.comp C=128 H=4 NW=16 MODE=2 FUSE_UP=1 CIN=160)
-spv(blk_dec4_b ${GPU_SH}/pwin_tok.comp C=128 H=4 NW=16 OBUF=1 MODE=2 FUSE_UP=1 CIN=160)
+# RX 6000: a workgroup of 512 threads leaves 128 VGPRs a lane (CU mode, 8 waves a SIMD) and the RX 6800 driver spilled
+# dec5_b (1008 B a lane), dec4_a (768), dec4_b / enc4_b (224); with 8 waves (10 for C = 160, one per output tile) the
+# limit is 256 (204). Same tiles, same products, same bits
+set(NW_HEAD 16)
+set(NW_TOK 16)
+set(NW_TOK160 16)
+set(NW_DEC4A 16)
+if(OSR_RDNA2)
+    set(NW_TOK 8)
+    set(NW_TOK160 10)
+    set(NW_DEC4A 8)
+endif()
+spv(blk_enc4_a ${GPU_SH}/pwin_head.comp C=128 H=4 NW=${NW_HEAD})
+spv(blk_enc4_b ${GPU_SH}/pwin_tok.comp C=128 H=4 NW=${NW_TOK} OBUF=1 FUSE_MERGE=1 NOUT=160)
+spv(blk_dec5_a ${GPU_SH}/pwin_head.comp C=160 H=8 NW=${NW_HEAD})
+spv(blk_dec5_b ${GPU_SH}/pwin_tok.comp C=160 H=8 NW=${NW_TOK160} OBUF=1)
+spv(blk_dec4_a ${GPU_SH}/pwin_head.comp C=128 H=4 NW=${NW_DEC4A} MODE=2 FUSE_UP=1 CIN=160)
+spv(blk_dec4_b ${GPU_SH}/pwin_tok.comp C=128 H=4 NW=${NW_TOK} OBUF=1 MODE=2 FUSE_UP=1 CIN=160)
 # hiluma by hand, inputs / output conversion
 spv(hl_input ${GPU_SH}/hl_input.comp)
 spv(hl_output ${GPU_SH}/hl_output.comp)
@@ -127,7 +192,28 @@ foreach(v "" _mvhi _ldr _mvhi_ldr)
     endif()
     spv(hl_input${v}_v ${GPU_SH}/hl_input.comp ${defs})
     spv(hl_output${v}_v ${GPU_SH}/hl_output.comp ${defs})
+    if(NOT OSR_RDNA2)   # other output formats stored into the game's texture (D3D12 kernels: OsrContext::plan_views)
+        spv(hl_output${v}_p_v ${GPU_SH}/hl_output.comp ${defs} OPACK=1)
+    endif()
 endforeach()
+# OSR_K_TEX=1 (RX 9000 only, off by default): the chroma history and the hidden state in textures read through a hardware
+# linear sampler; _tv reads the game's inputs through views, _tbv from the copies (include/hl_common.glsl TEX_HIST)
+if(NOT FRAG_DEF AND NOT OSR_RDNA2 AND NOT OSR_LDS_COPY)
+    foreach(v "" _mvhi _ldr _mvhi_ldr)
+        set(defs TEX_HIST=1)
+        if(v MATCHES "mvhi")
+            list(APPEND defs MVHI=1)
+        endif()
+        if(v MATCHES "ldr")
+            list(APPEND defs LDR=1)
+        endif()
+        spv(hl_input${v}_tv ${GPU_SH}/hl_input.comp VIEWS=1 ${defs})
+        spv(hl_output${v}_tv ${GPU_SH}/hl_output.comp VIEWS=1 ${defs})
+        spv(hl_output${v}_p_tv ${GPU_SH}/hl_output.comp VIEWS=1 ${defs} OPACK=1)
+        spv(hl_input${v}_tbv ${GPU_SH}/hl_input.comp ${defs})
+        spv(hl_output${v}_tbv ${GPU_SH}/hl_output.comp ${defs})
+    endforeach()
+endif()
 spv(osr_vcheck_v ${RT_SH}/osr_vcheck_v.comp)
 spv(osr_scheck_tv ${RT_SH}/osr_scheck_tv.comp)
 # exposure slots wired as the DLL, auto exposure
@@ -271,6 +357,15 @@ foreach(l "" _ldr)
     spv(rrl_down${l}x_v ${GPU_SH}/rrl_down.comp ${ld} VIEWS=1 VOUT=1 FAST=1)
     spv(rrl_down${l}x_i_v ${GPU_SH}/rrl_down.comp ${ld} VIEWS=1 VIN=1 FAST=1)
     spv(rrl_down${l}x_io_v ${GPU_SH}/rrl_down.comp ${ld} VIEWS=1 VIN=1 VOUT=1 FAST=1)
+    # other output formats stored into the game's texture: the copy path's values, osr_pack_value
+    foreach(x "" x)
+        set(fd)
+        if(x)
+            set(fd FAST=1)
+        endif()
+        spv(rrl_down${l}${x}_op_v ${GPU_SH}/rrl_down.comp ${ld} ${fd} VIEWS=1 OPACK=1)
+        spv(rrl_down${l}${x}_iop_v ${GPU_SH}/rrl_down.comp ${ld} ${fd} VIEWS=1 VIN=1 OPACK=1)
+    endforeach()
     spv(rrl_feat${l}_v ${GPU_SH}/rrl_feat.comp ${ld} VIEWS=1 VIN=1)
     spv(rrl_post4${l}_v ${GPU_SH}/rrl_post.comp TAPS=4 ${ld} VIEWS=1 VIN=1)
     spv(rrl_post3${l}_v ${GPU_SH}/rrl_post.comp TAPS=3 ${ld} VIEWS=1 VIN=1)
@@ -389,7 +484,7 @@ add_custom_command(OUTPUT ${NOP_INC}
     DEPENDS shaders/nop.hlsl cmake/bin2inc.cmake VERBATIM)
 add_custom_target(rt_nop DEPENDS ${NOP_INC})
 
-add_library(OpenSrRuntime SHARED src/runtime.cpp src/model_k.cpp src/model_rrl.cpp src/d3d12.cpp src/vkc.cpp src/vkexec.cpp src/split.cpp src/weights.cpp src/weights_rrl.cpp src/dll_find.cpp)
+add_library(OpenSrRuntime SHARED src/runtime.cpp src/model_k.cpp src/model_rrl.cpp src/d3d12.cpp src/vkc.cpp src/vkexec.cpp src/vk_host.cpp src/split.cpp src/weights.cpp src/weights_rrl.cpp src/dll_find.cpp)
 target_include_directories(OpenSrRuntime PUBLIC include PRIVATE src ${CMAKE_BINARY_DIR}/gen)
 target_compile_definitions(OpenSrRuntime PRIVATE OPENSR_BUILD)
 target_link_libraries(OpenSrRuntime PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32 bcrypt advapi32)
@@ -399,15 +494,24 @@ add_dependencies(OpenSrRuntime rt_shaders rt_nop)
 add_executable(osr_rt_validate validate/main.cpp)
 target_link_libraries(osr_rt_validate PRIVATE OpenSrRuntime d3d12 dxgi)
 set_target_properties(osr_rt_validate PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${STAGE} RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE})
+add_executable(osr_rt_validate_vk validate/vk_main.cpp)
+target_link_libraries(osr_rt_validate_vk PRIVATE OpenSrRuntime Vulkan::Vulkan)
+set_target_properties(osr_rt_validate_vk PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${STAGE} RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE})
 
 if(MSVC)
     target_compile_definitions(OpenSrRuntime PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_definitions(osr_rt_validate PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(osr_rt_validate_vk PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(OpenSrRuntime PRIVATE /W4 /permissive- /wd4324 /fp:precise)
 endif()
 
-# OpenSR.asi (OptiScaler plugin, ../asi): the same sources and kernels inside a plugin, stage/plugins/OpenSR.asi
-option(OSR_ASI "build the OptiScaler plugin OpenSR.asi" ON)
+# opensr-amd.asi (OptiScaler plugin API v3 provider, TheAutomatic's ../asi): stage/OptiScaler/plugins/opensr-amd.asi
+option(OSR_ASI "build the OptiScaler plugin opensr-amd.asi" ON)
 if(OSR_ASI)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../asi ${CMAKE_BINARY_DIR}/asi)
+endif()
+# OpenSR.asi (legacy hooks mode for OptiScaler 0.9.x, ../asi-legacy): the same sources and kernels inside a plugin, stage/plugins/OpenSR.asi
+option(OSR_ASI_LEGACY "build the legacy OptiScaler plugin OpenSR.asi" ON)
+if(OSR_ASI_LEGACY)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../asi-legacy ${CMAKE_BINARY_DIR}/asi-legacy)
 endif()

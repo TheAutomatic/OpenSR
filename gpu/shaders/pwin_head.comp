@@ -7,7 +7,7 @@
 // as pwin_tok (the per token block steps of pwin_tok repeated for the 4 blocks), so the result is the same bits.
 // MODE 2: the head 0 workgroup also stores the window's tokens after up + skip (xbuf, layout of an), so pwin_tok OBUF
 // stages them instead of redoing the up projection.
-// Defines: C, H, NW (>= 16); MODE 0 plain input, 2 decoder (FUSE_UP with CIN).
+// Defines: C, H, NW (>= 16 with NOHREG; the register softmax takes waves 0..3); MODE 0 plain input, 2 decoder (FUSE_UP with CIN).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
@@ -17,7 +17,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 #include "osr_common.glsl"
-#if NW < 16
+#if defined(NOHREG) && NW < 16
 #error NW must cover the 16 score tiles
 #endif
 layout(local_size_x = 32 * NW) in;
@@ -102,7 +102,7 @@ void main() {
             // B05: the up weight tiles of this pass loaded together before the products (the compiler otherwise
             // waits for each load right before its product); subgroupBarrier keeps them there. Same products, order
             MB wu_[CIN / 16];
-            [[unroll]] for (int k = 0; k < CIN; k += 16) coopMatLoad(wu_[k / 16], WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+            [[unroll]] for (int k = 0; k < CIN; k += 16) GLD(wu_[k / 16], WU, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
             subgroupBarrier();
             [[unroll]] for (int k = 0; k < CIN; k += 16) {
                 MA a;
@@ -114,7 +114,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, hu, AM(0, k), 16, RM);
-                coopMatLoad(b, WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+                GLD(b, WU, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
                 r = coopMatMulAdd(a, b, r);
             }
 #endif
@@ -185,7 +185,7 @@ void main() {
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
                 MB b;
-                coopMatLoad(a, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
+                GLD(a, W, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
                 coopMatLoad(b, an, AN(16 * bk, 16 * k), 16, CM);
                 r = coopMatMulAdd(a, b, r);
             }
@@ -196,7 +196,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, an, AN(16 * bk, 16 * k), 16, RM);
-                coopMatLoad(b, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
+                GLD(b, W, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
                 r = coopMatMulAdd(a, b, r);
             }
             coopMatStore(HF(r), vs, VT(bk, nt), 16, CM);
@@ -212,7 +212,7 @@ void main() {
         [[unroll]] for (int k = 0; k < 2; ++k) coopMatLoad(qb[k], qs, T32(tb, k), 16, CM);   // Q^T
         MC tw[4];
         [[unroll]] for (int t = 0; t < 4; ++t)
-            coopMatLoad(tw[t], Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * tb) * 64 + 16 * t, 64, CM);
+            GLD(tw[t], Fa(p.wb + p.o_tab), (hh * 64 + 16 * tb) * 64 + 16 * t, 64, CM);
         [[unroll]] for (int t = 0; t < 4; ++t) {
             MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 2; ++k) {
@@ -293,7 +293,7 @@ void main() {
             r = coopMatMulAdd(a, b, r);
         }
         MC tbl;
-        coopMatLoad(tbl, Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * tb) * 64 + 16 * nt, 64, RM);
+        GLD(tbl, Fa(p.wb + p.o_tab), (hh * 64 + 16 * tb) * 64 + 16 * nt, 64, RM);
         r = MADD(r, tbl);
         const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
         for (int i = 0; i < r.length(); ++i) {

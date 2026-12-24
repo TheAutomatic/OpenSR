@@ -125,8 +125,8 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool):
     spv("rrl_blk96_2f8txfc", gpu_sh / "rrl_block.comp", "C=96", "MODE=2", "RRL_WPG=1", "FP8=1", "RRL_TLAY=1", "FAST=1", "NW=2")
 
     spv("rrl_blk128_0f8tx", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "FAST=1", "FX_K32=1", "FX_RMS=1", "FX_SM=1")
-    spv("rrl_blk128_0f8txf", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "FAST=1", "NOCL=1", "TLDS=1")
-    spv("rrl_blk128_0f8txfc", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "FAST=1", "TLDS=1")
+    spv("rrl_blk128_0f8txf", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "FAST=1", "NOCL=1")
+    spv("rrl_blk128_0f8txfc", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "FAST=1")
 
     spv("rrl_blk64_0m32f8tx", gpu_sh / "rrl_block.comp", "C=64", "MODE=0", "RRL_WPG=1", "FP8=1", "RRL_TLAY=1", "MFUSE=1", "MKIN=32", "FAST=1", "FX_K32=1", "FX_RMS=1", "FX_SM=1")
     spv("rrl_blk64_0m32f8txf", gpu_sh / "rrl_block.comp", "C=64", "MODE=0", "RRL_WPG=1", "FP8=1", "RRL_TLAY=1", "MFUSE=1", "MKIN=32", "FAST=1", "NW=2", "NOCL=1", "IN_C32X=1")
@@ -140,7 +140,7 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool):
     spv("rrl_blk96_0mf8txf", gpu_sh / "rrl_block.comp", "C=96", "MODE=0", "RRL_WPG=1", "FP8=1", "RRL_TLAY=1", "MFUSE=1", "MKIN=64", "FAST=1", "NW=2", "NOCL=1")
     spv("rrl_blk96_0mf8txfc", gpu_sh / "rrl_block.comp", "C=96", "MODE=0", "RRL_WPG=1", "FP8=1", "RRL_TLAY=1", "MFUSE=1", "MKIN=64", "FAST=1", "NW=2")
     spv("rrl_blk128_0mf8tx", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "MFUSE=1", "MKIN=96", "FAST=1", "FX_K32=1", "FX_RMS=1", "FX_SM=1")
-    spv("rrl_blk128_0mf8txf", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "MFUSE=1", "MKIN=96", "FAST=1", "TLDS=1")
+    spv("rrl_blk128_0mf8txf", gpu_sh / "rrl_block.comp", "C=128", "MODE=0", "RRL_WPG=4", "FP8=1", "RRL_TLAY=1", "MFUSE=1", "MKIN=96", "FAST=1")
 
     spv("rrl_fc1_32_64", gpu_sh / "rrl_fc.comp", "FC=1", "KIN=32", "NOUT=64")
     spv("rrl_fc1_64_96", gpu_sh / "rrl_fc.comp", "FC=1", "KIN=64", "NOUT=96")
@@ -257,7 +257,6 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     inc_dir = gpu_sh / "include"
     inc_mtime = max((p.stat().st_mtime for p in inc_dir.glob("*.glsl")), default=0.0)
-    spec_mtime = Path(__file__).stat().st_mtime
 
     specs = collect_specs(gpu_sh, rt_sh, args.gfx11)
     pruned = 0
@@ -270,7 +269,7 @@ def main():
     to_build = []
     for name, src, defs in specs:
         out = out_dir / f"{name}.spv"
-        src_mtime = max(src.stat().st_mtime, inc_mtime, spec_mtime)
+        src_mtime = max(src.stat().st_mtime, inc_mtime)
         if out.exists() and out.stat().st_mtime >= src_mtime and out.stat().st_size > 0:
             continue
         to_build.append((name, src, defs, out))

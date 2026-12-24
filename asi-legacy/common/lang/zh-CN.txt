@@ -1,0 +1,198 @@
+# OpenSR / OpenFG: the sidebar's texts in Simplified Chinese. It goes in <plugin folder>\lang (opensr\lang,
+# openfg\lang); pick it in the sidebar (Sidebar > Language) or set [Overlay] Language=zh-CN in the plugin's .ini.
+# The letters come from the Windows CJK fonts (msyh.ttc / simhei.ttf); without them the sidebar stays English.
+
+msgid "@language"
+msgstr "简体中文"
+
+msgid "Windows language"
+msgstr "跟随 Windows 语言"
+
+msgid "Language"
+msgstr "语言"
+
+msgid "Blue"
+msgstr "蓝"
+
+msgid "Teal"
+msgstr "青绿"
+
+msgid "Violet"
+msgstr "紫"
+
+msgid "Amber"
+msgstr "琥珀"
+
+msgid "Crimson"
+msgstr "深红"
+
+msgid "Graphite"
+msgstr "石墨"
+
+msgid "Theme"
+msgstr "主题"
+
+msgid "Size"
+msgstr "大小"
+
+msgid "Opens with OptiScaler's menu (%s); %s alone."
+msgstr "随 OptiScaler 菜单一起打开（%s）；%s 单独打开。"
+
+msgid "Enable %s"
+msgstr "启用 %s"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Sidebar"
+msgstr "侧边栏"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "%s: %s sidebar"
+msgstr "%s：%s 侧边栏"
+
+msgid "Weights"
+msgstr "权重"
+
+msgid "State"
+msgstr "运行状态"
+
+msgid "Not used: OptiScaler upscales"
+msgstr "未使用：由 OptiScaler 放大"
+
+msgid "Reason"
+msgstr "原因"
+
+msgid "Starting"
+msgstr "正在启动"
+
+msgid "Applying the change"
+msgstr "正在应用更改"
+
+msgid "Active"
+msgstr "运行中"
+
+msgid "Preset"
+msgstr "预设"
+
+msgid "Resolution"
+msgstr "分辨率"
+
+msgid "GPU time"
+msgstr "GPU 耗时"
+
+msgid "measuring"
+msgstr "测量中"
+
+msgid "Copies / input / network / output"
+msgstr "复制 / 输入 / 网络 / 输出"
+
+msgid "Runtime"
+msgstr "运行时"
+
+msgid "Auto (the game's choice)"
+msgstr "自动（跟随游戏）"
+
+msgid "K is the lightest; L and M are sharper and cost more GPU time. Auto: the preset the game asks for, K when it asks for another one."
+msgstr "K 最轻；L 和 M 更清晰，但 GPU 耗时更多。自动：使用游戏请求的预设，游戏请求其他预设时使用 K。"
+
+msgid "Fast profile (L / M)"
+msgstr "快速配置（L / M）"
+
+msgid "Faster and a little softer. Off: the exact profile."
+msgstr "更快，画面略软。关闭：精确配置。"
+
+msgid "RTX history filter (L / M)"
+msgstr "RTX 历史滤波（L / M）"
+
+msgid "The history filter as the RTX runs it, slower. Off: the cheaper earlier filter."
+msgstr "与 RTX 相同的历史滤波，较慢。关闭：开销更低的旧滤波。"
+
+msgid "Waiting for the game's DLSS"
+msgstr "等待游戏的 DLSS"
+
+msgid "DLSS Super Resolution"
+msgstr "DLSS 超分辨率"
+
+msgid "OptiScaler upscales"
+msgstr "由 OptiScaler 放大"
+
+msgid "C (FG Lite, fastest)"
+msgstr "C（FG Lite，最快）"
+
+msgid "A (quality)"
+msgstr "A（画质）"
+
+msgid "A looks better and costs about four times the GPU time of C per generated frame."
+msgstr "A 画质更好，每个生成帧的 GPU 耗时约为 C 的四倍。"
+
+msgid "Most generated frames"
+msgstr "最多生成帧数"
+
+msgid "Up to 3X"
+msgstr "最高 3X"
+
+msgid "Up to 2X"
+msgstr "最高 2X"
+
+msgid "The game reads it when it sets up frame generation: turn the game's frame generation off and on after a change."
+msgstr "游戏在开启帧生成时读取此项：更改后请在游戏中关闭再打开帧生成。"
+
+msgid "3X and 2X follow Streamline's own pacing."
+msgstr "3X 和 2X 使用 Streamline 自身的帧节奏。"
+
+msgid "Sharp warp (experimental)"
+msgstr "锐利变形（实验性）"
+
+msgid "Sharper with a high base frame rate; can leave trails in fast motion or with a low base frame rate."
+msgstr "基础帧率高时更清晰；快速运动或基础帧率低时可能出现拖影。"
+
+msgid "Reflection guard"
+msgstr "反射保护"
+
+msgid "Reflections the game's motion vectors do not move (wet floors, glass) show once instead of twice. Only with Sharp warp."
+msgstr "游戏运动矢量不移动的反射（湿地面、玻璃）只显示一次而不是两次。仅在锐利变形开启时有效。"
+
+msgid "Building"
+msgstr "构建中"
+
+msgid "Not used: OptiScaler's frame generation runs"
+msgstr "未使用：运行 OptiScaler 的帧生成"
+
+msgid "Waiting for the game's DLSS Frame Generation"
+msgstr "等待游戏的 DLSS 帧生成"
+
+msgid "Off: OptiScaler's frame generation runs"
+msgstr "已关闭：运行 OptiScaler 的帧生成"
+
+msgid "Handed back to OptiScaler"
+msgstr "已交还给 OptiScaler"
+
+msgid "Frame generation"
+msgstr "帧生成"
+
+msgid "GPU time, real / generated"
+msgstr "GPU 耗时，真实帧 / 生成帧"
+
+msgid "Sharp warp"
+msgstr "锐利变形"
+
+msgid "on, reflection guard on"
+msgstr "开启，反射保护开启"
+
+msgid "on"
+msgstr "开启"
+
+msgid "off"
+msgstr "关闭"
+
+msgid "DLSS Frame Generation"
+msgstr "DLSS 帧生成"
+
+msgid "OptiScaler's frame generation runs"
+msgstr "运行 OptiScaler 的帧生成"

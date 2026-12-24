@@ -97,8 +97,8 @@ void main() {
         uint win0 = gl_WorkGroupID.y * uint((p.w + p.sx + 7) / 8) + gl_WorkGroupID.x;
         [[unroll]] for (int e = 0; e < WOP; ++e) {
             int hh = e >> 1, k = e & 1;
-            coopMatLoad(oa_[e], Ha(p.obuf).v, ((win0 * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * k), 16, RM);
-            coopMatLoad(wo_[e], Ha(p.wb).v, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
+            GLD(oa_[e], Ha(p.obuf), ((win0 * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * k), 16, RM);
+            GLD(wo_[e], Ha(p.wb), p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
         }
     }
 #endif
@@ -157,7 +157,7 @@ void main() {
             // B05: the up weight tiles of this pass loaded together before the products (the compiler otherwise
             // waits for each load right before its product); subgroupBarrier keeps them there. Same products, order
             MB wu_[CIN / 16];
-            [[unroll]] for (int k = 0; k < CIN; k += 16) coopMatLoad(wu_[k / 16], WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+            [[unroll]] for (int k = 0; k < CIN; k += 16) GLD(wu_[k / 16], WU, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
             subgroupBarrier();
             [[unroll]] for (int k = 0; k < CIN; k += 16) {
                 MA a;
@@ -169,7 +169,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, hd, AM(0, k), 16, RM);
-                coopMatLoad(b, WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+                GLD(b, WU, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
                 r = coopMatMulAdd(a, b, r);
             }
 #endif
@@ -220,7 +220,7 @@ void main() {
     MC acc = CF(0.0);
     if (own) {
         MC b;
-        coopMatLoad(b, Fa(p.wb + p.o_bo).v, 16 * j, 0, RM);
+        GLD(b, Fa(p.wb + p.o_bo), 16 * j, 0, RM);
         MH t;
         coopMatLoad(t, an, AN(16 * tb, 16 * j), 16, RM);
         acc = MADD(CF(t), b);
@@ -237,8 +237,8 @@ void main() {
                 } else
 #endif
                 {
-                    coopMatLoad(a, O.v, ((win * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * k), 16, RM);
-                    coopMatLoad(b, W.v, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
+                    GLD(a, O, ((win * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * k), 16, RM);
+                    GLD(b, W, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
                 }
                 acc = coopMatMulAdd(a, b, acc);
             }
@@ -255,7 +255,7 @@ void main() {
     MC acc = CF(0.0);
     if (own) {
         MC b;
-        coopMatLoad(b, Fa(p.wb + p.o_bo).v, 16 * j, 0, RM);
+        GLD(b, Fa(p.wb + p.o_bo), 16 * j, 0, RM);
         MH t;
         coopMatLoad(t, an, AN(16 * tb, 16 * j), 16, RM);
         acc = MADD(CF(t), b);
@@ -281,7 +281,7 @@ void main() {
                 [[unroll]] for (int k = 0; k < NT; ++k) {
                     MA a;
                     MB b;
-                    coopMatLoad(a, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
+                    GLD(a, W, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
                     coopMatLoad(b, an, AN(16 * bk, 16 * k), 16, CM);
                     r = coopMatMulAdd(a, b, r);
                 }
@@ -292,7 +292,7 @@ void main() {
                     MA a;
                     MB b;
                     coopMatLoad(a, an, AN(16 * bk, 16 * k), 16, RM);
-                    coopMatLoad(b, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
+                    GLD(b, W, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
                     r = coopMatMulAdd(a, b, r);
                 }
                 coopMatStore(HF(r), vs, VT(bk, nt), 16, CM);
@@ -311,7 +311,7 @@ void main() {
                 r = coopMatMulAdd(a, b, r);
             }
             MC tbl;
-            coopMatLoad(tbl, Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * tb) * 64 + 16 * nt, 64, RM);
+            GLD(tbl, Fa(p.wb + p.o_tab), (hh * 64 + 16 * tb) * 64 + 16 * nt, 64, RM);
             r = MADD(r, tbl);
             const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
             for (int i = 0; i < r.length(); ++i) {
@@ -360,7 +360,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, oh, 256 * k, 16, RM);
-                coopMatLoad(b, W.v, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
+                GLD(b, W, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
                 acc = coopMatMulAdd(a, b, acc);
             }
         }
@@ -371,7 +371,7 @@ void main() {
     if (own) {
         coopMatStore(HF(acc), an, AN(16 * tb, 16 * j), 16, RM);
         MC b;
-        coopMatLoad(b, Fa(p.wb + p.o_b2).v, 16 * j, 0, RM);
+        GLD(b, Fa(p.wb + p.o_b2), 16 * j, 0, RM);
         MADDTO(acc, b);
     }
 #ifndef NOW2RING
@@ -381,7 +381,7 @@ void main() {
     MB w2r[PD];
     barrier();
     if (own)
-        [[unroll]] for (int i = 0; i < PD; ++i) coopMatLoad(w2r[i], W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * i, 4 * C, CM);
+        [[unroll]] for (int i = 0; i < PD; ++i) GLD(w2r[i], W, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * i, 4 * C, CM);
 #else
     barrier();
 #endif
@@ -391,12 +391,12 @@ void main() {
         [[unroll]] for (int k = 0; k < NT; ++k) {
             MA a;
             MB b;
-            coopMatLoad(a, W.v, p.o_w1 / 2 + (16 * nb) * C + 16 * k, C, RM);
+            GLD(a, W, p.o_w1 / 2 + (16 * nb) * C + 16 * k, C, RM);
             coopMatLoad(b, an, AN(16 * tb, 16 * k), 16, CM);
             r = coopMatMulAdd(a, b, r);
         }
         MC bt;
-        coopMatLoad(bt, Fa(p.wb + p.o_b1).v, 16 * nb, 0, CM);
+        GLD(bt, Fa(p.wb + p.o_b1), 16 * nb, 0, CM);
         r = MADD(r, bt);
         for (int i = 0; i < r.length(); ++i) r[i] = gelu_poly(r[i]);
         coopMatStore(HF(r), hd, 256 * nb, 16, CM);
@@ -411,16 +411,16 @@ void main() {
             MA a;
             coopMatLoad(a, hd, 256 * nb, 16, RM);
             acc = coopMatMulAdd(a, w2r[nb % PD], acc);
-            if (nb + PD < 4 * C / 16) coopMatLoad(w2r[nb % PD], W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * (nb + PD), 4 * C, CM);
+            if (nb + PD < 4 * C / 16) GLD(w2r[nb % PD], W, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * (nb + PD), 4 * C, CM);
         }
 #else
         // W2 tile loaded one ahead
         MB bn;
-        coopMatLoad(bn, W.v, p.o_w2 / 2 + (16 * j) * (4 * C), 4 * C, CM);
+        GLD(bn, W, p.o_w2 / 2 + (16 * j) * (4 * C), 4 * C, CM);
         for (int nb = 0; nb < 4 * C / 16; ++nb) {
             MB b = bn;
             int nn = min(nb + 1, 4 * C / 16 - 1);
-            coopMatLoad(bn, W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * nn, 4 * C, CM);
+            GLD(bn, W, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * nn, 4 * C, CM);
             MA a;
             coopMatLoad(a, hd, 256 * nb, 16, RM);
             acc = coopMatMulAdd(a, b, acc);
@@ -455,7 +455,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, an, AM(0, k), 16, RM);
-                coopMatLoad(b, WF.v, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, CM);
+                GLD(b, WF, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, CM);
                 r = coopMatMulAdd(a, b, r);
             }
             coopMatStore(r, sf, wv * 256, 16, RM);

@@ -60,8 +60,45 @@ layout(push_constant) uniform PC {
     int o_we, o_be, o_g1, o_g2;       // g1/g2: f32 gains, used when NOFOLD (not folded into the weights)
     uint64_t out2;                    // FUSE_MERGE: merged tensor; FUSE_PDL: pdl
     int o_wf, o_bf, o_wp, o_bp;       // fused linear: merge (encoders) or up (decoders); pdl head (dec0)
+#ifdef OSR_I8
+    uint64_t hob_, hxb_, wq;          // the int8 copy of the blob (RX 6000 int8 set, osr_frag.glsl osr_wa)
+#endif
 } p;
 #define NSG (4 * SPLIT)
+
+#ifdef R2DE   // RX 6000 enc1, dec1 (CMake): the changes below
+#define R2VW 1
+#ifdef OSR_MMA2
+#define R2M2 1     // two products with the same A tile (Wo, W2) as one osr_mma2: each A row read once, the same sums
+#endif
+#if !LIN
+#define R2MLP2 1
+#endif
+#endif
+#ifdef R2VW
+// a weight tile from the blob is 8 contiguous values a lane (A row-major, B / f32 column-major:
+// row or column l % 16, 8 h .. 8 h + 7); offsets and strides are multiples of 8 and the blob's parts 256-byte aligned,
+// so one 16-byte load (two for f32) in place of 8 scalar ones, packed f16 pairs in place of a half per register
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer R4a { uvec4 v[]; };
+#define R2E(off, st) (((off) + int(FL_) * (st) + 8 * int(FH_)) >> 3)
+void r2vw(out f16vec2 m[4], uvec4 d) { m = f16vec2[4](unpackFloat2x16(d.x), unpackFloat2x16(d.y), unpackFloat2x16(d.z), unpackFloat2x16(d.w)); }
+void r2vw(out float16_t m[8], uvec4 d) {
+    const f16vec2 a = unpackFloat2x16(d.x), b = unpackFloat2x16(d.y), c = unpackFloat2x16(d.z), e = unpackFloat2x16(d.w);
+    m = float16_t[8](a.x, a.y, b.x, b.y, c.x, c.y, e.x, e.y);
+}
+// f16 weight tile at element off (halves) of the buffer at addr; f32 tile (WLDF) the same in floats; buf: the same
+// buffer as an array, for the other sets
+#define WLD(m, buf, addr, off, st, lay) r2vw(m, R4a(addr).v[R2E(off, st)])
+#define WLDF(m, buf, addr, off, st, lay) { const uint i_ = uint(R2E(off, st)) * 2u; const uvec4 a_ = R4a(addr).v[i_], b_ = R4a(addr).v[i_ + 1u]; \
+        m = float[8](uintBitsToFloat(a_.x), uintBitsToFloat(a_.y), uintBitsToFloat(a_.z), uintBitsToFloat(a_.w), \
+                     uintBitsToFloat(b_.x), uintBitsToFloat(b_.y), uintBitsToFloat(b_.z), uintBitsToFloat(b_.w)); }
+#elif defined(OSR_ACO)
+#define WLD(m, buf, addr, off, st, lay) aco_ld(m, addr, off, st, lay)
+#define WLDF(m, buf, addr, off, st, lay) aco_ld(m, addr, off, st, lay)
+#else
+#define WLD(m, buf, addr, off, st, lay) coopMatLoad(m, buf, off, st, lay)
+#define WLDF(m, buf, addr, off, st, lay) coopMatLoad(m, buf, off, st, lay)
+#endif
 
 #if !LIN && C == 64 && SPLIT == 2 && !defined(BIGLDS) && !defined(ACT32) && !defined(NOFOLD)
 #define LDS32 1            // A-02: 32 KB, two workgroups per CU
@@ -194,8 +231,14 @@ shared float rs[64];
 
 const float CAP = 21.640625;
 
+#ifdef LDSPAD   // measurement only: LDS taken so that the 9070 runs as few workgroups per CU as an RX 6000
+shared uint osr_pad[LDSPAD];
+#endif
 void main() {
     uint tid = gl_LocalInvocationIndex, s = gl_SubgroupID & 3u, half_ = gl_SubgroupID >> 2, lane = gl_SubgroupInvocationID;
+#ifdef LDSPAD
+    if (p.w < 0) osr_pad[tid] = tid;
+#endif
 #define NTH (128 * SPLIT)
     int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
 #if MODE == 1
@@ -254,7 +297,7 @@ void main() {
 #else
                 coopMatLoad(a, qkv, AM(0, k, CIN), AMS(CIN), RM);
 #endif
-                coopMatLoad(b, WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+                WLD(b, WU.v, p.wb, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
                 r = coopMatMulAdd(a, b, r);
             }
 #ifndef STAGE_OLD
@@ -376,6 +419,25 @@ void main() {
             for (int i = 0; i < xb_[k].length(); ++i) xb_[k][i] = float16_t(float(xb_[k][i]) * rsq);
         }
     }
+#ifdef OSR_I8
+#if !defined(HPAR) || defined(QKVPF)
+#error OSR_I8: the int8 Q, K, V projections are written for HPAR without QKVPF
+#endif
+    // int8 (OSR_I8): xn^T once as int8 B operands, one scale per token (the lane's column)
+    uvec2 xq_[NT];
+    float sxq;
+    {
+        float m = 0.0, t[NT][8];
+        [[unroll]] for (int k = 0; k < NT; ++k) {
+            [[unroll]] for (int i = 0; i < 8; ++i) t[k][i] = float(xb_[k][i]);
+            m = osr_amax(t[k], m);
+        }
+        m = osr_cmax(m);
+        const float inv = osr_inv(m);
+        sxq = m / 127.0;
+        [[unroll]] for (int k = 0; k < NT; ++k) xq_[k] = osr_qf(t[k], inv);
+    }
+#endif
 #else
     if (tid < 64) {
         float ss = 0.0;
@@ -392,7 +454,7 @@ void main() {
     [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
         int j = jj * SPLIT + int(half_);
         MC b;
-        coopMatLoad(b, Fa(p.wb + p.o_bo).v, 16 * j, 0, RM);
+        GLD(b, Fa(p.wb + p.o_bo), 16 * j, 0, RM);
 #if (defined(ACT32) || defined(HILO_A) || defined(HILO_M1) || defined(HILO_M2)) && C <= 64
         MC t;
         coopMatLoad(t, sf, (16 * s) * C + 16 * j, C, RM);
@@ -429,7 +491,8 @@ void main() {
 #define SYNC() subgroupMemoryBarrierShared()
 #endif
 #ifdef HPAR
-#if C == 96 && !defined(NOQKVPF)
+// B04 below (QKVPF), not on RX 6000: the prefetched tiles, a half per register there, went to scratch (enc3 / dec3)
+#if C == 96 && !defined(NOQKVPF) && !defined(OSR_RDNA2)
 #define QKVPF 1
 #endif
 #ifndef PFENCE
@@ -449,7 +512,14 @@ void main() {
 #else
 #define KBUF qkv
 #endif
+#if defined(OSR_RDNA2) && H == 2
+    // one pair (enc2, dec2, dec1): no loop. The RX 6000 driver keeps a one-pass loop and puts what lives across it (the
+    // x1 accumulators among it) in scratch
+    {
+        const int hp = 0;
+#else
     for (int hp = 0; hp < H / 2; ++hp) {
+#endif
         const int hh = 2 * hp + int(half_), hb = int(half_);
         MB qb[2];
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
@@ -465,25 +535,39 @@ void main() {
             MA wq_[3][NT];
             [[unroll]] for (int m = 0; m < 3; ++m)
                 [[unroll]] for (int k = 0; k < NT; ++k)
-                    coopMatLoad(wq_[m][k], W.v, p.o_qkv / 2 + (m * X + 32 * hh + 16 * nt) * C + 16 * k, C, RM);
+                    GLD(wq_[m][k], W, p.o_qkv / 2 + (m * X + 32 * hh + 16 * nt) * C + 16 * k, C, RM);
             PFENCE();
             [[unroll]] for (int k = 0; k < NT; ++k) rq = coopMatMulAdd(wq_[0][k], XB(k), rq);
             [[unroll]] for (int k = 0; k < NT; ++k) rk = coopMatMulAdd(wq_[1][k], XB(k), rk);
             [[unroll]] for (int k = 0; k < NT; ++k) rv = coopMatMulAdd(wq_[2][k], XB(k), rv);
+#elif defined(OSR_I8)
+            {   // Q^T, K^T, V^T = Wq|k|v xn^T in int8: one i32 chain each over the k tiles, then row scale x token scale
+                int iq[8] = CI(), ik[8] = CI(), iv[8] = CI();
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    iq = osr_mmai(osr_wa(p.wq, p.o_qkv, C, 32 * hh + 16 * nt, 16 * k), xq_[k], iq);
+                    ik = osr_mmai(osr_wa(p.wq, p.o_qkv, C, X + 32 * hh + 16 * nt, 16 * k), xq_[k], ik);
+                    iv = osr_mmai(osr_wa(p.wq, p.o_qkv, C, 2 * X + 32 * hh + 16 * nt, 16 * k), xq_[k], iv);
+                }
+                const float wsq[8] = osr_ws(p.wq, p.o_qkv, 3 * X, C, 32 * hh + 16 * nt);
+                const float wsk[8] = osr_ws(p.wq, p.o_qkv, 3 * X, C, X + 32 * hh + 16 * nt);
+                const float wsv[8] = osr_ws(p.wq, p.o_qkv, 3 * X, C, 2 * X + 32 * hh + 16 * nt);
+                [[unroll]] for (int i = 0; i < 8; ++i)
+                    rq[i] = float(iq[i]) * (wsq[i] * sxq), rk[i] = float(ik[i]) * (wsk[i] * sxq), rv[i] = float(iv[i]) * (wsv[i] * sxq);
+            }
 #else
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
-                coopMatLoad(a, W.v, p.o_qkv / 2 + (32 * hh + 16 * nt) * C + 16 * k, C, RM);
+                WLD(a, W.v, p.wb, p.o_qkv / 2 + (32 * hh + 16 * nt) * C + 16 * k, C, RM);
                 rq = coopMatMulAdd(a, XB(k), rq);
             }
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
-                coopMatLoad(a, W.v, p.o_qkv / 2 + (X + 32 * hh + 16 * nt) * C + 16 * k, C, RM);
+                WLD(a, W.v, p.wb, p.o_qkv / 2 + (X + 32 * hh + 16 * nt) * C + 16 * k, C, RM);
                 rk = coopMatMulAdd(a, XB(k), rk);
             }
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
-                coopMatLoad(a, W.v, p.o_qkv / 2 + (2 * X + 32 * hh + 16 * nt) * C + 16 * k, C, RM);
+                WLD(a, W.v, p.wb, p.o_qkv / 2 + (2 * X + 32 * hh + 16 * nt) * C + 16 * k, C, RM);
                 rv = coopMatMulAdd(a, XB(k), rv);
             }
 #endif
@@ -498,7 +582,7 @@ void main() {
         barrier();
         MC tw[4];
         [[unroll]] for (int t = 0; t < 4; ++t)   // the table transposed: S^T tile (keys 16 t.., queries 16 s..)
-            coopMatLoad(tw[t], Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * int(s)) * 64 + 16 * t, 64, CM);
+            WLDF(tw[t], Fa(p.wb + p.o_tab).v, p.wb + p.o_tab, (hh * 64 + 16 * int(s)) * 64 + 16 * t, 64, CM);
         [[unroll]] for (int t = 0; t < 4; ++t) {
             MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 2; ++k) {
@@ -559,10 +643,14 @@ void main() {
             for (int i = 0; i < pb[t].length(); ++i) pb[t][i] = float16_t(tw[t][i] * inv);
 #endif
         MB wo_[NTS][2][2];
+#ifdef OSR_RDNA2
+#define WO_LATE 1   // RX 6000: Wo loaded after the barrier below (its tiles, 64 halves a lane, went to scratch across the softmax)
+#else
         [[unroll]] for (int jj = 0; jj < NTS; ++jj)
             [[unroll]] for (int h2 = 0; h2 < 2; ++h2)
                 [[unroll]] for (int k = 0; k < 2; ++k)
-                    coopMatLoad(wo_[jj][h2][k], W.v, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp + h2) + 16 * k, X, CM);
+                    WLD(wo_[jj][h2][k], W.v, p.wb, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp + h2) + 16 * k, X, CM);
+#endif
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             MC o = CF(0.0);
             [[unroll]] for (int k = 0; k < 4; ++k) {
@@ -573,7 +661,22 @@ void main() {
             coopMatStore(HF(o), sf, 2048 + hb * 1024 + (2 * int(s) + nt) * 128, 8, CM);
         }
         barrier();
+#ifdef WO_LATE
+        [[unroll]] for (int jj = 0; jj < NTS; ++jj)
+            [[unroll]] for (int h2 = 0; h2 < 2; ++h2)
+                [[unroll]] for (int k = 0; k < 2; ++k)
+                    WLD(wo_[jj][h2][k], W.v, p.wb, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp + h2) + 16 * k, X, CM);
+#endif
         // the next pair's K / V^T stores come after its first barrier, past every wave's reads here
+#if defined(R2M2) && NTS == 2
+        [[unroll]] for (int h2 = 0; h2 < 2; ++h2)
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                MA a;
+                coopMatLoad(a, sf, 2048 + h2 * 1024 + (2 * int(s) + k) * 128, 8, RM);
+                MMA2(a, wo_[0][h2][k], wo_[1][h2][k], acc[0], acc[1])
+            }
+        if (false)
+#endif
         [[unroll]] for (int jj = 0; jj < NTS; ++jj)
             [[unroll]] for (int h2 = 0; h2 < 2; ++h2)
                 [[unroll]] for (int k = 0; k < 2; ++k) {
@@ -592,9 +695,9 @@ void main() {
 #if !LIN
         MC tb_[4 / SPLIT];
         [[unroll]] for (int t = 0; t < 4 / SPLIT; ++t)
-            coopMatLoad(tb_[t], Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * int(s)) * 64 + 16 * (t * SPLIT + int(half_)), 64, RM);
+            GLD(tb_[t], Fa(p.wb + p.o_tab), (hh * 64 + 16 * int(s)) * 64 + 16 * (t * SPLIT + int(half_)), 64, RM);
 #endif
-#define WO_LOADS() [[unroll]] for (int jj = 0; jj < NTS; ++jj) [[unroll]] for (int k = 0; k < 2; ++k)             coopMatLoad(wo_[jj][k], W.v, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * hh + 16 * k, X, CM);
+#define WO_LOADS() [[unroll]] for (int jj = 0; jj < NTS; ++jj) [[unroll]] for (int k = 0; k < 2; ++k)             WLD(wo_[jj][k], W.v, p.wb, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * hh + 16 * k, X, CM);
 #endif
         // projections of this head for the subgroup's 16 tokens: LIN only V, else Q, K, V (32 columns each)
 #if LIN
@@ -615,7 +718,7 @@ void main() {
                     MB b;
 #ifdef TR
                     if (pr < 2) {
-                        coopMatLoad(a, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
+                        GLD(a, W, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
 #ifdef XREG
                         b = xb_[k];
 #else
@@ -625,7 +728,7 @@ void main() {
 #endif
                     {
                         coopMatLoad(a, an, AN(16 * int(s), 16 * k), ANS, RM);
-                        coopMatLoad(b, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
+                        WLD(b, W.v, p.wb, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
                     }
                     r = coopMatMulAdd(a, b, r);
 #ifdef HILO_A
@@ -664,12 +767,12 @@ void main() {
                 MB b;
 #ifdef TR
                 coopMatLoad(a, qkv, VT(k, nt), 16, RM);                                                  // V^T
-                coopMatLoad(b, Ha(p.wb + p.o_tab).v, hh * 4096 + (16 * s) * 64 + 16 * k, 64, CM);        // P^T
+                WLD(b, Ha(p.wb + p.o_tab).v, p.wb + p.o_tab, hh * 4096 + (16 * s) * 64 + 16 * k, 64, CM);        // P^T
 #elif defined(VCM)
-                coopMatLoad(a, Ha(p.wb + p.o_tab).v, hh * 4096 + (16 * s) * 64 + 16 * k, 64, RM);
+                GLD(a, Ha(p.wb + p.o_tab), hh * 4096 + (16 * s) * 64 + 16 * k, 64, RM);
                 coopMatLoad(b, qkv, VT(k, nt), 16, CM);
 #else
-                coopMatLoad(a, Ha(p.wb + p.o_tab).v, hh * 4096 + (16 * s) * 64 + 16 * k, 64, RM);
+                GLD(a, Ha(p.wb + p.o_tab), hh * 4096 + (16 * s) * 64 + 16 * k, 64, RM);
                 coopMatLoad(b, qkv, (16 * k) * 32 + 16 * nt, 32, RM);
 #endif
                 r = coopMatMulAdd(a, b, r);
@@ -709,7 +812,7 @@ void main() {
             MC tb = tb_[t4];
 #else
             MC tb;
-            coopMatLoad(tb, Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * int(s)) * 64 + 16 * nt, 64, RM);
+            GLD(tb, Fa(p.wb + p.o_tab), (hh * 64 + 16 * int(s)) * 64 + 16 * nt, 64, RM);
 #endif
             r = MADD(r, tb);
             {   // A3-03: the soft-capped weight of every score right here, all 32 lanes (the same f32 expression the
@@ -757,7 +860,7 @@ void main() {
                 // V^T = Wv xn^T (the same product transposed), stored row-major: the same place as V column-major
                 [[unroll]] for (int k = 0; k < NT; ++k) {
                     MA a;
-                    coopMatLoad(a, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
+                    GLD(a, W, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
                     rv = coopMatMulAdd(a, xb_[k], rv);
                 }
                 coopMatStore(HF(rv), sf, VO(s, half_), 8, RM);
@@ -766,7 +869,7 @@ void main() {
                     MA a;
                     MB b;
                     coopMatLoad(a, an, AN(16 * int(s), 16 * k), ANS, RM);
-                    coopMatLoad(b, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
+                    WLD(b, W.v, p.wb, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
                     rv = coopMatMulAdd(a, b, rv);
                 }
                 coopMatStore(HF(rv), sf, VO(s, half_), 8, CM);
@@ -809,6 +912,14 @@ void main() {
 #endif
         SYNC();
         // x1 += O_h Wo[:, 32h..32h+31]^T
+#if defined(R2M2) && defined(LDSLIN) && defined(PREF) && NTS == 2
+        [[unroll]] for (int k = 0; k < 2; ++k) {
+            MA a;
+            coopMatLoad(a, sf, OHT(s, k), OHS, RM);
+            MMA2(a, wo_[0][k], wo_[1][k], acc[0], acc[1])
+        }
+        if (false)
+#endif
         [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
             int j = jj * SPLIT + int(half_);
             [[unroll]] for (int k = 0; k < 2; ++k) {
@@ -824,7 +935,7 @@ void main() {
 #ifdef PREF
                 b = wo_[jj][k];
 #else
-                coopMatLoad(b, W.v, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
+                GLD(b, W, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
 #endif
                 acc[jj] = coopMatMulAdd(a, b, acc[jj]);
 #ifdef HILO_A
@@ -856,33 +967,87 @@ void main() {
         int j = jj * SPLIT + int(half_);
         coopMatStore(HF(acc[jj]), an, AN(16 * int(s), 16 * j), ANS, RM);
         MC b;
-        coopMatLoad(b, Fa(p.wb + p.o_b2).v, 16 * j, 0, RM);
+        GLD(b, Fa(p.wb + p.o_b2), 16 * j, 0, RM);
         MADDTO(acc[jj], b);
         coopMatStore(acc[jj], sf, (16 * int(s)) * C + 16 * j, C, RM);
     }
     barrier();
     MC at[NT];
     MB xb[NT];
+#ifdef R2MLP2
+    // RX 6000 (one workgroup per CU): both halves run the MLP, half b the chunks n0 = 64 i + 32 b; half 1 sums from 0,
+    // hands its sums over through sf and half 0 adds them before the output (the f32 sum in another order)
+#define MLPW true
+#define N0LOOP for (int c_ = 0; c_ < 4; ++c_) { const int n0 = 64 * c_ + 32 * int(half_);
+#define N0END }
+    [[unroll]] for (int j = 0; j < NT; ++j) {
+        coopMatLoad(at[j], sf, (16 * int(s)) * C + 16 * j, C, CM);
+        coopMatLoad(xb[j], an, AN(16 * int(s), 16 * j), ANS, CM);
+        [[unroll]] for (int i = 0; i < 8; ++i) at[j][i] = half_ == 0u ? at[j][i] : 0.0;
+    }
+#else
+#define MLPW (half_ == 0u)
+#define N0LOOP for (int n0 = 0; n0 < 4 * C; n0 += 32)
+#define N0END
     if (half_ == 0u) {
         [[unroll]] for (int j = 0; j < NT; ++j) {
             coopMatLoad(at[j], sf, (16 * int(s)) * C + 16 * j, C, CM);
             coopMatLoad(xb[j], an, AN(16 * int(s), 16 * j), ANS, CM);
         }
     }
+#endif
     barrier();
-    if (half_ == 0u) {
+    if (MLPW) {
         Ha W = Ha(p.wb);
-        for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+#ifdef OSR_I8
+        // MLP in int8 (as pwin_reg.comp): x1^T once as int8 B operands, one scale per token; per chunk of 32 neurons
+        // h^T = gelu(W1 x1^T + b1) from the int8 sums, h^T to int8 (one scale per token and chunk), at += W2 h^T
+        uvec2 xq1[NT];
+        float s1;
+        {
+            float m = 0.0, t[NT][8];
+            [[unroll]] for (int j = 0; j < NT; ++j) {
+                [[unroll]] for (int i = 0; i < 8; ++i) t[j][i] = float(xb[j][i]);
+                m = osr_amax(t[j], m);
+            }
+            m = osr_cmax(m);
+            const float inv = osr_inv(m);
+            s1 = m / 127.0;
+            [[unroll]] for (int j = 0; j < NT; ++j) xq1[j] = osr_qf(t[j], inv);
+        }
+        float w2s[NT][8];
+        [[unroll]] for (int j = 0; j < NT; ++j) w2s[j] = osr_ws(p.wq, p.o_w2, C, 4 * C, 16 * j);
+        [[unroll]] N0LOOP {
+            float g[2][8];
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                int ri[8] = CI();
+                [[unroll]] for (int k = 0; k < NT; ++k) ri = osr_mmai(osr_wa(p.wq, p.o_w1, C, n0 + 16 * nt, 16 * k), xq1[k], ri);
+                const float ws[8] = osr_ws(p.wq, p.o_w1, 4 * C, C, n0 + 16 * nt);
+                MC bt;
+                GLD(bt, Fa(p.wb + p.o_b1), n0 + 16 * nt, 0, CM);
+                [[unroll]] for (int i = 0; i < 8; ++i) g[nt][i] = gelu_poly(fma(float(ri[i]), ws[i] * s1, bt[i]));
+            }
+            const float m = osr_cmax(osr_amax(g[1], osr_amax(g[0], 0.0)));
+            const float inv = osr_inv(m), sh = m / 127.0;
+            const uvec2 hq[2] = uvec2[2](osr_qf(g[0], inv), osr_qf(g[1], inv));
+            [[unroll]] for (int j = 0; j < NT; ++j) {
+                int ri[8] = CI();
+                [[unroll]] for (int k = 0; k < 2; ++k) ri = osr_mmai(osr_wa(p.wq, p.o_w2, 4 * C, 16 * j, n0 + 16 * k), hq[k], ri);
+                [[unroll]] for (int i = 0; i < 8; ++i) at[j][i] = fma(float(ri[i]), w2s[j][i] * sh, at[j][i]);
+            }
+        } N0END
+#else
+        N0LOOP {
             MB hb[2];
             [[unroll]] for (int nt = 0; nt < 2; ++nt) {
                 MC r = CF(0.0);
                 [[unroll]] for (int k = 0; k < NT; ++k) {
                     MA a;
-                    coopMatLoad(a, W.v, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
+                    WLD(a, W.v, p.wb, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
                     r = coopMatMulAdd(a, xb[k], r);
                 }
                 MC bt;
-                coopMatLoad(bt, Fa(p.wb + p.o_b1).v, n0 + 16 * nt, 0, CM);
+                GLD(bt, Fa(p.wb + p.o_b1), n0 + 16 * nt, 0, CM);
                 r = MADD(r, bt);
 #if OSR_FRAG
                 {
@@ -897,10 +1062,23 @@ void main() {
             [[unroll]] for (int j = 0; j < NT; ++j)
                 [[unroll]] for (int k = 0; k < 2; ++k) {
                     MA a;
-                    coopMatLoad(a, W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + n0 + 16 * k, 4 * C, RM);
+                    WLD(a, W.v, p.wb, p.o_w2 / 2 + (16 * j) * (4 * C) + n0 + 16 * k, 4 * C, RM);
                     at[j] = coopMatMulAdd(a, hb[k], at[j]);
                 }
+        } N0END
+#endif
+#ifdef R2MLP2
+    }
+    if (half_ == 1u)
+        [[unroll]] for (int j = 0; j < NT; ++j) coopMatStore(at[j], sf, (16 * int(s)) * C + 16 * j, C, RM);
+    barrier();
+    if (half_ == 0u) {
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            MC t;
+            coopMatLoad(t, sf, (16 * int(s)) * C + 16 * j, C, RM);
+            at[j] = MADD(at[j], t);
         }
+#endif
         // output off the accumulators: lane l holds token 16s + (l & 15), channels 16j + 8 (l >> 4) .. + 7
         int q = 16 * int(s) + int(lane & 15u);
         int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
@@ -932,7 +1110,7 @@ void main() {
         }
 #endif
         MC b;
-        coopMatLoad(b, Fa(p.wb + p.o_b2).v, 16 * j, 0, RM);
+        GLD(b, Fa(p.wb + p.o_b2), 16 * j, 0, RM);
         MADDTO(acc[jj], b);
     }
     SYNC();
@@ -956,7 +1134,7 @@ void main() {
 #else
     MB w1_[NT];
 #endif
-    [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(w1_[k], W.v, p.o_w1 / 2 + (16 * int(half_)) * C + 16 * k, C, W1L);
+    [[unroll]] for (int k = 0; k < NT; ++k) WLD(w1_[k], W.v, p.wb, p.o_w1 / 2 + (16 * int(half_)) * C + 16 * k, C, W1L);
 #endif
 #if defined(HILO_M2)
 #define PHA ph
@@ -992,7 +1170,7 @@ void main() {
         MB w2_[NTS][2];
         [[unroll]] for (int jj = 0; jj < NTS; ++jj)
             [[unroll]] for (int k = 0; k < 2; ++k)
-                coopMatLoad(w2_[jj][k], W.v, p.o_w2 / 2 + (16 * (jj * SPLIT + int(half_))) * (4 * C) + n0 + 16 * k, 4 * C, CM);
+                WLD(w2_[jj][k], W.v, p.wb, p.o_w2 / 2 + (16 * (jj * SPLIT + int(half_))) * (4 * C) + n0 + 16 * k, 4 * C, CM);
 #endif
         for (int nt = int(half_); nt < 2; nt += SPLIT) {
             MC r = CF(0.0);
@@ -1003,14 +1181,14 @@ void main() {
                 a = w1_[k];                                                   // W1 rows
                 coopMatLoad(b, an, AN(16 * int(s), 16 * k), ANS, CM);         // x1^T
 #elif defined(TR)
-                coopMatLoad(a, W.v, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
+                GLD(a, W, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
                 coopMatLoad(b, an, AN(16 * int(s), 16 * k), ANS, CM);
 #else
                 coopMatLoad(a, an, AN(16 * int(s), 16 * k), ANS, RM);
 #ifdef PREF
                 b = w1_[k];
 #else
-                coopMatLoad(b, W.v, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, CM);
+                GLD(b, W, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, CM);
 #endif
 #endif
                 r = coopMatMulAdd(a, b, r);
@@ -1023,7 +1201,7 @@ void main() {
             // GELU right on the accumulator: + b1 by a broadcast tile (the same f32 add as sf + b1 below), then the
             // same polynomial per element and the same f16 rounding; the element order inside the tile does not matter
             MC bt;
-            coopMatLoad(bt, Fa(p.wb + p.o_b1).v, n0 + 16 * nt, 0, OL);     // TR: b1 down the rows of h^T
+            GLD(bt, Fa(p.wb + p.o_b1), n0 + 16 * nt, 0, OL);     // TR: b1 down the rows of h^T
             r = MADD(r, bt);
             for (int i = 0; i < r.length(); ++i) r[i] = gelu_poly(r[i]);
             PH_ST(HF(r), n0, nt)
@@ -1049,8 +1227,16 @@ void main() {
 #ifdef PREF
         {   // next chunk's W1 under the W2 products (the last chunk reloads its own: no branch, same values unused)
             int nn = min(n0 + 32, 4 * C - 32);
-            [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(w1_[k], W.v, p.o_w1 / 2 + (nn + 16 * int(half_)) * C + 16 * k, C, W1L);
+            [[unroll]] for (int k = 0; k < NT; ++k) WLD(w1_[k], W.v, p.wb, p.o_w1 / 2 + (nn + 16 * int(half_)) * C + 16 * k, C, W1L);
         }
+#endif
+#if defined(R2M2) && defined(PREF) && NTS == 2 && !defined(HILO_M2)
+        [[unroll]] for (int k = 0; k < 2; ++k) {
+            MA a;
+            PH_LD(a, n0, k)
+            MMA2(a, w2_[0][k], w2_[1][k], acc[0], acc[1])
+        }
+        if (false)
 #endif
         [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
             int j = jj * SPLIT + int(half_);
@@ -1061,7 +1247,7 @@ void main() {
 #ifdef PREF
                 b = w2_[jj][k];
 #else
-                coopMatLoad(b, W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + n0 + 16 * k, 4 * C, CM);
+                GLD(b, W, p.o_w2 / 2 + (16 * j) * (4 * C) + n0 + 16 * k, 4 * C, CM);
 #endif
                 acc[jj] = coopMatMulAdd(a, b, acc[jj]);
 #ifdef HILO_M2
@@ -1164,6 +1350,33 @@ void main() {
         Fa MBIAS = Fa(p.wb + p.o_bf);
         ActA PO = ActA(p.out2);
         int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+#if defined(LIN16) && defined(R2DE) && NOUT == 64 && NSG == 8
+        // RX 6000 (one workgroup per CU): the 4 output tiles on all 8 waves, wave g the k half g >> 2 of tile g & 3; the
+        // upper halves' sums go through sf (free here) and the lower waves add them (the f32 sum in two halves)
+        {
+            const int n0 = 16 * int(g & 3u), k0 = 2 * C * int(g >> 2);
+            MC r = CF(0.0);
+            [[unroll]] for (int k = 0; k < 2 * C; k += 16) {
+                MA a;
+                MB b;
+                WLD(a, WF.v, p.wb, p.o_wf / 2 + n0 * 4 * C + k0 + k, 4 * C, RM);
+                coopMatLoad(b, an, AM(0, k0 + k, 4 * C), AMS(4 * C), CM);
+                r = coopMatMulAdd(a, b, r);
+            }
+            if (g >= 4u)
+                [[unroll]] for (int i = 0; i < 8; ++i) sf[int(g & 3u) * 256 + 32 * i + int(lane)] = r[i];
+            barrier();
+            if (g < 4u) {
+                [[unroll]] for (int i = 0; i < 8; ++i) r[i] += sf[int(g) * 256 + 32 * i + int(lane)];
+                int m = int(lane & 15u), n = n0 + 8 * int(lane >> 4);
+                int px = bx + (m & 3), py = by + (m >> 2);
+                if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+                    U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(r[0] + MBIAS.v[n], r[1] + MBIAS.v[n + 1],
+                        r[2] + MBIAS.v[n + 2], r[3] + MBIAS.v[n + 3], r[4] + MBIAS.v[n + 4], r[5] + MBIAS.v[n + 5], r[6] + MBIAS.v[n + 6], r[7] + MBIAS.v[n + 7]);
+            }
+        }
+        if (false)
+#endif
 #ifdef LIN16
         // A4-04: transposed, out^T = Wm A^T (same products and order, same bits): lane l holds outputs
         // n0 + 8 (l >> 4) .. + 7 of group m = l & 15, one 16-byte store with no f32 staging
@@ -1172,7 +1385,7 @@ void main() {
             [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
                 MA a;
                 MB b;
-                coopMatLoad(a, WF.v, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, RM);
+                WLD(a, WF.v, p.wb, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, RM);
                 coopMatLoad(b, an, AM(0, k, 4 * C), AMS(4 * C), CM);
                 r = coopMatMulAdd(a, b, r);
             }
@@ -1196,7 +1409,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, an, AM(0, k, 4 * C), AMS(4 * C), RM);
-                coopMatLoad(b, WF.v, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, CM);
+                GLD(b, WF, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, CM);
                 r = coopMatMulAdd(a, b, r);
             }
             coopMatStore(r, sf, g * 256, 16, RM);
@@ -1234,7 +1447,7 @@ void main() {
                 MA a;
                 MB b;
                 coopMatLoad(a, an, AN(16 * tb, k), ANS, RM);
-                coopMatLoad(b, WF.v, p.o_wp / 2 + n0 * C + k, C, CM);
+                GLD(b, WF, p.o_wp / 2 + n0 * C + k, C, CM);
                 r = coopMatMulAdd(a, b, r);
                 coopMatLoad(a, qkv, AN(16 * tb, k), ANS, RM);
                 r = coopMatMulAdd(a, b, r);

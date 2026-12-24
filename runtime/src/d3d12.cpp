@@ -6,6 +6,14 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
+#include <cfgmgr32.h>
+#include <initguid.h>
+#include <devpkey.h>
+#include <psapi.h>
+#pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "gdi32.lib")
 
 #include "aco_pal.hpp"
 #include "embed.hpp"
@@ -14,27 +22,21 @@
 #include "split.hpp"
 
 #include <algorithm>
-#include <cstdlib>
+#include <array>
 #include <cstring>
-#include <cwchar>
-#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
-#include <vector>
 
 namespace osr {
 
-// The AMD D3D12 driver extension (amdxc64.dll, AmdExtD3DCreateInterface). Kept outside the anonymous namespace
-// with explicit GUID constants so MinGW/GCC builds cleanly and does not devirtualize pure-virtual COM calls
-// (ported from OpenRR gpu/src/d3d12.cpp).
-constexpr GUID kIID_AmdFactory = {0x014937EC, 0x9288, 0x446F, {0xA9, 0xAC, 0xD7, 0x5A, 0x8E, 0x3A, 0x98, 0x4F}};
-constexpr GUID kIID_AmdDevice5 = {0xBDC14598, 0xB7D2, 0x4A8D, {0x9C, 0xA5, 0x67, 0x84, 0x8E, 0x2A, 0xF7, 0x45}};
-constexpr GUID kIID_IDXGIDevice = {0x54EC77FA, 0x1377, 0x44E6, {0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C}};
+namespace {
 
-struct AmdFactory : IUnknown {
+// The AMD D3D12 driver extension (amdxc64.dll, AmdExtD3DCreateInterface). Only the vtable order and the structure
+// used here, as in OpenRR (layout of the Radeon Developer Tool Suite samples, AmdDxExt).
+struct __declspec(uuid("014937EC-9288-446F-A9AC-D75A8E3A984F")) AmdFactory : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateInterface(IUnknown* outer, REFIID riid, void** out) = 0;
 };
 struct AmdElfInfo {
@@ -44,10 +46,10 @@ struct AmdElfInfo {
     size_t size = 0;
     uint32_t threads[3] = {1, 1, 1};
 };
-struct AmdDevice5 : IUnknown {
+struct __declspec(uuid("BDC14598-B7D2-4A8D-9CA5-67848E2AF745")) AmdDevice5 : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const void*, const void*, REFIID, void**) = 0;
     virtual void STDMETHODCALLTYPE PushMarker(ID3D12GraphicsCommandList*, const char*) = 0;
-    virtual void STDMETHODCALLTYPE PopMarker(ID3D12GraphicsCommandList*, const char*) = 0;
+    virtual void STDMETHODCALLTYPE PopMarker(ID3D12GraphicsCommandList*) = 0;
     virtual void STDMETHODCALLTYPE SetMarker(ID3D12GraphicsCommandList*, const char*) = 0;
     virtual HRESULT STDMETHODCALLTYPE CheckExtFeatureSupport(uint32_t, void*, size_t) const = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateComputePipelineState(const void*, const void*, REFIID, void**) = 0;
@@ -55,8 +57,6 @@ struct AmdDevice5 : IUnknown {
     virtual void STDMETHODCALLTYPE SetPrimitiveTopology(ID3D12GraphicsCommandList*, uint32_t) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateComputePipelineFromElf(AmdElfInfo*, REFIID, void**) = 0;
 };
-
-namespace {
 
 constexpr uint8_t kNopCs[] = {
 #include "nop_cs.inc"
@@ -197,6 +197,9 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         const uint64_t names = rd(str_hdr + 0x18, 8);
         const uint64_t names_size = rd(str_hdr + 0x20, 8);
         if (names > e.size() || names_size > e.size() - names) throw std::runtime_error("ELF: shstrtab out of bounds");
+        // SMEM: SOFFSET in bits 63:57, "none" = SGPR_NULL: 125 on gfx10 (EF_AMDGPU_MACH 0x33..0x3f, 0x42, 0x45), else 124
+        const uint32_t mach = uint32_t(rd(0x30, 4)) & 0xff;
+        const uint32_t null_sgpr = (mach >= 0x33 && mach <= 0x3f) || mach == 0x42 || mach == 0x45 ? 125 : 124;
         bool text = false;
         for (uint32_t s = 0; s < shnum; ++s) {
             const uint64_t h = shoff + uint64_t(s) * shsize;
@@ -214,8 +217,13 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
             for (uint64_t rel = 0; rel + 8 <= size; rel += 4) {
                 const uint32_t w0 = uint32_t(rd(off + rel, 4)), w1 = uint32_t(rd(off + rel + 4, 4));
                 const uint32_t imm = w1 & 0xffffff;
-                if ((w0 & 0xfc000000u) == 0xf4000000u && imm >= 4 * std::max(thr, 1u) && imm < 16)
+                if ((w0 & 0xfc000000u) != 0xf4000000u) continue;
+                if (imm >= 4 * std::max(thr, 1u) && imm < 16)
                     throw std::runtime_error("ELF: a scalar load may read push constant dwords 0..2 through the spill table");
+                // an offset from an SGPR (or M0) may land on them too: the spill table's pointer goes through copies, so
+                // any base counts
+                if ((w1 >> 25) != null_sgpr)
+                    throw std::runtime_error("ELF: a scalar load with a register offset may read push constant dwords 0..2 through the spill table");
             }
         }
         if (!text) throw std::runtime_error("ELF: no .text");
@@ -386,241 +394,213 @@ void split_sink(const char* s) {
 }
 }  // namespace
 
+struct D3dGpu::Prof {
+    std::string file, device;
+    uint64_t frames = 0, skipped = 0;
+    std::vector<std::string> keys;                        // kernel (#n: its n-th dispatch in the frame), in frame order
+    std::map<std::string, std::array<double, 3>> rows;   // key -> gap before (barrier), busy, frames seen
+    std::map<std::string, std::string> grid;             // key -> its last grid
+    double vk = 0, in = 0, cut = 0, out = 0, gaps = 0, busy = 0, tail = 0;
+    double hin = 0, hout = 0;   // the two hand-overs, when the queues' timestamps are one clock (same frequency)
+};
+
+// one frame's stamps, 8 frames old: the Vulkan executor's from its slot (begin waited for it) and the game queue's
+void D3dGpu::prof_take() {
+    Prof& p = *prof_;
+    std::vector<std::string> names;
+    std::vector<uint64_t> ts;
+    uint64_t d[4] = {};
+    {
+        D3D12_RANGE r{size_t(slot_) * kSlotQueries * 8, size_t(slot_) * kSlotQueries * 8 + 32};
+        uint8_t* m = nullptr;
+        if (FAILED(qrb_->Map(0, &r, reinterpret_cast<void**>(&m)))) return;
+        memcpy(d, m + r.Begin, 32);
+        memset(m + r.Begin, 0, 32);
+        const D3D12_RANGE none{};
+        qrb_->Unmap(0, &none);
+    }
+    if (!vx_->last_profile(names, ts)) return;
+    if (!d[0] || d[1] < d[0] || d[2] < d[1] || d[3] < d[2]) return void(++p.skipped);
+    const double fv = 1e6 / double(vx_->frequency), fd = 1e6 / double(d3d_freq_);   // microseconds
+    std::map<std::string, int> seen;
+    double prev = double(ts[0]);
+    for (size_t i = 0; i < names.size(); ++i) {
+        const size_t sp = names[i].find(' ');
+        const std::string kn = names[i].substr(0, sp);
+        const std::string k = kn + (seen[kn]++ ? " #" + std::to_string(seen[kn]) : "");
+        auto [it, fresh] = p.rows.try_emplace(k, std::array<double, 3>{});
+        if (fresh) p.keys.push_back(k);
+        p.grid[k] = sp == std::string::npos ? "" : names[i].substr(sp + 1);
+        const double t0 = double(ts[1 + 2 * i]), t1 = double(ts[2 + 2 * i]);
+        it->second[0] += (t0 - prev) * fv, it->second[1] += (t1 - t0) * fv, it->second[2] += 1;
+        p.gaps += (t0 - prev) * fv, p.busy += (t1 - t0) * fv;
+        prev = t1;
+    }
+    p.tail += (double(ts.back()) - prev) * fv;
+    p.vk += double(ts.back() - ts[0]) * fv;
+    p.in += double(d[1] - d[0]) * fd, p.cut += double(d[2] - d[1]) * fd, p.out += double(d[3] - d[2]) * fd;
+    if (vx_->frequency == d3d_freq_) p.hin += (double(ts[0]) - double(d[1])) * fd, p.hout += (double(d[2]) - double(ts.back())) * fd;
+    ++p.frames;
+}
+
+void D3dGpu::prof_stamp(uint32_t i) {
+    if (prof_ && cl_) cl_->EndQuery(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries + i);
+}
+
+void D3dGpu::prof_write() {
+    Prof& p = *prof_;
+    if (!p.frames) return;
+    FILE* f = _wfopen(std::filesystem::u8path(p.file).c_str(), L"a");
+    if (!f) return;
+    const double n = double(p.frames);
+    fprintf(f, "# OpenSR per dispatch profile (OSR_VK_PROFILE), %s, %llu frames (%llu without the game queue's stamps)\n", p.device.c_str(),
+            (unsigned long long)p.frames, (unsigned long long)p.skipped);
+    fprintf(f, "# us per frame: gap = from the previous dispatch's end (or the frame's start) to this one's start, its barrier\n");
+    fprintf(f, "%-4s %-20s %-10s %9s %9s %7s\n", "#", "dispatch", "grid", "gap", "busy", "frames");
+    for (size_t i = 0; i < p.keys.size(); ++i) {
+        const auto& r = p.rows[p.keys[i]];
+        fprintf(f, "%-4zu %-20s %-10s %9.2f %9.2f %6.0f%%\n", i, p.keys[i].c_str(), p.grid[p.keys[i]].c_str(), r[0] / r[2], r[1] / r[2], 100 * r[2] / n);
+    }
+    fprintf(f, "TOTAL vulkan %.2f us = busy %.2f + gaps %.2f + tail %.2f\n", p.vk / n, p.busy / n, p.gaps / n, p.tail / n);
+    fprintf(f, "TOTAL game queue: start to cut %.2f us (copies in), cut %.2f us (waits for Vulkan), after the cut %.2f us (copy out)\n",
+            p.in / n, p.cut / n, p.out / n);
+    fprintf(f, "TOTAL hand-over %.2f us per frame (the cut minus the Vulkan frame: the two fence waits)", (p.cut - p.vk) / n);
+    if (vx_ && vx_->frequency == d3d_freq_) fprintf(f, ": game queue -> Vulkan %.2f, Vulkan -> game queue %.2f", p.hin / n, p.hout / n);
+    fprintf(f, "\n\n");
+    fclose(f);
+}
+
 D3dGpu::~D3dGpu() {
-    if (q_ && fence_) wait_own();
+    if (q_ && fence_ && !wait_own()) return;   // our queue still holds work: everything it may read stays
+    if (prof_) prof_write();
     if (vx_) {
         std::lock_guard<std::mutex> l(g_slog_m);
         if (g_slog == &log_) g_slog = nullptr;
     }
     vx_.reset();
-    for (auto& g : grave_)
-        if (g.obj) g.obj->Release();
-    grave_.clear();
-    release(ext_fence_);
+    for (auto& g : grave_) g.second->Release();
     release(qrb_), release(qh_), release(fence_), release(own_), release(ca_), release(q_), release(rs_), release(heap_);
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
     release(dev_);
 }
 
-namespace {
-bool is_wine_runtime() {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+// The adapter's PCI vendor from Plug and Play (the display interface whose adapter has this LUID), 0 when unknown: a GPU
+// spoofer that rewrites DXGI's or D3DKMT's ids (AmdSpoofing.asi) does not change the device's instance id
+static uint32_t pnp_vendor(const void* luid) {
+    GUID display = {0x1ca05180, 0xa699, 0x450a, {0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89}};   // GUID_DISPLAY_DEVICE_ARRIVAL
+    ULONG n = 0;
+    if (CM_Get_Device_Interface_List_SizeW(&n, &display, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || n < 2) return 0;
+    std::vector<wchar_t> list(n);
+    if (CM_Get_Device_Interface_ListW(&display, nullptr, list.data(), n, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return 0;
+    for (const wchar_t* i = list.data(); *i; i += wcslen(i) + 1) {
+        D3DKMT_OPENADAPTERFROMDEVICENAME o{i};
+        if (D3DKMTOpenAdapterFromDeviceName(&o) != 0) continue;
+        D3DKMT_CLOSEADAPTER c{o.hAdapter};
+        D3DKMTCloseAdapter(&c);
+        if (memcmp(&o.AdapterLuid, luid, sizeof(LUID))) continue;
+        wchar_t id[512] = {};
+        DEVPROPTYPE t;
+        ULONG size = sizeof id - sizeof(wchar_t);
+        unsigned v = 0;
+        if (CM_Get_Device_Interface_PropertyW(i, &DEVPKEY_Device_InstanceId, &t, reinterpret_cast<PBYTE>(id), &size, 0) != CR_SUCCESS ||
+            swscanf(id, L"PCI\\VEN_%x", &v) != 1)
+            return 0;
+        return v;
+    }
+    return 0;
 }
 
-// Real AMD display adapter identity from the Windows device registry (Wine populates these keys from the host PCI device).
-// Used only as a Wine/Proton fallback when D3DKMT/DXGI fails or reports a non-AMD vendor under GPU spoofing.
-struct RegAmdAdapter {
-    bool ok = false;
-    bool unique_device_id = false;
-    uint32_t device = 0;
-    std::wstring name;
-};
+// What the game's process and the PC are, for the log: a hang or a removed device is judged by these, and a log alone
+// often is all a player sends. The module the device's calls go to is D3D12Core.dll, or the layer that wraps it.
+std::string session_info(ID3D12Device* dev) {
+    const auto base = [](const std::wstring& p) { return osr::u8::text(std::filesystem::path(p).filename()); };
+    wchar_t p[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char b[160];
+    snprintf(b, sizeof b, " %04d-%02d-%02d", t.wYear, t.wMonth, t.wDay);
+    std::string s = base(p) + b;
 
-struct RegKey {
-    HKEY h = nullptr;
-    ~RegKey() { if (h) RegCloseKey(h); }
-    RegKey() = default;
-    RegKey(const RegKey&) = delete;
-    RegKey& operator=(const RegKey&) = delete;
-};
-
-RegAmdAdapter registry_amd_adapter(const void* luid, uint32_t reported_vendor) {
-    RegAmdAdapter out;
-    auto reg_str = [](HKEY k, const wchar_t* name) -> std::wstring {
-        wchar_t buf[256] = {};
-        DWORD sz = sizeof buf;
-        if (RegGetValueW(k, nullptr, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, buf, &sz) != ERROR_SUCCESS)
-            return {};
-        return buf;
-    };
-    auto reg_dword = [](HKEY k, const wchar_t* name, uint32_t& dst) -> bool {
-        DWORD val = 0, sz = sizeof val;
-        if (RegGetValueW(k, nullptr, name, RRF_RT_REG_DWORD, nullptr, &val, &sz) != ERROR_SUCCESS) return false;
-        dst = val;
-        return true;
-    };
-    auto reg_qword = [](HKEY k, const wchar_t* name, uint64_t& dst) -> bool {
-        uint64_t val = 0;
-        DWORD sz = sizeof val;
-        if (RegGetValueW(k, nullptr, name, RRF_RT_REG_QWORD, nullptr, &val, &sz) != ERROR_SUCCESS) return false;
-        dst = val;
-        return true;
-    };
-    auto clean_name = [](std::wstring s) -> std::wstring {
-        if (!s.empty() && s[0] == L'@') {
-            const size_t comma = s.rfind(L',');
-            if (comma != std::wstring::npos) s = s.substr(comma + 1);
-        }
-        return s.empty() ? L"AMD Radeon" : s;
-    };
-    auto lower_copy = [](std::wstring s) {
-        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
-        return s;
-    };
-
-    // Pass 1 (Wine/Proton 10+): exact LUID match in HKLM\SOFTWARE\Microsoft\DirectX\{GUID}.
-    if (luid) {
-        uint64_t target_luid = 0;
-        std::memcpy(&target_luid, luid, sizeof target_luid);
-        RegKey dx;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\DirectX", 0, KEY_READ | KEY_WOW64_64KEY, &dx.h) == ERROR_SUCCESS && dx.h) {
-            for (DWORD idx = 0;; ++idx) {
-                wchar_t sub[128];
-                DWORD n = 128;
-                if (RegEnumKeyExW(dx.h, idx, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-                RegKey k;
-                if (RegOpenKeyExW(dx.h, sub, 0, KEY_READ | KEY_WOW64_64KEY, &k.h) != ERROR_SUCCESS || !k.h) continue;
-                uint64_t entry_luid = 0;
-                if (!reg_qword(k.h, L"AdapterLuid", entry_luid) || entry_luid != target_luid) continue;
-                uint32_t ven = 0, dev = 0;
-                if (!reg_dword(k.h, L"VendorId", ven)) continue;
-                if (ven != 0x1002u) return out;
-                if (reg_dword(k.h, L"DeviceId", dev) && dev != 0) {
-                    out.ok = true;
-                    out.unique_device_id = true;
-                    out.device = dev;
-                    out.name = clean_name(reg_str(k.h, L"Description"));
-                    return out;
-                }
+    IDXGIFactory4* fac = nullptr;
+    IDXGIAdapter3* ad = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
+        LARGE_INTEGER v{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        if (SUCCEEDED(fac->EnumAdapterByLuid(dev->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) {
+            if (SUCCEEDED(ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &v))) {
+                snprintf(b, sizeof b, ", driver %u.%u.%u.%u", HIWORD(v.HighPart), LOWORD(v.HighPart), HIWORD(v.LowPart), LOWORD(v.LowPart));
+                s += b;
             }
+            if (SUCCEEDED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m))) {
+                snprintf(b, sizeof b, ", VRAM %.1f of %.1f GB", double(m.CurrentUsage) / (1u << 30), double(m.Budget) / (1u << 30));
+                s += b;
+            }
+            ad->Release();
         }
+        fac->Release();
     }
+    DWORD tdr = 0, n = sizeof tdr;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"TdrDelay", RRF_RT_REG_DWORD, nullptr, &tdr, &n) ==
+        ERROR_SUCCESS)
+        s += ", TdrDelay " + std::to_string(tdr) + " s";
 
-    // Pass 2 (older Wine prefixes without DirectX\{GUID} match): display-class PCI instances.
-    auto parse_ids = [&](const std::wstring& s, uint32_t& ven, uint32_t& dev) -> bool {
-        const std::wstring low = lower_copy(s);
-        auto grab = [&](const wchar_t* key, uint32_t& dst) -> bool {
-            const size_t p = low.find(key);
-            if (p == std::wstring::npos || p + 8 > low.size()) return false;
-            wchar_t tmp[5] = {};
-            for (int i = 0; i < 4; ++i) {
-                if (!std::iswxdigit(low[p + 4 + i])) return false;
-                tmp[i] = low[p + 4 + i];
-            }
-            dst = uint32_t(std::wcstoul(tmp, nullptr, 16));
-            return dst != 0;
-        };
-        return grab(L"ven_", ven) && grab(L"dev_", dev);
-    };
-    struct DispCand { uint32_t ven = 0, dev = 0; std::wstring name; };
-    std::vector<DispCand> cands;
-    RegKey ep;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\PCI", 0, KEY_READ | KEY_WOW64_64KEY, &ep.h) == ERROR_SUCCESS && ep.h) {
-        for (DWORD idx = 0;; ++idx) {
-            wchar_t sub[256];
-            DWORD n = 256;
-            if (RegEnumKeyExW(ep.h, idx, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-            uint32_t ven = 0, dev = 0;
-            if (!parse_ids(std::wstring(sub, n), ven, dev)) continue;
-            RegKey dk;
-            if (RegOpenKeyExW(ep.h, sub, 0, KEY_READ | KEY_WOW64_64KEY, &dk.h) != ERROR_SUCCESS || !dk.h) continue;
-            for (DWORD iidx = 0;; ++iidx) {
-                wchar_t isub[256];
-                DWORD in = 256;
-                if (RegEnumKeyExW(dk.h, iidx, isub, &in, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-                RegKey ik;
-                if (RegOpenKeyExW(dk.h, isub, 0, KEY_READ | KEY_WOW64_64KEY, &ik.h) != ERROR_SUCCESS || !ik.h) continue;
-                if (lower_copy(reg_str(ik.h, L"ClassGUID")) != L"{4d36e968-e325-11ce-bfc1-08002be10318}") continue;
-                std::wstring desc = reg_str(ik.h, L"DeviceDesc");
-                if (desc.empty()) desc = reg_str(ik.h, L"DriverDesc");
-                bool seen = false;
-                for (DispCand& c : cands) {
-                    if (c.ven == ven && c.dev == dev) {
-                        if (c.name.empty() && !desc.empty()) c.name = desc;
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) cands.push_back({ven, dev, desc});
-            }
-        }
-    }
-    if (reported_vendor != 0 && reported_vendor != 0x1002u) {
-        for (const DispCand& c : cands)
-            if (c.ven == reported_vendor) return out;
-    } else if (reported_vendor == 0) {
-        for (const DispCand& c : cands)
-            if (c.ven != 0x1002u && c.ven != 0x1414u) return out;
-    }
-    std::vector<const DispCand*> amd;
-    for (const DispCand& c : cands)
-        if (c.ven == 0x1002u) amd.push_back(&c);
-    if (amd.empty()) return out;
-    out.ok = true;
-    out.unique_device_id = (amd.size() == 1);
-    out.device = out.unique_device_id ? amd[0]->dev : 0;
-    out.name = out.unique_device_id ? clean_name(amd[0]->name) : L"AMD Radeon";
-    return out;
+    HMODULE h = nullptr;
+    s += ", device of ";
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, **reinterpret_cast<LPCWSTR**>(dev), &h) &&
+        GetModuleFileNameW(h, p, MAX_PATH))
+        s += base(p);
+    else s += "unknown code";
+
+    // ReShade under any file name, by its export; the overlays by name
+    static constexpr const wchar_t* overlays[] = {L"SpecialK64.dll", L"RTSSHooks64.dll", L"GameOverlayRenderer64.dll", L"DiscordHook64.dll",
+                                                  L"graphics-hook64.dll", L"EOSOVH-Win64-Shipping.dll", L"amdihk64.dll"};
+    std::string o;
+    HMODULE mods[1024];
+    DWORD bytes = 0;
+    if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &bytes))
+        for (DWORD i = 0; i < std::min<DWORD>(bytes, sizeof mods) / sizeof(HMODULE); ++i)
+            if (GetProcAddress(mods[i], "ReShadeRegisterAddon") && GetModuleFileNameW(mods[i], p, MAX_PATH)) o += ", ReShade (" + base(p) + ")";
+    for (const wchar_t* w : overlays)
+        if (GetModuleHandleW(w)) o += ", " + base(w);
+    return s + (o.empty() ? ", no known overlay" : o);
 }
-}  // namespace
 
 AdapterInfo adapter_info(const void* luid, const std::wstring& cache_base) {
     AdapterInfo a;
     if (!luid) return a;
     const auto fill = [&](UINT vendor, UINT device, UINT subsys, UINT revision, LONGLONG umd, const char* name) {
         a.ok = true;
-        a.vendor = vendor;
+        const uint32_t real = pnp_vendor(luid);
+        a.vendor = real ? real : vendor;
         a.name = name;
         const std::string key = std::to_string(vendor) + "|" + std::to_string(device) + "|" + std::to_string(subsys) + "|" +
                                 std::to_string(revision) + "|" + std::to_string(umd) + "|patch 1|d3d key";
         if (!cache_base.empty()) a.cache = cache_base + L"\\elf-" + std::filesystem::path(hex(fnv(key.data(), key.size()))).wstring();
     };
-    const bool wine = is_wine_runtime();
-    bool primary_ok = false;
-    UINT p_vendor = 0, p_device = 0, p_subsys = 0, p_rev = 0;
-    LONGLONG p_umd = 0;
-    std::string p_name;
-    if (osr::embed::adapter_ids) {   // the ASI build: D3DKMT bypasses DXGI spoofing
+    if (osr::embed::adapter_ids) {   // the ASI build: DXGI may answer with another vendor
         osr::embed::AdapterIds id;
         if (osr::embed::adapter_ids(luid, id)) {
-            primary_ok = true;
-            p_vendor = id.vendor; p_device = id.device; p_subsys = id.subsys;
-            p_rev = id.revision; p_umd = id.umd; p_name = id.name;
-        }
-    }
-    if (!primary_ok) {
-        IDXGIFactory4* fac = nullptr;
-        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
-            IDXGIAdapter1* ad = nullptr;
-            LUID l;
-            memcpy(&l, luid, sizeof l);
-            if (SUCCEEDED(fac->EnumAdapterByLuid(l, IID_PPV_ARGS(&ad)))) {
-                DXGI_ADAPTER_DESC1 d{};
-                LARGE_INTEGER umd{};
-                if (SUCCEEDED(ad->GetDesc1(&d))) {
-                    const bool umd_ok = SUCCEEDED(ad->CheckInterfaceSupport(kIID_IDXGIDevice, &umd));
-                    if (umd_ok || wine) {
-                        primary_ok = true;
-                        p_vendor = d.VendorId; p_device = d.DeviceId; p_subsys = d.SubSysId;
-                        p_rev = d.Revision; p_umd = umd_ok ? umd.QuadPart : 0; p_name = osr::u8::narrow(d.Description);
-                    }
-                }
-                ad->Release();
-            }
-            fac->Release();
-        }
-    }
-    if (primary_ok && (p_vendor == 0x1002u || !wine)) {
-        fill(p_vendor, p_device, p_subsys, p_rev, p_umd, p_name.c_str());
-        return a;
-    }
-    if (wine) {   // Wine/Proton fallback when D3DKMT/DXGI fails or reports a non-AMD vendor under spoofing
-        if (const RegAmdAdapter reg = registry_amd_adapter(luid, primary_ok ? p_vendor : 0); reg.ok) {
-            fill(0x1002, reg.device, 0, 0, 0, osr::u8::narrow(reg.name).c_str());
-            if (!cache_base.empty()) {
-                if (reg.unique_device_id) {
-                    char key[32];
-                    std::snprintf(key, sizeof key, "vk-%04x", reg.device);
-                    a.cache = cache_base + L"\\" + osr::u8::wide(key);
-                } else {
-                    a.cache = cache_base + L"\\vk-amd";
-                }
-            }
+            fill(id.vendor, id.device, id.subsys, id.revision, id.umd, id.name.c_str());
             return a;
         }
     }
-    if (primary_ok) fill(p_vendor, p_device, p_subsys, p_rev, p_umd, p_name.c_str());
+    IDXGIFactory4* fac = nullptr;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) return a;
+    IDXGIAdapter1* ad = nullptr;
+    LUID l;
+    memcpy(&l, luid, sizeof l);
+    if (SUCCEEDED(fac->EnumAdapterByLuid(l, IID_PPV_ARGS(&ad)))) {
+        DXGI_ADAPTER_DESC1 d{};
+        LARGE_INTEGER umd{};
+        if (SUCCEEDED(ad->GetDesc1(&d)) && SUCCEEDED(ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) {
+            char n[128] = {};
+            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, n, sizeof n - 1, nullptr, nullptr);
+            fill(d.VendorId, d.DeviceId, d.SubSysId, d.Revision, umd.QuadPart, n);
+        }
+        ad->Release();
+    }
+    fac->Release();
     return a;
 }
 
@@ -679,7 +659,8 @@ void store_elf(const std::wstring& cache, const std::string& spv_path, uint32_t 
 uint32_t D3dGpu::compute_units() {
     static std::mutex m;
     static std::map<uint64_t, uint32_t> memo;
-    const LUID l = dev_->GetAdapterLuid();
+    LUID l;
+    memcpy(&l, luid_, sizeof l);
     const uint64_t key = (uint64_t(uint32_t(l.HighPart)) << 32) | l.LowPart;
     std::lock_guard<std::mutex> g(m);
     if (auto it = memo.find(key); it != memo.end()) return it->second;
@@ -707,6 +688,8 @@ bool D3dGpu::init(ID3D12Device* dev, std::unique_ptr<VkCompiler>* compiler, cons
     try {
         dev_ = dev;
         dev_->AddRef();
+        const LUID luid = dev->GetAdapterLuid();
+        memcpy(luid_, &luid, sizeof luid);
         compiler_ = compiler;
         cache_ = cache;
         HMODULE umd = GetModuleHandleA("amdxc64.dll");
@@ -715,9 +698,9 @@ bool D3dGpu::init(ID3D12Device* dev, std::unique_ptr<VkCompiler>* compiler, cons
         HRESULT hr = S_OK;
         // Proton brings an amdxc64.dll of its own without IAmdExtD3DDevice5: that is no AMD driver either
         AmdFactory* f = nullptr;
-        if (create && !getenv("OSR_NO_AMD_EXT") && SUCCEEDED(create(dev_, kIID_AmdFactory, (void**)&f))) {   // OSR_NO_AMD_EXT=1: that path on Windows (tests)
+        if (create && !getenv("OSR_NO_AMD_EXT") && SUCCEEDED(create(dev_, __uuidof(AmdFactory), (void**)&f))) {   // OSR_NO_AMD_EXT=1: that path on Windows (tests)
             AmdDevice5* x = nullptr;
-            hr = f->CreateInterface(dev_, kIID_AmdDevice5, (void**)&x);
+            hr = f->CreateInterface(dev_, __uuidof(AmdDevice5), (void**)&x);
             f->Release();
             if (SUCCEEDED(hr)) ext_ = x;
         }
@@ -751,7 +734,7 @@ bool D3dGpu::init(ID3D12Device* dev, std::unique_ptr<VkCompiler>* compiler, cons
 // bytes a view: the convention of the driver's own descriptor tables, so a shader-visible heap fits (OpenRR
 // D3dDevice::init). Not bound with SetDescriptorHeaps: the game's list keeps its own heaps.
 bool D3dGpu::init_views(std::string& why) {
-    if (vx_) return why = "the Vulkan executor reads copies", false;
+    if (vx_) return vx_->init_views(why);
     if (heap_) return true;
     if (dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) != 32) return why = "the descriptor size is not 32 bytes", false;
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots * kViews, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -769,7 +752,8 @@ bool D3dGpu::init_views(std::string& why) {
     return true;
 }
 
-void D3dGpu::srv(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
+void D3dGpu::srv(ID3D12Resource* r, uint32_t index, uint32_t fmt, uint32_t state) {
+    if (vx_) return vx_->view(r, index, fmt, state);
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     d.Format = DXGI_FORMAT(fmt);
     d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -779,18 +763,20 @@ void D3dGpu::srv(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
 }
 
 void D3dGpu::uav(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
+    if (vx_) return vx_->view(r, index, fmt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.Format = DXGI_FORMAT(fmt);
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     dev_->CreateUnorderedAccessView(r, nullptr, &d, {size_t(heap_cpu_ + (uint64_t(slot_) * kViews + index) * 32)});
 }
 
-void D3dGpu::wait_own() {
-    if (fence_->GetCompletedValue() >= fv_) return;
+bool D3dGpu::wait_own() {
+    if (fence_->GetCompletedValue() >= fv_) return true;
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     fence_->SetEventOnCompletion(fv_, ev);
     WaitForSingleObject(ev, 20000);
     CloseHandle(ev);
+    return fence_->GetCompletedValue() >= fv_;
 }
 
 void D3dGpu::begin_own() {
@@ -799,102 +785,83 @@ void D3dGpu::begin_own() {
         slot_ = kSlots - 1, nquery_ = 0;
         return;
     }
+    begin_list();
+}
+
+void D3dGpu::begin_list() {
+    if (stuck_) throw std::runtime_error("our own D3D12 queue did not finish its last list");
     std::unique_lock<std::mutex> l(own_m_);
     check(ca_->Reset(), "CommandAllocator::Reset");
     check(own_->Reset(ca_, nullptr), "CommandList::Reset");
     bind(own_, kSlots - 1);
-    l.release();   // submit_own unlocks
+    l.release();   // submit_list unlocks
 }
 
-void D3dGpu::submit_own() {
+void D3dGpu::submit_own(const char* what) {
     if (vx_) return vx_->submit_own();
+    submit_list(what);
+}
+
+void D3dGpu::submit_list(const char* what) {
     unbind();
+    const ULONGLONG t0 = GetTickCount64();
     HRESULT hr = own_->Close();
     if (SUCCEEDED(hr)) {
         ID3D12CommandList* l = own_;
         q_->ExecuteCommandLists(1, &l);
         hr = q_->Signal(fence_, ++fv_);
-        if (SUCCEEDED(hr)) wait_own();
+        if (SUCCEEDED(hr)) stuck_ = !wait_own();
     }
     own_m_.unlock();
     check(hr, "own list");
-    check(dev_->GetDeviceRemovedReason(), "the D3D12 device was removed");
-}
-
-void D3dGpu::set_retirement_fence(ID3D12Fence* fence, uint64_t submitted_val) {
-    if (ext_fence_ != fence) {
-        if (ext_fence_) ext_fence_->Release();
-        ext_fence_ = fence;
-        if (ext_fence_) ext_fence_->AddRef();
+    if (hr = dev_->GetDeviceRemovedReason(); FAILED(hr)) {
+        char b[160];
+        snprintf(b, sizeof b, "the D3D12 device was removed (0x%08lx) while %s of ours ran, %.1f s after its submit", (unsigned long)hr, what,
+                 double(GetTickCount64() - t0) / 1000);
+        throw std::runtime_error(b);
     }
-    if (submitted_val > ext_fv_) ext_fv_ = submitted_val;
-    reap_retired();
-}
-
-void D3dGpu::reap_retired() {
-    if (grave_.empty()) return;
-    const bool removed = dev_ && dev_->GetDeviceRemovedReason() != S_OK;
-    const uint64_t own_done = fence_ ? fence_->GetCompletedValue() : ~0ull;
-    const uint64_t ext_done = ext_fence_ ? ext_fence_->GetCompletedValue() : 0;
-    std::erase_if(grave_, [&](GraveItem& g) {
-        if (!g.obj) return true;
-        const bool own_ok = removed || g.own_fv == 0 || own_done >= g.own_fv;
-        const bool ext_ok = removed || !g.needs_ext || (ext_fence_ && ext_done >= g.ext_fv);
-        if (own_ok && ext_ok) {
-            g.obj->Release();
-            g.obj = nullptr;
-            return true;
-        }
-        return false;
-    });
+    // the allocator and whatever the list reads are still the GPU's: no Reset, no Release from here on
+    if (stuck_) throw std::runtime_error(std::string("our own D3D12 queue did not finish ") + what + " in 20 s");
 }
 
 void D3dGpu::bury(IUnknown* u) {
-    if (!u) return;
-    GraveItem g{};
-    g.own_fv = fv_;
-    // When an external submission fence is attached, bind deferred release to actual fence retirement
-    // (next submitted value > ext_fv_ if currently recording on external list, or ext_fv_ otherwise).
-    if (ext_fence_) {
-        g.needs_ext = true;
-        g.ext_fv = (cl_ && cl_ != own_) ? (ext_fv_ + 1) : ext_fv_;
-    } else if (cl_ && cl_ != own_) {
-        // Standalone host without attached external fence: hold until context Destroy (host guarantees idle).
-        g.needs_ext = true;
-        g.ext_fv = ~0ull;
-    }
-    g.obj = u;
-    grave_.push_back(g);
-    reap_retired();
+    if (u) grave_.push_back({binds_ + kSlots + 2, u});
 }
 
 void D3dGpu::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
-    reap_retired();
+    ++binds_;
+    std::erase_if(grave_, [&](auto& g) { return g.first <= binds_ && (g.second->Release(), true); });
     cl_ = cl;
     slot_ = slot % kSlots;
     nquery_ = 0;
-    if (vx_) return vx_->begin(slot_);
+    handed_ = false;
+    if (vx_) {
+        vx_->begin(slot_);
+        if (prof_) prof_take(), prof_stamp(0);
+        return;
+    }
     desc_lo_ = heap_ ? uint32_t(heap_gpu_ + uint64_t(slot_) * kViews * 32) : 0;
     bound_ = nullptr;
     dirty_ = false;
-    ntracked_ = 0;
     cl_->SetComputeRootSignature(rs_);
 }
 
-void D3dGpu::unbind() {
-    if (cl_ && !vx_) {
-        // Same-queue / same-command-list cross-frame hazard guard: ensure all pending tracked UAV reads/writes
-        // (e.g. ohr/dsh/ih/mvd/hid/expo2/output) complete before a subsequent frame or caller uses them.
-        if (dirty_ || ntracked_ > 0) barrier();
-        if (nquery_) cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, nquery_, qrb_, uint64_t(slot_) * kSlotQueries * 8);
-    }
-    cl_ = nullptr;
-    bound_ = nullptr;
-    dirty_ = false;
-    ntracked_ = 0;
+void D3dGpu::bind_host(void* cmd, uint32_t slot) {
+    ++binds_;
+    slot_ = slot % kSlots;
+    nquery_ = 0;
+    vx_->begin_host(cmd, slot_);
 }
 
-bool D3dGpu::read_stamps(uint32_t slot, std::span<uint64_t> ts) {
+void D3dGpu::unbind() {
+    if (host_ && vx_) vx_->end_host();
+    if (prof_ && cl_) prof_stamp(3), cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, 4, qrb_, uint64_t(slot_) * kSlotQueries * 8);
+    if (cl_ && nquery_ && !vx_) cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, nquery_, qrb_, uint64_t(slot_) * kSlotQueries * 8);
+    cl_ = nullptr;
+    bound_ = nullptr;
+}
+
+bool D3dGpu::read_stamps(uint32_t slot, std::vector<uint64_t>& ts) {
     const size_t n = ts.size();
     if (!n || n > kSlotQueries) return false;
     slot %= kSlots;
@@ -956,122 +923,26 @@ void D3dGpu::destroy(Buffer& b) {
     b = Buffer{};
 }
 
-Tex2D D3dGpu::create_tex2d(uint32_t w, uint32_t h, uint32_t dxgi_format) {
-    Tex2D t{};
-    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    rd.Width = w;
-    rd.Height = h;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels = 1;
-    rd.Format = DXGI_FORMAT(dxgi_format);
-    rd.SampleDesc = {1, 0};
-    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    ID3D12Resource* r = nullptr;
-    check(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)),
-          "CreateCommittedResource(Tex2D)");
-    t.res = r;
-    t.w = w;
-    t.h = h;
-    t.fmt = dxgi_format;
-    t.state = D3D12_RESOURCE_STATE_COMMON;
-    return t;
-}
-
-void D3dGpu::destroy(Tex2D& t) {
-    bury(static_cast<ID3D12Resource*>(t.res));
-    t = Tex2D{};
-}
-
-void D3dGpu::transition_batch(Tex2D* const* texs, const uint32_t* want_states, uint32_t count) {
-    if (!cl_ || !count) return;
-    if (dirty_) barrier();
-    D3D12_RESOURCE_BARRIER bars[16];
-    uint32_t nbars = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        Tex2D* t = texs[i];
-        if (!t || !t->res || t->state == want_states[i]) continue;
-        auto* r = static_cast<ID3D12Resource*>(t->res);
-        // Clear pending read/write bits from AccessTracker: the TRANSITION barrier already synchronizes this resource.
-        for (uint32_t j = 0; j < ntracked_; ++j) {
-            if (tracked_[j].res == r) {
-                tracked_[j] = tracked_[--ntracked_];
-                break;
-            }
-        }
-        if (nbars >= 16) {
-            cl_->ResourceBarrier(nbars, bars);
-            nbars = 0;
-        }
-        bars[nbars++] = transition(r, D3D12_RESOURCE_STATES(t->state), D3D12_RESOURCE_STATES(want_states[i]));
-        t->state = want_states[i];
-    }
-    if (nbars > 0) cl_->ResourceBarrier(nbars, bars);
-}
-
 void D3dGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t off) {
-    upload_batch({UploadItem{b, src, size, off}});
-}
-
-void D3dGpu::upload_batch(const std::vector<UploadItem>& items) {
-    if (vx_) {
-        for (const auto& item : items)
-            if (item.size && item.dst.res && item.src) vx_->upload(item.dst, item.src, item.size, item.dst_off);
-        return;
-    }
-    uint64_t total = 0;
-    std::vector<uint64_t> offsets;
-    offsets.reserve(items.size());
-    std::vector<ID3D12Resource*> uniq;
-    uniq.reserve(items.size());
-    for (const auto& it : items) {
-        if (!it.size || !it.dst.res || !it.src) {
-            offsets.push_back(0);
-            continue;
-        }
-        const uint64_t aligned = (total + 255ull) & ~255ull;
-        offsets.push_back(aligned);
-        total = aligned + it.size;
-        auto* r = static_cast<ID3D12Resource*>(it.dst.res);
-        if (std::find(uniq.begin(), uniq.end(), r) == uniq.end()) uniq.push_back(r);
-    }
-    if (total == 0 || uniq.empty()) return;
-
-    ID3D12Resource* up = buffer(dev_, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
-    uint8_t* p = nullptr;
-    HRESULT mhr = up->Map(0, nullptr, reinterpret_cast<void**>(&p));
-    if (FAILED(mhr) || !p) {
-        up->Release();
-        check(FAILED(mhr) ? mhr : E_FAIL, "Map (upload_batch)");
-    }
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (!items[i].size || !items[i].dst.res || !items[i].src) continue;
-        memcpy(p + offsets[i], items[i].src, size_t(items[i].size));
-    }
+    if (vx_) return vx_->upload(b, src, size, off);
+    ID3D12Resource* up = buffer(dev_, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+    void* p = nullptr;
+    up->Map(0, nullptr, &p);
+    memcpy(p, src, size_t(size));
     up->Unmap(0, nullptr);
-
-    std::vector<D3D12_RESOURCE_BARRIER> bars;
-    bars.reserve(uniq.size());
-    for (ID3D12Resource* r : uniq) bars.push_back(transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
-
     try {
         begin_own();
-        own_->ResourceBarrier(UINT(bars.size()), bars.data());
-        for (size_t i = 0; i < items.size(); ++i) {
-            if (!items[i].size || !items[i].dst.res || !items[i].src) continue;
-            auto* r = static_cast<ID3D12Resource*>(items[i].dst.res);
-            own_->CopyBufferRegion(r, items[i].dst_off, up, offsets[i], items[i].size);
-        }
-        for (auto& b : bars) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        own_->ResourceBarrier(UINT(bars.size()), bars.data());
-        submit_own();
+        auto* r = static_cast<ID3D12Resource*>(b.res);
+        D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        own_->ResourceBarrier(1, &t);
+        own_->CopyBufferRegion(r, off, up, 0, size);
+        std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        own_->ResourceBarrier(1, &t);
+        submit_own("an upload");
     } catch (...) {
-        up->Release();
+        if (!stuck_) up->Release();
         throw;
     }
-    ++upload_submits_;
     up->Release();
 }
 
@@ -1086,9 +957,9 @@ void D3dGpu::download(const Buffer& b, void* dst, uint64_t size, uint64_t off) {
         own_->CopyBufferRegion(rb, 0, r, off, size);
         std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
         own_->ResourceBarrier(1, &t);
-        submit_own();
+        submit_own("a readback");
     } catch (...) {
-        rb->Release();
+        if (!stuck_) rb->Release();
         throw;
     }
     void* p = nullptr;
@@ -1102,12 +973,13 @@ void D3dGpu::copy_texture_to_buffer(ID3D12Resource* tex, uint32_t state, const B
                                     uint32_t h, uint32_t x0, uint32_t y0) {
     auto* d = vx_ ? VkExec::d3d(dst) : static_cast<ID3D12Resource*>(dst.res);
     if (!d) throw std::runtime_error("texture copy into a buffer the list cannot reach");
-    flush_tracked_resource(d);
+    if (dirty_) barrier();
     D3D12_RESOURCE_BARRIER bar[2] = {transition(d, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
                                      transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_SOURCE)};
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
     cl_->ResourceBarrier(nb, bar);
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
+    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     dev_->GetCopyableFootprints(&rd, 0, 1, off, &fp, nullptr, nullptr, nullptr);
     fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
@@ -1125,12 +997,13 @@ void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, ID3D12Res
                                     uint32_t x0, uint32_t y0) {
     auto* s = vx_ ? VkExec::d3d(src) : static_cast<ID3D12Resource*>(src.res);
     if (!s) throw std::runtime_error("texture copy from a buffer the list cannot reach");
-    flush_tracked_resource(s);
+    if (dirty_) barrier();
     D3D12_RESOURCE_BARRIER bar[2] = {transition(s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                      transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_DEST)};
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2;
     cl_->ResourceBarrier(nb, bar);
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
+    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     dev_->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
     fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
@@ -1150,8 +1023,7 @@ VkCompiler& D3dGpu::compiler() {
     if (!*compiler_) {   // the first missing ELF: a Vulkan device on the same adapter, only to compile
         auto c = std::make_unique<VkCompiler>();
         std::string e;
-        const LUID luid = dev_->GetAdapterLuid();
-        if (!c->init(reinterpret_cast<const uint8_t*>(&luid), e)) throw std::runtime_error("Vulkan compiler: " + e);
+        if (!c->init(luid_, e)) throw std::runtime_error("Vulkan compiler: " + e);
         *compiler_ = std::move(c);
     }
     return **compiler_;
@@ -1171,53 +1043,53 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgro
 }
 
 // The desc path of elf_pso is not documented as such: osr_pack made that way converts 8 x 8 known texels (f16 0 / 1 ->
-// RGBA8) on our own list and the bytes are read back. Empty when they are right, else why not.
-std::string D3dGpu::rs_check(const std::string& pack_spv) {
+// RGBA8) on our own list and the bytes are read back. Empty when they are right, else why not. rs null: the plain ELF
+// call, the fallback, checked the same way. Only a PSO the driver refuses is an answer; a list that does not finish or
+// a removed device is thrown (the readback was never written, and nothing more of ours should run).
+std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* rs) {
     if (cl_) return "first kernel loaded while recording";
     Kernel k;
     k.pad = std::filesystem::exists(std::filesystem::path(pack_spv).parent_path() / "rdna2.txt");
-    Buffer src, dst;
-    std::string why;
     try {
         const std::vector<uint8_t> e = patch_elf(elf_of(pack_spv, 32));
         AmdElfInfo info;
         elf_threads(e, info.threads);
         info.elf = e.data(), info.size = e.size();
         ID3D12PipelineState* p = nullptr;
-        check(elf_pso(ext_, rs_, info, &p), "CreateComputePipelineState (ELF)");
+        check(elf_pso(ext_, rs, info, &p), "CreateComputePipelineState (ELF)");
         k.pso = p;
-        uint16_t px[64][4];
-        uint32_t want[64], got[64] = {};
-        for (uint32_t i = 0; i < 64; ++i) {
-            for (uint32_t c = 0; c < 4; ++c) px[i][c] = c == 3 || (i >> c & 1) ? 0x3c00 : 0;
-            want[i] = 0xff000000u | (i & 1 ? 0xffu : 0) | (i & 2 ? 0xff00u : 0) | (i & 4 ? 0xff0000u : 0);
-        }
-        src = create(sizeof px), dst = create(sizeof want);
-        const uint32_t saved_submits = upload_submits_;
-        upload(src, px, sizeof px);
-        upload_submits_ = saved_submits;
-        const struct { uint64_t src, dst; uint32_t pitch; int32_t w, h, spitch, fmt; } pc{src.addr, dst.addr, 32, 8, 8, 8, 1};
-        begin_own();
-        dispatch(k, &pc, sizeof pc, 1);
-        submit_own();
-        download(dst, got, sizeof got);
-        if (memcmp(got, want, sizeof want)) why = "check: wrong output";
     } catch (const std::exception& x) {
-        why = std::string("check: ") + x.what();
+        return std::string("check: ") + x.what();
     }
-    if (k.pso) destroy(k);
-    if (src.res) destroy(src);
-    if (dst.res) destroy(dst);
-    return why;
+    uint16_t px[64][4];
+    uint32_t want[64], got[64] = {};
+    for (uint32_t i = 0; i < 64; ++i) {
+        for (uint32_t c = 0; c < 4; ++c) px[i][c] = c == 3 || (i >> c & 1) ? 0x3c00 : 0;
+        want[i] = 0xff000000u | (i & 1 ? 0xffu : 0) | (i & 2 ? 0xff00u : 0) | (i & 4 ? 0xff0000u : 0);
+    }
+    Buffer src = create(sizeof px), dst = create(sizeof want);
+    upload(src, px, sizeof px);
+    const struct { uint64_t src, dst; uint32_t pitch; int32_t w, h, spitch, fmt; } pc{src.addr, dst.addr, 32, 8, 8, 8, 1};
+    begin_own();
+    dispatch(k, &pc, sizeof pc, 1);
+    submit_own("the pipeline check's dispatch");
+    download(dst, got, sizeof got);
+    destroy(k), destroy(src), destroy(dst);
+    return memcmp(got, want, sizeof want) ? "check: wrong output" : "";
 }
 
 Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
     const std::filesystem::path sp = osr::u8::path(spv_path);
     if (vx_) return vx_->load(spv_path, subgroup, std::filesystem::exists(sp.parent_path() / "rdna2.txt"));
     std::string note;
+    if (!rs_fail_.empty()) throw std::runtime_error(rs_fail_);   // the views' check catches it, the next kernel must not go on without one
     if (rs_pso_ < 0) {   // the first kernel of the device decides for all (OSR_ELF_ONLY: the plain ELF call, tests and A/B)
         rs_pso_ = 0;
-        const std::string why = env_flag_on("OSR_ELF_ONLY") ? "OSR_ELF_ONLY" : rs_check(osr::u8::text(sp.parent_path() / L"osr_pack.spv"));
+        const std::string pack = osr::u8::text(sp.parent_path() / L"osr_pack.spv");
+        const std::string why = getenv("OSR_ELF_ONLY") ? "OSR_ELF_ONLY" : rs_check(pack, rs_);
+        if (why == "check: wrong output")   // the fallback is checked too: no ELF path that works, no OpenSR
+            if (const std::string plain = rs_check(pack, nullptr); !plain.empty())
+                throw std::runtime_error(rs_fail_ = "pipeline checks failed (root signature: " + why + "; plain ELF: " + plain + ")");
         rs_pso_ = why.empty();
         if (!why.empty()) note = "PSOs without root signature (" + why + ")";
     }
@@ -1287,28 +1159,10 @@ void D3dGpu::destroy(Kernel& k) {
     k = Kernel{};
 }
 
-void D3dGpu::flush_tracked_resource(ID3D12Resource* res) {
-    if (dirty_) {
-        barrier();
-        return;
-    }
-    if (!cl_ || !res || ntracked_ == 0) return;
-    for (uint32_t i = 0; i < ntracked_; ++i) {
-        if (tracked_[i].res == res) {
-            D3D12_RESOURCE_BARRIER u{};
-            u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            u.UAV.pResource = res;
-            cl_->ResourceBarrier(1, &u);
-            tracked_[i] = tracked_[--ntracked_];
-            return;
-        }
-    }
-}
-
 void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (vx_) return vx_->dispatch(k, push, push_size, gx, gy, gz);
     if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
-    if (dirty_ || ntracked_ > 0) barrier();   // every legacy dispatch sees all previous ones
+    if (dirty_) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
     if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
     uint32_t rc[kRootDwords];
     root_constants(push, push_size, rc, k.aco, k.pad);
@@ -1318,72 +1172,6 @@ void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uin
     dirty_ = true;
 }
 
-void D3dGpu::dispatch_tracked(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz,
-                              ID3D12Resource* const* reads, uint32_t nreads, ID3D12Resource* const* writes, uint32_t nwrites) {
-    if (vx_) return vx_->dispatch(k, push, push_size, gx, gy, gz);
-    if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
-    if (dirty_) barrier();
-
-    // Detect RAW (read after pending write) and WAR/WAW (write after pending read or write).
-    D3D12_RESOURCE_BARRIER bars[kTrackerCap];
-    uint32_t nbars = 0;
-    auto check_flush = [&](ID3D12Resource* r, uint8_t conflict_mask) {
-        if (!r) return;
-        for (uint32_t i = 0; i < ntracked_; ++i) {
-            if (tracked_[i].res == r) {
-                if (tracked_[i].flags & conflict_mask) {
-                    D3D12_RESOURCE_BARRIER& b = bars[nbars++];
-                    b = {};
-                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    b.UAV.pResource = r;
-                    tracked_[i].flags = 0;   // deduplicate & clear both read/write pending bits
-                }
-                return;
-            }
-        }
-    };
-    for (uint32_t i = 0; i < nreads; ++i) check_flush(reads[i], kPendingWrite);
-    for (uint32_t i = 0; i < nwrites; ++i) check_flush(writes[i], kPendingRead | kPendingWrite);
-
-    if (nbars > 0) {
-        uint32_t dst = 0;
-        for (uint32_t i = 0; i < ntracked_; ++i) {
-            if (tracked_[i].flags != 0) tracked_[dst++] = tracked_[i];
-        }
-        ntracked_ = dst;
-        cl_->ResourceBarrier(nbars, bars);
-    }
-
-    // Record reads & writes into inline tracker; conservative global UAV(nullptr) fallback if capacity would overflow.
-    auto try_record = [&](ID3D12Resource* r, uint8_t bit) -> bool {
-        if (!r) return true;
-        for (uint32_t i = 0; i < ntracked_; ++i) {
-            if (tracked_[i].res == r) {
-                tracked_[i].flags |= bit;
-                return true;
-            }
-        }
-        if (ntracked_ >= kTrackerCap) return false;
-        tracked_[ntracked_++] = TrackedRes{r, bit};
-        return true;
-    };
-    bool ok = true;
-    for (uint32_t i = 0; i < nreads && ok; ++i) ok = try_record(reads[i], kPendingRead);
-    for (uint32_t i = 0; i < nwrites && ok; ++i) ok = try_record(writes[i], kPendingWrite);
-    if (!ok) {
-        barrier();   // conservative UAV(nullptr) + clear table
-        for (uint32_t i = 0; i < nreads; ++i) try_record(reads[i], kPendingRead);
-        for (uint32_t i = 0; i < nwrites; ++i) try_record(writes[i], kPendingWrite);
-    }
-
-    if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
-    uint32_t rc[kRootDwords];
-    root_constants(push, push_size, rc, k.aco, k.pad);
-    if (k.views) rc[61] = desc_lo_;
-    cl_->SetComputeRoot32BitConstants(0, kRootDwords, rc, 0);
-    if (gx && gy && gz) cl_->Dispatch(gx, gy, gz);
-}
-
 void D3dGpu::barrier() {
     if (vx_) return vx_->barrier();
     if (!cl_) return;
@@ -1391,10 +1179,14 @@ void D3dGpu::barrier() {
     u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     cl_->ResourceBarrier(1, &u);
     dirty_ = false;
-    ntracked_ = 0;
+}
+
+void D3dGpu::independent() {
+    if (vx_) vx_->independent();
 }
 
 void D3dGpu::stamp() {
+    if (vx_ && vx_->vkd3d && cl_ && (!nquery_ || handed_)) return vx_->stamp_list(cl_, slot_ * kSlotQueries + nquery_, !nquery_), void(++nquery_);
     if (vx_) {
         if (nquery_ < kSlotQueries && vx_->stamp(slot_ * kSlotQueries + nquery_)) ++nquery_;
         return;
@@ -1402,10 +1194,13 @@ void D3dGpu::stamp() {
     if (cl_ && nquery_ < kSlotQueries) cl_->EndQuery(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries + nquery_++);
 }
 
-void D3dGpu::handover() {
+void D3dGpu::handover(bool reset) {
     if (!vx_) return;
-    stamp();   // the frame's last timestamp: the output copy after it is the game's queue's
-    vx_->handover(cl_);
+    if (!vx_->vkd3d) stamp();   // the frame's last timestamp: the output copy after it is the game's queue's
+    prof_stamp(1);
+    vx_->handover(cl_, reset);
+    handed_ = true;
+    prof_stamp(2);   // into the continuation
 }
 
 bool D3dGpu::init_vk(const std::string& pack_spv, std::function<void(const char*)> log, std::string& err) {
@@ -1422,7 +1217,12 @@ bool D3dGpu::init_vk(const std::string& pack_spv, std::function<void(const char*
     say(b);
     if (!x->note.empty()) say(("Vulkan executor: " + x->note).c_str());
     vx_ = std::move(x);
+    d3d_freq_ = ts_freq_;
     ts_freq_ = vx_->frequency;
+    if (vx_->profile) {
+        prof_ = std::make_shared<Prof>();
+        prof_->file = getenv("OSR_VK_PROFILE"), prof_->device = vx_->name;
+    }
     {
         std::lock_guard<std::mutex> l(g_slog_m);
         g_slog = &log_;
@@ -1553,6 +1353,26 @@ std::string D3dGpu::vk_check(const std::string& pack_spv, bool cut) {
     }
     const char* path = vx_ && vx_->vkd3d ? " (vkd3d-proton interop)" : "";
     return why.empty() ? why : std::string(cut ? "D3D12 -> Vulkan -> D3D12 check" : "Vulkan check") + path + ": " + why;
+}
+
+bool D3dGpu::init_host(const OsrVkDevice& vd, const uint8_t luid[8], std::unique_ptr<VkCompiler>* compiler, const std::wstring& cache,
+                       const std::string& pack_spv, std::function<void(const char*)> log, std::string& err) {
+    host_ = true;
+    memcpy(luid_, luid, sizeof luid_);
+    compiler_ = compiler;
+    cache_ = cache;
+    log_ = std::move(log);
+    auto x = std::make_unique<VkExec>();
+    if (!x->init_host(vd, cache, err)) return false;
+    char b[512];
+    snprintf(b, sizeof b, "Vulkan host: %s, driver %s, the game's device%s%s", x->name.c_str(), x->driver_info.c_str(), x->coopmat ? ", matrices" : "",
+             x->fp8 ? ", FP8" : "");
+    if (log_) log_(b);
+    vx_ = std::move(x);
+    ts_freq_ = vx_->frequency;
+    err = vk_check(pack_spv, false);   // the features and the buffer addresses arrived: osr_pack on known texels, our queue
+    if (!err.empty()) vx_.reset();
+    return err.empty();
 }
 
 }  // namespace osr

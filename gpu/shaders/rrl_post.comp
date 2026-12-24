@@ -9,8 +9,8 @@
 // Grid (ceil(Wi / 16), ceil(Hi / 32)). Reads RrlFrame: render, internal, jitter, reset, gate, color, expo_cur,
 // expo_prev, aniso, ajab, mvec, mvd_cur, mve, mvn, ih_prev. Writes ih_cur, ohr, dsh.
 // Numerics: no longer bit for bit with the RTX 50 (lm-fast round): f16 splat with f16 exp2 weights, native log2 / exp2
-// / rcp, the history Catmull-Rom straight on 12 texels (RRL_CR_DIRECT, filter-off variants); the f32 setup keeps
-// the PTX order where it was written that way. The InternalHistory store stays toward zero (drifts from the RTX without).
+// / rcp, the history Catmull-Rom straight on 12 texels (RRL_CR_DIRECT, filter-off variants; L: its taps as f16, RRL_CR_T16);
+// the f32 setup keeps the PTX order where it was written that way. The InternalHistory store stays toward zero (drifts from the RTX without).
 // RRL_LDR (rrlite_post_*_ldr*): no exposure and no enc / dec: the splat takes the clamped colour, the history is the
 // Catmull-Rom value as stored, InternalHistory = out1, OutputHistRes = out2 (no / 2.45), DownsampledHistory = the mean.
 #version 460
@@ -170,6 +170,12 @@ vec3 color_at(ivec2 p) {            // raw render colour (point, clamped)
 #define RRL_CR_DIRECT 1
 #endif
 #endif
+// L, filter-off variants: the Catmull-Rom's five taps rounded to f16 (catmull_fast). Without it the output has less
+// gradient energy than the RTX's from frame 8 on (city Quality 0.9973 of it, with it 1.0002; pan 0.9988 -> 1.0001); the
+// PSNR against the RTX does not move (the network's sensitivity sets it); +0.004 to +0.010 ms at 1080p Quality on an RX 9070 XT
+#ifndef RRL_CR_T16
+#define RRL_CR_T16 (TAPS == 4)
+#endif
 #ifndef RRL_SPLAT_LOOP
 #define RRL_SPLAT_LOOP 1
 #endif
@@ -205,6 +211,18 @@ vec3 catmull_fast(float px, float py) {
     const int yl = clamp(k.y - 1, 0, I.y - 1) * I.x, y0 = clamp(k.y, 0, I.y - 1) * I.x, y1 = clamp(k.y + 1, 0, I.y - 1) * I.x,
               yr = clamp(k.y + 2, 0, I.y - 1) * I.x;
 #endif
+#if RRL_CR_T16
+    // the five bilinear taps of the RTX as values (centre: 4 texels at w1 / (w0 + w1) on both axes; sides: 2 texels on
+    // the centre's other axis), each rounded to f16 as its sampler returns them, then the tap weights
+    const vec2 wm = w0 + w1, g = w1 / wm, h = 1.0 - g;
+    const vec3 T0 = vec3(f16vec3(fma(ih3(y1 + xl), vec3(g.y), ih3(y0 + xl) * h.y)));
+    const vec3 T4 = vec3(f16vec3(fma(ih3(y1 + xr), vec3(g.y), ih3(y0 + xr) * h.y)));
+    const vec3 T1 = vec3(f16vec3(fma(ih3(yl + x1), vec3(g.x), ih3(yl + x0) * h.x)));
+    const vec3 T3 = vec3(f16vec3(fma(ih3(yr + x1), vec3(g.x), ih3(yr + x0) * h.x)));
+    const vec3 T2 = vec3(f16vec3(fma(fma(ih3(y1 + x1), vec3(g.x), ih3(y1 + x0) * h.x), vec3(g.y), fma(ih3(y0 + x1), vec3(g.x), ih3(y0 + x0) * h.x) * h.y)));
+    const float s0 = wl.x * wm.y, s1 = wl.y * wm.x, s2 = wm.x * wm.y, s3 = wr.y * wm.x, s4 = wr.x * wm.y;
+    return fma(T4, vec3(s4), fma(T3, vec3(s3), fma(T2, vec3(s2), fma(T1, vec3(s1), T0 * s0)))) * (1.0 / (s0 + s1 + s2 + s3 + s4));
+#else
     const float sx = wl.x + w0.x + w1.x + wr.x, sy = wl.y + w0.y + w1.y + wr.y;
     const float inv = 1.0 / (sx * sy - (wl.x + wr.x) * (wl.y + wr.y));
     // f32 sums (f16 ones lose ~0.5 dB on the M pan: the rounding piles up over the resampled history)
@@ -225,6 +243,7 @@ vec3 catmull_fast(float px, float py) {
           ih3(y1 + xr) * (wr.x * inv)) * w1.y;
 #endif
     return r;
+#endif
 }
 #endif
 

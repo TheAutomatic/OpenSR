@@ -6,19 +6,21 @@
 // Under Proton the D3D12 device is vkd3d-proton's: its Vulkan device, queue and buffers come through its interop
 // interface and a frame's commands are recorded into the game's own command buffer at the hand-over, no cut and no
 // shared handles (the approach of TheAutomatic's OpenRR-ASI Linux port, OpenRR d23944a).
+// A Vulkan game (host backend, docs/FASE9-VULKAN.md): its own device, made through vk_host::prepare, and its command
+// buffer, recorded into directly; the inputs and the output are copied between its images and our buffers.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
 #define VK_USE_PLATFORM_WIN32_KHR
-#ifdef OPENSR_VK_LAZY
-extern "C" void osr_vk_load(void);
-#endif
 #include <vulkan/vulkan.h>
 
 #include "gpu.hpp"
+#include "opensr_api.h"
 #include "path_u8.hpp"
 #include "split.hpp"
+#include "vk_host.hpp"
+#include "vk_instance.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -26,15 +28,22 @@ extern "C" void osr_vk_load(void);
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace osr {
 
-// External linkage is required so GCC 16+ does not devirtualize calls on an
-// anonymous-namespace pure virtual interface to __cxa_pure_virtual.
+namespace {
+
+struct VkBuf {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    ID3D12Resource* d3d = nullptr;   // shared buffers: the D3D12 resource the memory is
+    uint64_t off = 0;                // vkd3d-proton: the resource's place in its VkBuffer (not ours to destroy)
+};
+
 // vkd3d-proton's interop interfaces (include/vkd3d_device_vkd3d_ext.idl, LGPL-2.1-or-later, the vkd3d-proton authors)
-constexpr GUID kIIDInteropDevice = {0x39da4e09, 0xbd1c, 0x4198, {0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd}};
-constexpr GUID kIIDInteropDevice1 = {0x902d8115, 0x59eb, 0x4406, {0x95, 0x18, 0xfe, 0x00, 0xf9, 0x91, 0xee, 0x65}};
-struct ID3D12DXVKInteropDevice : public IUnknown {
+MIDL_INTERFACE("39da4e09-bd1c-4198-9fae-86bbe3be41fd")
+ID3D12DXVKInteropDevice : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetDXGIAdapter(REFIID iid, void** object) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetInstanceExtensions(UINT* count, const char** extensions) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetDeviceExtensions(UINT* count, const char** extensions) = 0;
@@ -46,7 +55,8 @@ struct ID3D12DXVKInteropDevice : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE LockCommandQueue(ID3D12CommandQueue* queue) = 0;
     virtual HRESULT STDMETHODCALLTYPE UnlockCommandQueue(ID3D12CommandQueue* queue) = 0;
 };
-struct ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
+MIDL_INTERFACE("902d8115-59eb-4406-9518-fe00f991ee65")
+ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
     virtual HRESULT STDMETHODCALLTYPE GetVulkanResourceInfo1(ID3D12Resource* resource, UINT64* handle, UINT64* offset, VkFormat* format) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandQueue(const D3D12_COMMAND_QUEUE_DESC* desc, UINT32 family, ID3D12CommandQueue** queue) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandAllocator(D3D12_COMMAND_LIST_TYPE type, UINT32 family, ID3D12CommandAllocator** allocator) = 0;
@@ -54,14 +64,19 @@ struct ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
     virtual HRESULT STDMETHODCALLTYPE EndVkCommandBufferInterop(ID3D12CommandList* list) = 0;
 };
 
-namespace {
-
-struct VkBuf {
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    ID3D12Resource* d3d = nullptr;   // shared buffers: the D3D12 resource the memory is
-    uint64_t off = 0;                // vkd3d-proton: the resource's place in its VkBuffer (not ours to destroy)
-};
+// the Vulkan format of a view format of runtime.cpp view_format
+VkFormat vk_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case DXGI_FORMAT_R11G11B10_FLOAT: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return VK_FORMAT_R32_SFLOAT;
+    case DXGI_FORMAT_R16_FLOAT: return VK_FORMAT_R16_SFLOAT;
+    case DXGI_FORMAT_R16G16_FLOAT: return VK_FORMAT_R16G16_SFLOAT;
+    case DXGI_FORMAT_R32G32_FLOAT: return VK_FORMAT_R32G32_SFLOAT;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
 
 // everything before in the queue's order done and visible to everything after
 void full_barrier(VkCommandBuffer c) {
@@ -87,6 +102,7 @@ void hcheck(HRESULT hr, const char* what) {
 
 constexpr uint64_t kWaitNs = 20'000'000'000ull;
 constexpr uint32_t kSlots = D3dGpu::kSlots, kQueries = D3dGpu::kSlotQueries;
+constexpr uint32_t kProfQueries = 256;   // OSR_VK_PROFILE: frame start, two per dispatch, end
 
 }  // namespace
 
@@ -95,6 +111,7 @@ struct VkExec::Impl {
     struct Link {
         std::mutex m;
         Impl* x = nullptr;
+        bool reset_lost = false;   // the list of a frame that carried a reset was thrown away
     };
     enum : uint8_t { Free, Recording, Recorded, Submitted };
 
@@ -106,14 +123,35 @@ struct VkExec::Impl {
     uint32_t qf = 0;
     VkPhysicalDeviceMemoryProperties mp{};
     VkPipelineLayout layout = VK_NULL_HANDLE;
+    // the kernels with the weights as a uniform buffer (osr_lane.glsl): set 0, binding 0
+    VkDescriptorSetLayout uset = VK_NULL_HANDLE;
+    VkPipelineLayout ulayout = VK_NULL_HANDLE;
+    VkDescriptorPool upool = VK_NULL_HANDLE;
+    VkDescriptorSet wset = VK_NULL_HANDLE;
+    // vkd3d-proton: the views kernels' set 0 (gpu.hpp kViewSrvs), one per slot
+    VkDescriptorSetLayout vset = VK_NULL_HANDLE;
+    VkPipelineLayout vlayout = VK_NULL_HANDLE;
+    VkDescriptorPool vpool = VK_NULL_HANDLE;
+    VkDescriptorSet vsets[kSlots] = {};
+    bool radv = false;   // the kernels of <set>/radv where there is one
+    bool dot2 = false;   // RADV with SPV_VALVE_mixed_float_dot_product (Mesa 26.1): the RX 6000 ones are made of it
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd[kSlots] = {}, own = VK_NULL_HANDLE;
     VkFence done[kSlots] = {}, ownf = VK_NULL_HANDLE;
     uint8_t st[kSlots] = {};   // under link->m
     bool lost = false;         // under link->m
+    std::string why;           // what was lost, for the next begin()
     std::recursive_mutex own_m;
     std::mutex qm;   // the queue: frames from the game's ExecuteCommandLists, the own recordings from ours
     VkQueryPool qp = VK_NULL_HANDLE;
+    // OSR_VK_PROFILE: a frame's start, every dispatch's start (after its barrier) and end, and the frame's end, in a pool
+    // of their own; read back when the slot comes round again (begin)
+    VkQueryPool pq = VK_NULL_HANDLE;
+    std::vector<std::string> pnames[kSlots];
+    uint32_t pn[kSlots] = {};
+    // OSR_VK_STATS: the driver's statistics of every pipeline (VK_KHR_pipeline_executable_properties)
+    bool exec_props = false;
+    std::filesystem::path stats_file;
     VkPipelineCache pc = VK_NULL_HANDLE;
     std::filesystem::path pc_file;
     bool pc_new = false;   // pipelines were built since the file was written
@@ -127,12 +165,14 @@ struct VkExec::Impl {
     // its lock; a frame's commands are kept here until the hand-over records them into the game's command buffer
     ID3D12DXVKInteropDevice1* vi = nullptr;
     ID3D12CommandQueue* oq = nullptr;
+    bool hosted = false;   // a Vulkan game's device: its queue is shared by every context of the process
     bool defer = false;
     std::vector<std::function<void(VkCommandBuffer)>> ops;
 
     VkCommandBuffer cur = VK_NULL_HANDLE;   // the recording (a slot's or the own one)
     uint32_t slot = 0;
     bool dirty = false;
+    bool xfer = false;   // a fill since the last barrier: the next one covers transfers too
     VkPipeline bound = VK_NULL_HANDLE;
     std::shared_ptr<split::Snapshot> snap;
     uint64_t ticks = 0;
@@ -195,7 +235,8 @@ struct VkExec::Impl {
         si.pCommandBuffers = &c;
         si.signalSemaphoreCount = signal ? 1 : 0;
         si.pSignalSemaphores = signal;
-        std::lock_guard<std::mutex> l(qm);
+        static std::mutex host_qm;
+        std::lock_guard<std::mutex> l(hosted ? host_qm : qm);
         if (vi) hcheck(vi->LockCommandQueue(oq), "vkd3d-proton LockCommandQueue");
         const VkResult r = vkQueueSubmit(q, 1, &si, f);
         if (vi) vi->UnlockCommandQueue(oq);
@@ -216,7 +257,9 @@ struct VkExec::Impl {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vcheck(vkBeginCommandBuffer(own, &bi), "vkBeginCommandBuffer");
+        full_barrier(own);   // a fence wait alone does not make writes visible to the next submits' shaders
         f(own);
+        full_barrier(own);
         vcheck(vkEndCommandBuffer(own), "vkEndCommandBuffer");
         submit(own, ownf);
         wait(ownf, "own recording");
@@ -252,7 +295,30 @@ struct VkExec::Impl {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vcheck(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
         vkCmdResetQueryPool(c, qp, s * kQueries, kQueries);
-        cur = c, slot = s, dirty = false, bound = VK_NULL_HANDLE;
+        cur = c, slot = s, dirty = false, xfer = false, bound = VK_NULL_HANDLE;
+        if (pq && c != own) {
+            vkCmdResetQueryPool(c, pq, s * kProfQueries, kProfQueries);
+            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pq, s * kProfQueries);
+            pnames[s].clear(), pn[s] = 1;
+        }
+    }
+
+    // the profile stamps of the frame last run in slot s (its fence waited for)
+    void read_profile(uint32_t s) {
+        last_names.clear(), last_ts.clear();
+        if (!pq || pn[s] < 2) return;
+        last_ts.resize(pn[s]);
+        if (vkGetQueryPoolResults(dev, pq, s * kProfQueries, pn[s], pn[s] * 8, last_ts.data(), 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+            last_ts.clear();
+        else last_names = pnames[s];
+    }
+    std::vector<std::string> last_names;
+    std::vector<uint64_t> last_ts;
+
+    void stop(const std::string& what) {
+        char b[48];
+        snprintf(b, sizeof b, " (D3D12 device 0x%08lx)", (unsigned long)d3d->GetDeviceRemovedReason());
+        lost = true, why = what + b;
     }
 
     // inside the game's ExecuteCommandLists, the list's first half handed to queue g: g signals, the frame's commands
@@ -261,7 +327,7 @@ struct VkExec::Impl {
         if (lost || st[s] != Recorded) return;   // nothing of ours: the queue goes on
         const uint64_t v = ++value;
         if (FAILED(g->Signal(fto, v))) {
-            lost = true, st[s] = Free;
+            stop("the game queue's Signal failed"), st[s] = Free;
             return;
         }
         VkTimelineSemaphoreSubmitInfo tv{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
@@ -269,12 +335,12 @@ struct VkExec::Impl {
         tv.pWaitSemaphoreValues = tv.pSignalSemaphoreValues = &v;
         try {
             submit(cmd[s], done[s], &tv, &sto, &sfrom);
-        } catch (...) {
-            lost = true, st[s] = Free;   // no wait on the game's queue: its second half runs without our output
+        } catch (const std::exception& e) {
+            stop(e.what()), st[s] = Free;   // no wait on the game's queue: its second half runs without our output
             return;
         }
         st[s] = Submitted;
-        if (FAILED(g->Wait(ffrom, v))) lost = true;
+        if (FAILED(g->Wait(ffrom, v))) stop("the game queue's Wait failed");
     }
 
     ~Impl() {
@@ -282,17 +348,25 @@ struct VkExec::Impl {
             std::lock_guard<std::mutex> l(link->m);
             link->x = nullptr;
         }
-        if (vi) {   // vkd3d-proton's device: our own recordings were waited for, the frames are the game's
+        if (vi || hosted) {   // vkd3d-proton's or the game's device: our own recordings were waited for, the frames are the game's
             for (auto& g : grave) g.second();
             grave.clear();
             save_pipelines();
             if (pc) vkDestroyPipelineCache(dev, pc, nullptr);
             if (qp) vkDestroyQueryPool(dev, qp, nullptr);
+            for (uint32_t s = 0; s < kSlots; ++s)
+                if (done[s]) vkDestroyFence(dev, done[s], nullptr);
             if (ownf) vkDestroyFence(dev, ownf, nullptr);
             if (pool) vkDestroyCommandPool(dev, pool, nullptr);
             if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+            if (ulayout) vkDestroyPipelineLayout(dev, ulayout, nullptr);
+            if (upool) vkDestroyDescriptorPool(dev, upool, nullptr);
+            if (uset) vkDestroyDescriptorSetLayout(dev, uset, nullptr);
+            if (vlayout) vkDestroyPipelineLayout(dev, vlayout, nullptr);
+            if (vpool) vkDestroyDescriptorPool(dev, vpool, nullptr);
+            if (vset) vkDestroyDescriptorSetLayout(dev, vset, nullptr);
             if (oq) oq->Release();
-            vi->Release();
+            if (vi) vi->Release();
             return;
         }
         if (dev) {
@@ -315,11 +389,15 @@ struct VkExec::Impl {
             save_pipelines();
             if (pc) vkDestroyPipelineCache(dev, pc, nullptr);
             if (qp) vkDestroyQueryPool(dev, qp, nullptr);
+            if (pq) vkDestroyQueryPool(dev, pq, nullptr);
             for (uint32_t s = 0; s < kSlots; ++s)
                 if (done[s]) vkDestroyFence(dev, done[s], nullptr);
             if (ownf) vkDestroyFence(dev, ownf, nullptr);
             if (pool) vkDestroyCommandPool(dev, pool, nullptr);
             if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+            if (ulayout) vkDestroyPipelineLayout(dev, ulayout, nullptr);
+            if (upool) vkDestroyDescriptorPool(dev, upool, nullptr);
+            if (uset) vkDestroyDescriptorSetLayout(dev, uset, nullptr);
             if (sto) vkDestroySemaphore(dev, sto, nullptr);
             if (sfrom) vkDestroySemaphore(dev, sfrom, nullptr);
             vkDestroyDevice(dev, nullptr);
@@ -336,14 +414,11 @@ VkExec::~VkExec() = default;
 bool VkExec::init(ID3D12Device* d3d, const std::wstring& cache, std::string& err) {
     Impl& x = *p_;
     try {
-#ifdef OPENSR_VK_LAZY
-        osr_vk_load();
-#endif
         x.d3d = d3d;
-        if (SUCCEEDED(d3d->QueryInterface(kIIDInteropDevice1, reinterpret_cast<void**>(&x.vi))) && x.vi) {
+        if (SUCCEEDED(d3d->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), reinterpret_cast<void**>(&x.vi))) && x.vi) {
             init_vkd3d();
         } else {
-            if (ID3D12DXVKInteropDevice* old = nullptr; SUCCEEDED(d3d->QueryInterface(kIIDInteropDevice, reinterpret_cast<void**>(&old))) && old) {
+            if (ID3D12DXVKInteropDevice* old = nullptr; SUCCEEDED(d3d->QueryInterface(__uuidof(ID3D12DXVKInteropDevice), reinterpret_cast<void**>(&old))) && old) {
                 old->Release();
                 throw std::runtime_error("vkd3d-proton without ID3D12DXVKInteropDevice1 (too old: use a current Proton)");
             }
@@ -371,11 +446,9 @@ void VkExec::init_vkd3d() {
     vkGetPhysicalDeviceProperties2(x.phys, &p2);
     name = p2.properties.deviceName;
     driver_info = drv.driverInfo;
-    if (drv.driverID != 0 && drv.driverID != VK_DRIVER_ID_MESA_RADV &&
-        drv.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && drv.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE)
-        throw std::invalid_argument("GPU " + name + " is not an AMD Radeon");
     if (p2.properties.limits.timestampPeriod <= 0) throw std::runtime_error("the Vulkan device has no timestamps");
     frequency = uint64_t(1e9 / double(p2.properties.limits.timestampPeriod) + 0.5);
+    x.radv = drv.driverID == VK_DRIVER_ID_MESA_RADV;
 
     UINT ne = 0;
     hcheck(x.vi->GetDeviceExtensions(&ne, nullptr), "vkd3d-proton GetDeviceExtensions");
@@ -404,6 +477,14 @@ void VkExec::init_vkd3d() {
         !f2->features.shaderInt64 || !v13->subgroupSizeControl || !v13->computeFullSubgroups)
         throw std::runtime_error("vkd3d-proton's Vulkan device lacks buffer addresses / query reset / float16 / 16-bit storage / int64 / subgroup size control");
     coopmat = has(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && cm && cm->cooperativeMatrix;
+    if (!coopmat && x.radv) {
+        // vkd3d-proton's official builds turn the matrices off where there are no FP8 ones (RX 7000), and that GPU passed
+        // for an RX 6000 here; RADV builds the kernels whatever the device enabled, so the GPU itself is asked
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR c{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &c};
+        vkGetPhysicalDeviceFeatures2(x.phys, &q);
+        coopmat = c.cooperativeMatrix;
+    }
     fp8 = coopmat && has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) && f8 && f8->shaderFloat8CooperativeMatrix && !getenv("OSR_NO_FP8");
     // the RX 9000 set declares workgroup memory explicit layout, which vkd3d-proton does not enable; the driver builds
     // it all the same (vkd3d-proton 3.2 on Windows: bit-exact to our own device), and the RX 7000 set is wrong on an
@@ -435,7 +516,7 @@ void VkExec::init_device() {
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
-    vcheck(vkCreateInstance(&ici, nullptr, &x.inst), "vkCreateInstance");
+    vcheck(create_instance(ici, &x.inst), "vkCreateInstance");
     // the device with the D3D12 adapter's LUID, whatever other GPUs the PC has
     const LUID luid = d3d->GetAdapterLuid();
     uint32_t n = 0;
@@ -482,6 +563,11 @@ void VkExec::init_device() {
         want.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
         f8.pNext = v13.pNext, v13.pNext = &f8;
     }
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    if (getenv("OSR_VK_STATS") && has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {   // test kits: the driver's register counts
+        want.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        pe.pNext = v13.pNext, v13.pNext = &pe;
+    }
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wx{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     if (has(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME) && !getenv("OSR_NO_FP8")) {
         want.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
@@ -490,6 +576,7 @@ void VkExec::init_device() {
     vkGetPhysicalDeviceFeatures2(x.phys, &f2);
     coopmat = cm.cooperativeMatrix;
     fp8 = coopmat && f8.shaderFloat8CooperativeMatrix;
+    x.exec_props = pe.pipelineExecutableInfo;
     if (!v12.bufferDeviceAddress || !v12.timelineSemaphore || !v12.hostQueryReset || !v12.shaderFloat16 || !v11.storageBuffer16BitAccess ||
         !f2.features.shaderInt64 || !v13.subgroupSizeControl || !v13.computeFullSubgroups)
         throw std::runtime_error("the Vulkan device lacks buffer addresses / timeline semaphores / query reset / float16 / 16-bit storage / int64 / subgroup size control");
@@ -521,11 +608,23 @@ void VkExec::init_device() {
 
 void VkExec::init_common(const std::wstring& cache) {
     Impl& x = *p_;
+    if (const char* e = getenv("OSR_RADV_KERNELS"); e && *e) x.radv = *e != '0';
+    // by RADV's version: Wine hides the extensions it does not know, and RADV builds the instruction enabled or not
+    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+    vkGetPhysicalDeviceProperties2(x.phys, &p2);
+    x.dot2 = drv.driverID == VK_DRIVER_ID_MESA_RADV && p2.properties.driverVersion >= VK_MAKE_VERSION(26, 1, 0);
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 256};
     VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     lci.pushConstantRangeCount = 1;
     lci.pPushConstantRanges = &pcr;
     vcheck(vkCreatePipelineLayout(x.dev, &lci, nullptr, &x.layout), "vkCreatePipelineLayout");
+    const VkDescriptorSetLayoutBinding ub{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dli.bindingCount = 1, dli.pBindings = &ub;
+    vcheck(vkCreateDescriptorSetLayout(x.dev, &dli, nullptr, &x.uset), "vkCreateDescriptorSetLayout");
+    lci.setLayoutCount = 1, lci.pSetLayouts = &x.uset;
+    vcheck(vkCreatePipelineLayout(x.dev, &lci, nullptr, &x.ulayout), "vkCreatePipelineLayout");
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = x.qf;
@@ -544,6 +643,13 @@ void VkExec::init_common(const std::wstring& cache) {
     qpi.queryCount = kSlots * kQueries;
     vcheck(vkCreateQueryPool(x.dev, &qpi, nullptr, &x.qp), "vkCreateQueryPool");
     vkResetQueryPool(x.dev, x.qp, 0, kSlots * kQueries);
+    if (getenv("OSR_VK_PROFILE") && !x.vi && !x.hosted) {
+        profile = true;
+        qpi.queryCount = kSlots * kProfQueries;
+        vcheck(vkCreateQueryPool(x.dev, &qpi, nullptr, &x.pq), "vkCreateQueryPool");
+        vkResetQueryPool(x.dev, x.pq, 0, kSlots * kProfQueries);
+    }
+    if (const char* f = getenv("OSR_VK_STATS"); f && *f && x.exec_props) x.stats_file = std::filesystem::u8path(f);
     // the driver builds a pipeline in up to ~1 s (the RX 6000 set's unrolled loops): kept across runs. The data
     // carries the driver's own identity; another driver's is refused by it and rebuilt
     std::vector<char> pd;
@@ -593,6 +699,7 @@ ID3D12Resource* VkExec::d3d(const Buffer& b) { return b.res ? static_cast<VkBuf*
 
 Buffer VkExec::create(uint64_t size, bool shared) {
     Impl& x = *p_;
+    if (x.hosted) shared = false;   // the game's images are copied by Vulkan commands
     auto* r = new VkBuf;
     Buffer b;
     if (x.vi) {   // vkd3d-proton: a D3D12 committed buffer (zeroed) and its place in vkd3d-proton's VkBuffer
@@ -624,7 +731,7 @@ Buffer VkExec::create(uint64_t size, bool shared) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, shared ? &ext : nullptr};
         bi.size = std::max<uint64_t>(size, 256);
         bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                   VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                   VK_BUFFER_USAGE_TRANSFER_DST_BIT | (shared ? 0 : VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi};
@@ -682,7 +789,7 @@ Buffer VkExec::create(uint64_t size, bool shared) {
         vcheck(res, shared ? "import of a D3D12 buffer" : "vkAllocateMemory");
         vcheck(vkBindBufferMemory(x.dev, r->buf, r->mem, 0), "vkBindBufferMemory");
         if (!shared) {   // zeroed as a D3D12 committed buffer is
-            if (x.cur) vkCmdFillBuffer(x.cur, r->buf, 0, VK_WHOLE_SIZE, 0), x.dirty = true;
+            if (x.cur) vkCmdFillBuffer(x.cur, r->buf, 0, VK_WHOLE_SIZE, 0), x.dirty = x.xfer = true;
             else x.once([&](VkCommandBuffer c) { vkCmdFillBuffer(c, r->buf, 0, VK_WHOLE_SIZE, 0); });
         }
         VkBufferDeviceAddressInfo dai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -756,13 +863,99 @@ void VkExec::download(const Buffer& b, void* dst, uint64_t size, uint64_t off) {
     x.drop(s);
 }
 
+void VkExec::weights(const Buffer& b) {
+    Impl& x = *p_;
+    if (x.upool) x.grave.push_back({x.ticks + kSlots + 2, [d = x.dev, p = x.upool] { vkDestroyDescriptorPool(d, p, nullptr); }});
+    x.upool = VK_NULL_HANDLE, x.wset = VK_NULL_HANDLE;
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 1, pi.poolSizeCount = 1, pi.pPoolSizes = &ps;
+    vcheck(vkCreateDescriptorPool(x.dev, &pi, nullptr, &x.upool), "vkCreateDescriptorPool");
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = x.upool, ai.descriptorSetCount = 1, ai.pSetLayouts = &x.uset;
+    vcheck(vkAllocateDescriptorSets(x.dev, &ai, &x.wset), "vkAllocateDescriptorSets");
+    const auto* r = static_cast<const VkBuf*>(b.res);
+    const VkDescriptorBufferInfo bi{r->buf, r->off, kWeightsUbo};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = x.wset, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, w.pBufferInfo = &bi;
+    vkUpdateDescriptorSets(x.dev, 1, &w, 0, nullptr);
+}
+
+// The views of the *_v kernels (vkd3d-proton only: the game's images are on its device)
+bool VkExec::init_views(std::string& why) {
+    Impl& x = *p_;
+    if (!x.vi) return why = "the Vulkan executor reads copies", false;
+    if (x.vpool) return true;
+    const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT},
+                                               {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT}};
+    const VkDescriptorBindingFlags fl[2] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+    fi.bindingCount = 2, fi.pBindingFlags = fl;
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &fi};
+    li.bindingCount = 2, li.pBindings = b;
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 256};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1, pl.pSetLayouts = &x.vset, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &pcr;
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSlots * kViewSrvs}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlots * 2}};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = kSlots, pi.poolSizeCount = 2, pi.pPoolSizes = ps;
+    if (vkCreateDescriptorSetLayout(x.dev, &li, nullptr, &x.vset) != VK_SUCCESS || vkCreatePipelineLayout(x.dev, &pl, nullptr, &x.vlayout) != VK_SUCCESS ||
+        vkCreateDescriptorPool(x.dev, &pi, nullptr, &x.vpool) != VK_SUCCESS)
+        return why = "Vulkan descriptor set for the views failed", false;
+    std::vector<VkDescriptorSetLayout> ls(kSlots, x.vset);
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = x.vpool, ai.descriptorSetCount = kSlots, ai.pSetLayouts = ls.data();
+    if (vkAllocateDescriptorSets(x.dev, &ai, x.vsets) != VK_SUCCESS) return why = "Vulkan descriptor sets for the views failed", false;
+    return true;
+}
+
+// The image's own format, or the float one of an R32 / R16 typeless texture (vkd3d-proton makes those as UINT and lets
+// the float view); a depth image only as itself
+bool VkExec::viewable(ID3D12Resource* r, uint32_t dxgi) const {
+    UINT64 h = 0, off = 0;
+    VkFormat made = VK_FORMAT_UNDEFINED;
+    if (FAILED(p_->vi->GetVulkanResourceInfo1(r, &h, &off, &made)) || !h) return false;
+    const VkFormat f = vk_format(DXGI_FORMAT(dxgi));
+    const DXGI_FORMAT d = r->GetDesc().Format;
+    return f != VK_FORMAT_UNDEFINED && (made == f || (f == VK_FORMAT_R32_SFLOAT && (made == VK_FORMAT_D32_SFLOAT || made == VK_FORMAT_D32_SFLOAT_S8_UINT)) ||
+                                        d == DXGI_FORMAT_R32_TYPELESS || d == DXGI_FORMAT_R16_TYPELESS);
+}
+
+// a view of the recording: destroyed some recordings later, never kept (the game may destroy a texture and get its
+// handle again for another one)
+void VkExec::view(ID3D12Resource* r, uint32_t index, uint32_t dxgi, uint32_t state) {
+    Impl& x = *p_;
+    UINT64 h = 0, off = 0;
+    VkFormat made = VK_FORMAT_UNDEFINED;
+    hcheck(x.vi->GetVulkanResourceInfo1(r, &h, &off, &made), "vkd3d-proton GetVulkanResourceInfo1");
+    const bool out = index >= kViewSrvs, depth = made == VK_FORMAT_D32_SFLOAT || made == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    VkImageViewUsageCreateInfo ui{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    ui.usage = out ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &ui};
+    vc.image = reinterpret_cast<VkImage>(h);
+    vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vc.format = depth ? made : vk_format(DXGI_FORMAT(dxgi));
+    vc.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+    vcheck(vkCreateImageView(x.dev, &vc, nullptr, &ii.imageView), "vkCreateImageView");
+    x.grave.push_back({x.ticks + kSlots + 2, [d = x.dev, v = ii.imageView] { vkDestroyImageView(d, v, nullptr); }});
+    if (!out) x.vi->GetVulkanImageLayout(r, D3D12_RESOURCE_STATES(state), &ii.imageLayout);
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = x.vsets[x.slot], w.dstBinding = out, w.dstArrayElement = out ? index - kViewSrvs : index;
+    w.descriptorCount = 1, w.descriptorType = out ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(x.dev, 1, &w, 0, nullptr);
+}
+
 Kernel VkExec::load(const std::string& path, uint32_t subgroup, bool pad) {
     Impl& x = *p_;
     Kernel k;
-    const auto sp = osr::u8::path(path);
-    k.name = osr::u8::text(sp.stem());
+    std::filesystem::path sp = osr::u8::path(path);
+    k.name = sp.stem().string();
     k.pad = pad;
-    if (views_kernel(k.name)) throw std::runtime_error(k.name + ": views kernels do not run on the Vulkan executor");
+    k.views = views_kernel(k.name);
+    if (k.views && !x.vpool) throw std::runtime_error(k.name + ": views kernel without descriptor sets");
+    if (const auto r = sp.parent_path() / "radv" / sp.filename(); x.radv && std::filesystem::exists(r) &&
+        (x.dot2 || !std::filesystem::exists(sp.parent_path() / "rdna2.txt"))) sp = r, ++radv_kernels;
     std::ifstream f(sp, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + path);
     std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
@@ -778,6 +971,8 @@ Kernel VkExec::load(const std::string& path, uint32_t subgroup, bool pad) {
     cpi.stage.pName = "main";
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
     rss.requiredSubgroupSize = subgroup;
+    for (size_t i = 5; i + 3 < code.size() / 4; i += sci.pCode[i] >> 16 ? sci.pCode[i] >> 16 : 1)
+        if ((sci.pCode[i] & 0xffff) == 71 && sci.pCode[i + 2] == 34) k.ubo = !k.views;   // OpDecorate DescriptorSet
     if (subgroup) {
         cpi.stage.pNext = &rss;
         // full subgroups only where the spec allows them (workgroup width a multiple of the subgroup): the 16 x 16
@@ -788,7 +983,8 @@ Kernel VkExec::load(const std::string& path, uint32_t subgroup, bool pad) {
             if ((w[i] & 0xffff) == 16 && w[i + 2] == 17) wx = w[i + 3];   // OpExecutionMode LocalSize x
         if (wx % subgroup == 0) cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
-    cpi.layout = x.layout;
+    cpi.layout = k.views ? x.vlayout : k.ubo ? x.ulayout : x.layout;
+    if (!x.stats_file.empty()) cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     VkPipelineCreationFeedback fb{};
     VkPipelineCreationFeedbackCreateInfo fci{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
     fci.pPipelineCreationFeedback = &fb;
@@ -803,7 +999,45 @@ Kernel VkExec::load(const std::string& path, uint32_t subgroup, bool pad) {
     vkDestroyShaderModule(x.dev, mod, nullptr);
     vcheck(r, ("vkCreateComputePipelines " + k.name).c_str());
     k.pso = reinterpret_cast<void*>(pipe);
+    if (!x.stats_file.empty()) write_stats(k.name, reinterpret_cast<void*>(pipe));
     return k;
+}
+
+// OSR_VK_STATS=<file>: one line per pipeline, the driver's statistics as it names them (test kits: VGPRs, SGPRs, LDS,
+// scratch of the real card's compiler)
+void VkExec::write_stats(const std::string& name, void* pipe) {
+    Impl& x = *p_;
+    auto gpe = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(vkGetDeviceProcAddr(x.dev, "vkGetPipelineExecutablePropertiesKHR"));
+    auto gst = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(vkGetDeviceProcAddr(x.dev, "vkGetPipelineExecutableStatisticsKHR"));
+    if (!gpe || !gst) return;
+    VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+    pi.pipeline = reinterpret_cast<VkPipeline>(pipe);
+    uint32_t ne = 0;
+    if (gpe(x.dev, &pi, &ne, nullptr) != VK_SUCCESS) return;
+    std::vector<VkPipelineExecutablePropertiesKHR> ep(ne, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+    if (gpe(x.dev, &pi, &ne, ep.data()) != VK_SUCCESS) return;
+    std::string line = name;
+    for (uint32_t e = 0; e < ne; ++e) {
+        VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        ei.pipeline = reinterpret_cast<VkPipeline>(pipe), ei.executableIndex = e;
+        uint32_t ns = 0;
+        if (gst(x.dev, &ei, &ns, nullptr) != VK_SUCCESS) continue;
+        std::vector<VkPipelineExecutableStatisticKHR> st(ns, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+        if (gst(x.dev, &ei, &ns, st.data()) != VK_SUCCESS) continue;
+        line += std::string("\tsubgroup ") + std::to_string(ep[e].subgroupSize);
+        for (auto& s : st) {
+            char v[64];
+            switch (s.format) {
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: snprintf(v, sizeof v, "%u", s.value.b32); break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: snprintf(v, sizeof v, "%lld", (long long)s.value.i64); break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: snprintf(v, sizeof v, "%llu", (unsigned long long)s.value.u64); break;
+            default: snprintf(v, sizeof v, "%g", s.value.f64);
+            }
+            line += std::string("\t") + s.name + "=" + v;
+        }
+    }
+    std::ofstream o(x.stats_file, std::ios::app);
+    o << line << "\n";
 }
 
 void VkExec::free(Kernel& k) {
@@ -819,17 +1053,20 @@ void VkExec::begin(uint32_t slot) {
         x.save_pipelines();
         x.ops.clear();
         x.defer = true, x.slot = s, x.dirty = false, x.bound = VK_NULL_HANDLE;
-        x.rec([qp = x.qp, s](VkCommandBuffer c) { vkCmdResetQueryPool(c, qp, s * kQueries, kQueries); });
         return;
     }
     uint8_t st;
     {
         std::lock_guard<std::mutex> l(x.link->m);
-        if (x.lost) throw std::runtime_error("the Vulkan executor stopped: a submit failed (device removed?)");
+        if (x.lost) throw std::runtime_error("the Vulkan executor stopped: " + x.why);
         st = x.st[s];
         if (st == Impl::Recorded) throw std::runtime_error("the frame recorded 8 evaluations ago was never executed");
     }
     if (st == Impl::Submitted) x.wait(x.done[s], "the frame of 8 evaluations ago");
+    if (x.pq) {
+        if (st == Impl::Submitted) x.read_profile(s);
+        else x.last_names.clear(), x.last_ts.clear();
+    }
     {
         std::lock_guard<std::mutex> l(x.link->m);
         x.st[s] = Impl::Recording;
@@ -855,6 +1092,7 @@ void VkExec::submit_own() {
     Impl& x = *p_;
     x.cur = VK_NULL_HANDLE;
     try {
+        full_barrier(x.own);
         vcheck(vkEndCommandBuffer(x.own), "vkEndCommandBuffer");
         x.submit(x.own, x.ownf);
         x.wait(x.ownf, "own recording");
@@ -877,26 +1115,44 @@ void VkExec::dispatch(const Kernel& k, const void* push, uint32_t push_size, uin
     const auto pipe = reinterpret_cast<VkPipeline>(k.pso);
     const bool bind = x.bound != pipe;
     x.bound = pipe;
-    x.rec([=, layout = x.layout](VkCommandBuffer c) {
+    const bool prof = x.pq && x.cur && x.cur != x.own && x.pn[x.slot] + 3 <= kProfQueries;
+    if (prof) vkCmdWriteTimestamp(x.cur, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, x.pq, x.slot * kProfQueries + x.pn[x.slot]++);
+    if (k.ubo && !x.wset) throw std::runtime_error(k.name + ": no weights buffer");
+    x.rec([=, layout = k.views ? x.vlayout : k.ubo ? x.ulayout : x.layout, set = k.views ? x.vsets[x.slot] : k.ubo ? x.wset : VK_NULL_HANDLE](VkCommandBuffer c) {
         if (bind) vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        if (set) vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof w, w);
         if (gx && gy && gz) vkCmdDispatch(c, gx, gy, gz);
     });
+    if (prof) {
+        vkCmdWriteTimestamp(x.cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, x.pq, x.slot * kProfQueries + x.pn[x.slot]++);
+        x.pnames[x.slot].push_back(k.name + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" + std::to_string(gz));
+    }
     x.dirty = true;
 }
 
 void VkExec::barrier() {
     Impl& x = *p_;
     if (!x.cur && !x.defer) return;
-    x.rec([](VkCommandBuffer c) {
+    static const bool full = getenv("OSR_VK_FULL_BARRIER") != nullptr;   // diagnostics: everything waits for everything
+    if (full) {
+        x.rec([](VkCommandBuffer c) { full_barrier(c); });
+        x.dirty = x.xfer = false;
+        return;
+    }
+    // dispatch to dispatch: compute stage and shader accesses only (the frame's commands are dispatches; a fill in the
+    // middle of a frame, a buffer made then, widens the next one to transfers)
+    x.rec([xf = x.xfer](VkCommandBuffer c) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        const VkPipelineStageFlags st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | (xf ? VK_ACCESS_TRANSFER_WRITE_BIT : 0);
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (xf ? VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : 0);
+        const VkPipelineStageFlags st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (xf ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0);
         vkCmdPipelineBarrier(c, st, st, 0, 1, &mb, 0, nullptr, 0, nullptr);
     });
-    x.dirty = false;
+    x.dirty = x.xfer = false;
 }
+
+void VkExec::independent() { if (!getenv("OSR_VK_FULL_BARRIER")) p_->dirty = false; }
 
 bool VkExec::stamp(uint32_t query) {
     Impl& x = *p_;
@@ -905,7 +1161,23 @@ bool VkExec::stamp(uint32_t query) {
     return true;
 }
 
-bool VkExec::read_stamps(uint32_t first, std::span<uint64_t> ts) {
+// vkd3d-proton: a stamp at this point of the game's list, for the frame's first (before the copies in, which are D3D12
+// commands ahead of the hand-over; it resets the slot's queries) and last (after the copy out)
+void VkExec::stamp_list(ID3D12GraphicsCommandList* cl, uint32_t query, bool first) {
+    Impl& x = *p_;
+    VkCommandBuffer c = VK_NULL_HANDLE;
+    hcheck(x.vi->BeginVkCommandBufferInterop(cl, &c), "vkd3d-proton BeginVkCommandBufferInterop");
+    if (first) vkCmdResetQueryPool(c, x.qp, query, kQueries);
+    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, x.qp, query);
+    x.vi->EndVkCommandBufferInterop(cl);
+}
+
+bool VkExec::last_profile(std::vector<std::string>& names, std::vector<uint64_t>& ts) {
+    names = p_->last_names, ts = p_->last_ts;
+    return !ts.empty() && ts.size() == 2 * names.size() + 2;
+}
+
+bool VkExec::read_stamps(uint32_t first, std::vector<uint64_t>& ts) {
     const size_t n = ts.size();
     if (!n || n > kQueries) return false;
     if (vkGetQueryPoolResults(p_->dev, p_->qp, first, uint32_t(n), n * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return false;
@@ -923,7 +1195,12 @@ bool VkExec::can_cut(ID3D12GraphicsCommandList* cl, std::string& why) {
     return true;
 }
 
-void VkExec::handover(ID3D12GraphicsCommandList* cl) {
+bool VkExec::take_lost_reset() {
+    std::lock_guard<std::mutex> l(p_->link->m);
+    return std::exchange(p_->link->reset_lost, false);
+}
+
+void VkExec::handover(ID3D12GraphicsCommandList* cl, bool reset) {
     Impl& x = *p_;
     if (x.vi) {   // vkd3d-proton: the frame's commands into the list's own command buffer, between full barriers
         if (!x.defer) throw std::runtime_error("VkExec: hand-over outside a frame");
@@ -941,6 +1218,7 @@ void VkExec::handover(ID3D12GraphicsCommandList* cl) {
     }
     if (!x.cur || x.cur == x.own) throw std::runtime_error("VkExec: hand-over outside a frame");
     const uint32_t s = x.slot;
+    if (x.pq && x.pn[s] < kProfQueries) vkCmdWriteTimestamp(x.cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, x.pq, s * kProfQueries + x.pn[s]++);
     x.cur = VK_NULL_HANDLE;
     auto set = [&](uint8_t v) {
         std::lock_guard<std::mutex> l(x.link->m);
@@ -956,8 +1234,9 @@ void VkExec::handover(ID3D12GraphicsCommandList* cl) {
                        std::lock_guard<std::mutex> g(l->m);
                        if (l->x) l->x->run(q, s);
                    },
-                   [l, s] {   // the list was reset or released unexecuted
+                   [l, s, reset] {   // the list was reset or released unexecuted
                        std::lock_guard<std::mutex> g(l->m);
+                       l->reset_lost |= reset;
                        if (l->x && l->x->st[s] == Impl::Recorded) l->x->st[s] = Impl::Free;
                    }};
     std::string why;
@@ -967,6 +1246,95 @@ void VkExec::handover(ID3D12GraphicsCommandList* cl) {
         set(Impl::Free);
         throw std::runtime_error("the command list could not be cut: " + why);
     }
+}
+
+bool VkExec::init_host(const OsrVkDevice& vd, const std::wstring& cache, std::string& err) {
+    Impl& x = *p_;
+    try {
+        vk_host::DeviceInfo di;
+        x.hosted = true;   // before anything can throw: ~Impl destroys a device that is not the game's
+        x.dev = static_cast<VkDevice>(vd.device);
+        if (!vk_host::find(x.dev, di)) throw std::runtime_error("the game's Vulkan device was not made with PrepareVkDevice");
+        x.inst = static_cast<VkInstance>(vd.instance), x.phys = static_cast<VkPhysicalDevice>(vd.physical_device);
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        vkGetPhysicalDeviceProperties2(x.phys, &p2);
+        name = p2.properties.deviceName;
+        driver_info = drv.driverInfo;
+        if (p2.properties.limits.timestampPeriod <= 0) throw std::runtime_error("the Vulkan device has no timestamps");
+        frequency = uint64_t(1e9 / double(p2.properties.limits.timestampPeriod) + 0.5);
+        x.radv = mesa = drv.driverID == VK_DRIVER_ID_MESA_RADV;
+        coopmat = di.coopmat, fp8 = di.fp8;
+        vkGetDeviceQueue(x.dev, di.family, di.index, &x.q);
+        if (!x.q) throw std::runtime_error("the runtime's queue is not on the game's device");
+        x.qf = di.family;
+        vkGetPhysicalDeviceMemoryProperties(x.phys, &x.mp);
+        // the game's device has other features than our own: pipelines of their own file
+        init_common(cache.empty() ? cache : cache + L"\\host");
+        x.link = std::make_shared<Impl::Link>();
+        x.link->x = p_.get();
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+void VkExec::begin_host(void* cmd, uint32_t slot) {
+    Impl& x = *p_;
+    auto c = static_cast<VkCommandBuffer>(cmd);
+    x.tick();
+    x.save_pipelines();
+    x.cur = c, x.slot = slot % kSlots, x.dirty = x.xfer = false, x.bound = VK_NULL_HANDLE;
+    vkCmdResetQueryPool(c, x.qp, x.slot * kQueries, kQueries);
+    full_barrier(c);   // the game's writes into the inputs, and its reads of the output, before ours
+}
+
+void VkExec::end_host() {
+    Impl& x = *p_;
+    if (x.cur) full_barrier(x.cur);   // ours before whatever the game records next
+    x.cur = VK_NULL_HANDLE;
+}
+
+void VkExec::copy_image(const OsrVkImage& im, uint32_t layout, const Buffer& b, uint32_t pitch, uint32_t texel, uint32_t w, uint32_t h,
+                        uint32_t x0, uint32_t y0, bool to_image) {
+    Impl& x = *p_;
+    if (!x.cur || x.cur == x.own) throw std::runtime_error("VkExec: image copy outside a frame");
+    const VkFormat f = VkFormat(im.format);
+    const bool depth = f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
+                       f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT;
+    const bool stencil = f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT;
+    const VkImageLayout was = VkImageLayout(layout), copy = to_image ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const bool move = was != VK_IMAGE_LAYOUT_GENERAL && was != copy;
+    VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    ib.oldLayout = was, ib.newLayout = copy;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = reinterpret_cast<VkImage>(im.image);
+    ib.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0) : VK_IMAGE_ASPECT_COLOR_BIT),
+                           im.mip, 1, im.layer, 1};
+    // what was written before (the game's images, our kernels' buffers) is done and visible to the copy
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, move ? 1 : 0, &ib);
+    VkBufferImageCopy r{};
+    r.bufferOffset = static_cast<VkBuf*>(b.res)->off;
+    r.bufferRowLength = pitch / texel, r.bufferImageHeight = h;
+    r.imageSubresource = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), im.mip, im.layer, 1};
+    r.imageOffset = {int32_t(x0), int32_t(y0), 0};
+    r.imageExtent = {w, h, 1};
+    const VkImageLayout at = move ? copy : was;
+    if (to_image) vkCmdCopyBufferToImage(x.cur, static_cast<VkBuf*>(b.res)->buf, ib.image, at, 1, &r);
+    else vkCmdCopyImageToBuffer(x.cur, ib.image, at, static_cast<VkBuf*>(b.res)->buf, 1, &r);
+    // the copy's writes visible to what comes next (our kernels, the game), the image back in its layout
+    std::swap(ib.oldLayout, ib.newLayout);
+    ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, move ? 1 : 0, &ib);
 }
 
 }  // namespace osr

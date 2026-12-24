@@ -15,6 +15,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #include "rrl_common.glsl"
 #include "rrl_frame.glsl"
+#include "osr_pack.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -89,43 +90,6 @@ float rz16(float x) { return min(uintBitsToFloat(floatBitsToUint(x) & 0xFFFFE000
 
 // group tile: output pixels [16 gx, 16 gx + 16) x [16 gy, 16 gy + 16) have centres cx = floor(1.5 ox + 0.75) in
 // [24 gx, 24 gx + 24), taps cx - 2 .. cx + 2: 28 x 28 OutputHistRes texels from (24 gx - 2, 24 gy - 2), decoded once
-// f32 -> unsigned small float with `mb` mantissa bits, as runtime/shaders/osr_pack.comp (round to nearest even,
-// negatives and NaN to 0, clamp to max)
-uint small_float(float f, uint mb) {
-    if (!(f > 0.0)) return 0u;
-    uint b = floatBitsToUint(f);
-    int e = int((b >> 23) & 255u) - 127;
-    uint maxv = (30u << mb) | ((1u << mb) - 1u);
-    if (e > 15) return isinf(f) ? (31u << mb) : maxv;
-    uint m = b & 0x7FFFFFu;
-    uint sh = 23u - mb;
-    if (e < -14) {   // denormal
-        uint full = m | 0x800000u;
-        uint s = sh + uint(-14 - e);
-        if (s > 24u) return 0u;
-        uint q = full >> s, rem = full & ((1u << s) - 1u), half_ = 1u << (s - 1u);
-        if (rem > half_ || (rem == half_ && (q & 1u) != 0u)) ++q;
-        return q;
-    }
-    uint q = (uint(e + 15) << mb) | (m >> sh);
-    uint rem = m & ((1u << sh) - 1u), half_ = 1u << (sh - 1u);
-    if (rem > half_ || (rem == half_ && (q & 1u) != 0u)) ++q;
-    return min(q, maxv);
-}
-
-// float -> R9G9B9E5_SHAREDEXP with round-to-zero (D3D11.3 functional spec 3.2.2 / hardware typed UAV store)
-uint e5_mant(float x, uint e) {
-    uint b = floatBitsToUint(x), be = b >> 23, sh = 126u + e - be;
-    return be == 0u || sh > 31u ? 0u : ((b & 0x7fffffu) | 0x800000u) >> sh;
-}
-uint pack_rgb9e5(vec3 c) {
-    c = vec3(c.x > 0.0 ? min(c.x, 65408.0) : 0.0,
-             c.y > 0.0 ? min(c.y, 65408.0) : 0.0,
-             c.z > 0.0 ? min(c.z, 65408.0) : 0.0);
-    uint e = max(floatBitsToUint(max(c.x, max(c.y, c.z))) >> 23, 111u) - 111u;
-    return e5_mant(c.x, e) | (e5_mant(c.y, e) << 9) | (e5_mant(c.z, e) << 18) | (e << 27);
-}
-
 #ifndef RRL_DOWN_UNROLL
 #define RRL_DOWN_UNROLL 1
 #endif
@@ -273,28 +237,14 @@ void main() {
     return;
 #endif
     const int ofmt = F.ofmt;
+#ifdef OPACK   // *_op_v / *_iop_v: the game's RGBA8 / BGRA8 / RGB10A2 / R11G11B10F texture, the bits osr_pack would write
+    imageStore(rrl_outs_p[0], F.obase + ivec2(ox, oy), osr_pack_value(ofmt, vec4(o16)));
+    return;
+#endif
     if (ofmt == 0) {
         RF16x4(F.out_ + uint64_t(uint(oy * F.opitch + ox) << 3u)).v[0] = o16;
         return;
     }
-    // the game's output format stored here, as osr_pack does from the f16 output (no pack pass)
-    const vec4 oc = vec4(o16);
-    const uint64_t row = F.out_ + uint64_t(uint(oy) * F.opitch_b);
-    uint w;
-    if (ofmt == 1 || ofmt == 2) {
-        uvec4 k = uvec4(roundEven(clamp(oc, 0.0, 1.0) * 255.0));
-        if (ofmt == 2) k = k.zyxw;
-        w = k.x | (k.y << 8) | (k.z << 16) | (k.w << 24);
-    } else if (ofmt == 3) {
-        uvec3 k = uvec3(roundEven(clamp(oc.rgb, 0.0, 1.0) * 1023.0));
-        w = k.x | (k.y << 10) | (k.z << 20) | (uint(roundEven(clamp(oc.a, 0.0, 1.0) * 3.0)) << 30);
-    } else if (ofmt == 10) {
-        w = small_float(oc.r, 6u) | (small_float(oc.g, 6u) << 11) | (small_float(oc.b, 5u) << 22);
-    } else if (ofmt == 13) {
-        w = pack_rgb9e5(oc.rgb);
-    } else {   // 11 RGBA32F
-        RU32x4(row + uint64_t(uint(ox) << 4u)).v[0] = floatBitsToUint(oc);
-        return;
-    }
-    RU32(row + uint64_t(uint(ox) << 2u)).v[0] = w;
+    // the game's output format stored here (no osr_pack pass)
+    osr_pack_store(F.out_ + uint64_t(uint(oy) * F.opitch_b), uint(ox), ofmt, vec4(o16));
 }

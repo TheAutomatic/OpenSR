@@ -8,27 +8,25 @@
 #define RRL_H8_GLSL
 uint h8_c(float ax) { return (floatBitsToUint(clamp(ax, 0.015625, 448.0)) & 0x7F800000u) + 0x0A400000u; }
 // the E4M3 value of x (round to nearest even), sign kept; |x| <= 464, not NaN (callers clamp unless their bounds hold)
-// On x itself with C carrying its sign (the rounding is symmetric): no |x| modifier, no med3 and no sign merge after, so
-// most of it pairs as VOPD; the clamp to 448 is not needed for the exponent (448 .. 464 has the exponent of 448). Only
-// difference: a negative x that rounds to 0 gives +0, not -0 (the same products in the WMMAs)
+// C without the sign (the rounding of x + C with C = 1.5 2^(E + 20) is symmetric: |x| < 2^(E + 1) keeps x + C in C's
+// binade for both signs and C is an even multiple of the step) and made inside two fmas, C = 2^E x 1.5 2^20 being exact:
+// and + max + 2 fma, against and + max + add + sign merge + add + sub (tools/h8_fma_check.py: same
+// bits). The clamp to 448 is not needed for the exponent (448 .. 464 has the exponent of 448). A negative x that rounds
+// to 0 gives +0, not -0 (the same products in the WMMAs)
 float h8v(float x) {
-    const uint xb = floatBitsToUint(x);
-    const float e = max(uintBitsToFloat(xb & 0x7F800000u), 0.015625);
-    const float c = uintBitsToFloat((floatBitsToUint(e) + 0x0A400000u) | (xb & 0x80000000u));
-    precise float y = x + c;
-    precise float r = y - c;
+    const float e = max(uintBitsToFloat(floatBitsToUint(x) & 0x7F800000u), 0.015625);
+    precise float y = fma(e, 1572864.0, x);
+    precise float r = fma(e, -1572864.0, y);
     return r;
 }
 // H8P (not the RDNA4 bits): two values to f16 (RNE) first, then the same magic-constant rounding on the packed pair (f16
-// C = 1.5 2^(E + 7), floor 2^-6): 4 VALU per value instead of 7, but f32 -> f16 -> E4M3 rounds twice (about 1 value in
+// C = 1.5 2^(E + 7), floor 2^-6): 3 VALU per value instead of 4, but f32 -> f16 -> E4M3 rounds twice (about 1 value in
 // 256 lands one E4M3 step off, next to a tie)
 f16vec2 h8p(vec2 v) {
     const f16vec2 h = f16vec2(v);
-    const uint hb = packFloat2x16(h);
-    const u16vec2 e = max(unpack16(hb & 0x7C007C00u), u16vec2(0x2400u)) + u16vec2(0x1E00u);
-    const f16vec2 c = unpackFloat2x16(pack32(e) | (hb & 0x80008000u));
-    precise f16vec2 y = h + c;
-    precise f16vec2 r = y - c;
+    const f16vec2 e = unpackFloat2x16(pack32(max(unpack16(packFloat2x16(h) & 0x7C007C00u), u16vec2(0x2400u))));
+    precise f16vec2 y = fma(e, f16vec2(192.0), h);   // C = 2^E x 1.5 2^7 unsigned, as h8v
+    precise f16vec2 r = fma(e, f16vec2(-192.0), y);
     return r;
 }
 // the E4M3 code of x clamped to +-448 (not NaN): bits(|x| + C) - bits(C) = the grid step k, code = 8 (E + 6) + k

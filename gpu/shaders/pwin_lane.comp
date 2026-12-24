@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RX 6000 (gfx103x) PaddedWindow block (preset K, C >= 64) with one token per lane: the linears of pwin_block.comp /
+// pwin_head.comp / pwin_tok.comp without 16x16 fragments. gfx103x has no matrix instructions, and the fragments' A rows
+// go through LDS (16 reads of 16 bytes a product, the LDS of a CU serves two SIMDs: osr_frag.glsl) or lane shuffles. Here
+// a weight is the same for the whole wave, so it comes to an SGPR (a scalar load or readlane) and v_dot2 takes it there, as
+// pwin_reg_r2.comp does for enc0 / dec0. The weights are a uniform buffer (osr_lane.glsl): the RX 6800 driver (kit 9 ISA)
+// loads a buffer reference with a vector load even where the address is uniform.
+// Products between activations (Q K^T, P V) take one side from the lanes of the wave by readlane (no LDS), the other
+// half window's tokens once through LDS. Same products and roundings as pwin_block.comp, f16 everywhere, the f32 sums in
+// another order.
+// A wave is (t, g): tokens 32 t .. + 31 of the window, and of its G waves wave g runs head g (one head a wave), the
+// outputs C / G g .. of Wo and W2 and its share of the hidden neurons.
+// PART 0: the whole block (t = 0, 1). Split over two dispatches for the layers with few windows: PART 1, a workgroup per
+// window and head (z), O to obuf and (MODE 2, head 0) the tokens after up + skip to xbuf; PART 2, a workgroup per window
+// and half (z = t): Wo, the MLP, the output. The layouts of obuf / xbuf are this file's own.
+// Defines: C, H, G (waves per half window), LIN (positional attention only), MODE (0 plain input, 2 up + skip with CIN), FUSE_MERGE +
+// NOUT, PART, CHN (hidden neurons per round through LDS), XR (x1 in registers during the MLP: 16 KB of LDS for C = 64, four
+// workgroups a CU), NW (waves of a PART 1 workgroup), KP (keys a pass of the scores).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#include "osr_common.glsl"
+#ifndef PART
+#define PART 0
+#endif
+#if PART == 0
+#define NW (2 * G)
+#elif PART == 2
+#define NW G
+#endif
+#define X (32 * H)
+#ifndef KP
+#define KP 16
+#endif
+#define CO (C / G)             // output channels of a wave
+#define HC (C / 2)             // f16 pairs of a token
+#if PART == 1 && NW < 6
+#error NW
+#endif
+#if CO % 8 != 0 || CHN % (16 * G) != 0 || (PART == 0 && G != H)
+#error G
+#endif
+layout(local_size_x = 32 * NW) in;
+
+layout(push_constant) uniform PC {
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+    uint64_t obuf, xbuf;
+} p;
+
+// one array of words, reused behind barriers: up + skip tokens [64][HC] (MODE 2); K [hh][q][16] and V as pairs of tokens
+// [hh][kp][32]; O [q][X / 2], then a round of hidden neurons [q][CHN / 2], with x1 [q][HC] after them; the merge's input [64][HC]
+#define TK (PART == 2 ? 32 : 64)                    // tokens of the workgroup
+#define MAX2(a, b) ((a) > (b) ? (a) : (b))
+#ifdef XR          // x1 in registers: the hidden neurons go over it
+#define X1 (TK * (X / 2))
+#else
+#define X1 (TK * MAX2(X / 2, CHN / 2))
+#endif
+#define LDS_A (PART == 2 ? 0 : H_LDS * 2048)
+#define LDS_B (PART == 1 ? 0 : X1 + TK * HC)
+#define LDS_D (MODE == 2 && PART != 2 ? 64 * HC : 0)
+#define H_LDS (PART == 1 ? 1 : H)
+shared uint S[MAX2(MAX2(LDS_A, LDS_B), LDS_D)];
+
+const float CAP = 21.640625;
+
+#include "osr_lane.glsl"
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const int l = int(lane), s = int(subgroupBroadcastFirst(gl_SubgroupID));
+    const int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+#if PART == 0
+    const int t = s & 1, g = s >> 1, hh = g;
+#elif PART == 1
+    const int t = s & 1, g = 0, hh = int(gl_WorkGroupID.z);
+#else
+    const int t = int(gl_WorkGroupID.z), g = s, hh = 0;
+#endif
+    const int q = 32 * t + l, ql = PART == 2 ? l : q;   // the lane's token, in the window and in S
+    const int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+    const int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+    const uint win = uint(wy) * uint((p.w + p.sx + 7) / 8) + uint(wx);
+    const bool od = (lane & 1u) != 0u;
+    uint x[HC];     // the token, then xn, then x1, f16 pairs
+
+#if MODE == 2 && PART != 2
+    {   // up projection: lane = low resolution pixel (l & 15; only 16 in a window), a wave 16 outputs a pass; output
+        // n = pos C + c of pixel m is channel c of token (2 my + pos / 2, 2 mx + pos % 2)
+        const int m = l & 15;
+        const int lx = reflect_i(bx + (m & 3), p.w / 2), ly = reflect_i(by + (m >> 2), p.h / 2);
+        uint lo[CIN / 2];
+        [[unroll]] for (int j = 0; j < CIN / 8; ++j) {
+            const uvec4 d = U4a(p.in_).v[(ly * (p.w / 2) + lx) * (CIN / 8) + j];
+            lo[4 * j] = d.x, lo[4 * j + 1] = d.y, lo[4 * j + 2] = d.z, lo[4 * j + 3] = d.w;
+        }
+        [[dont_unroll]] for (int n0 = 16 * s; n0 < 4 * C; n0 += 16 * NW) {
+            float a[16];
+            [[unroll]] for (int j = 0; j < CIN / 2; ++j) lo[j] += ZERO;
+            [[unroll]] for (int i = 0; i < 16; ++i) a[i] = 0.0;
+            ROWS(a, 16, p.o_wf / 16 + n0 * (CIN / 8), CIN / 8, lo, CIN / 2)
+            [[unroll]] for (int i = 0; i < 16; ++i) a[i] += wf32(p.o_bf, n0 + i);
+            const int pos = n0 / C, c = n0 % C;   // 16 outputs are one position's (C is a multiple of 16... of 32)
+            const int qt = 8 * (2 * (m >> 2) + (pos >> 1)) + 2 * (m & 3) + (pos & 1);
+            // lanes l, l ^ 16 hold the same sums and store the same words (a half each made the compiler split the products
+            // between two branches, out of v_dot2's reach)
+            [[unroll]] for (int i = 0; i < 8; ++i) S[qt * HC + c / 2 + i] = packFloat2x16(f16vec2(a[2 * i], a[2 * i + 1]));
+        }
+        barrier();
+    }
+#endif
+    {   // the token
+#if PART == 2 && MODE == 2
+        const uint r = win * uint(8 * C) + uint(q * (C / 8));
+        U4a I = U4a(p.xbuf);
+#else
+        const uint r = uint((reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8));
+        U4a I = U4a(MODE == 2 ? p.skip : p.in_);
+#endif
+        [[unroll]] for (int j = 0; j < C / 8; ++j) {
+            uvec4 d = I.v[r + uint(j)];
+#if MODE == 2 && PART != 2
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                d[i] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(S[q * HC + 4 * j + i])) + vec2(unpackFloat2x16(d[i]))));
+#endif
+            x[4 * j] = d.x, x[4 * j + 1] = d.y, x[4 * j + 2] = d.z, x[4 * j + 3] = d.w;
+        }
+    }
+#if PART != 1
+    uint xo[CO / 2];   // the wave's own channels (selects, not an array index: g is not a constant)
+    [[unroll]] for (int i = 0; i < CO / 2; ++i) {
+        uint v = x[i];
+        [[unroll]] for (int k = 1; k < G; ++k) v = g == k ? x[k * (CO / 2) + i] : v;
+        xo[i] = v;
+    }
+#endif
+
+#if PART != 2
+#if MODE == 2
+    barrier();   // every token read: K and V go over them
+#endif
+#if PART == 1 && MODE == 2
+    if (s < 2 && hh == 0)
+        [[unroll]] for (int j = 0; j < C / 8; ++j)
+            U4a(p.xbuf).v[win * uint(8 * C) + uint(q * (C / 8) + j)] = uvec4(x[4 * j], x[4 * j + 1], x[4 * j + 2], x[4 * j + 3]);
+#endif
+    const int hb = PART == 1 ? 0 : hh * 2048;
+    uint qw[16];
+    if (PART == 0 || s < 6) {
+        float ss = 0.0;
+        [[unroll]] for (int j = 0; j < HC; ++j) { const vec2 v = vec2(unpackFloat2x16(x[j])); ss += v.x * v.x, ss += v.y * v.y; }
+        const float rs = inversesqrt(ss / float(C));
+        [[unroll]] for (int j = 0; j < HC; ++j) { const vec2 v = vec2(unpackFloat2x16(x[j])) * rs; x[j] = PKO(v.x, v.y); }
+        // Q (kept), K, V (to S) of the head, 16 rows a pass
+        [[unroll]] for (int j = 0; j < 16; ++j) qw[j] = 0u;
+        const int p0 = PART == 1 ? 2 * (s >> 1) : LIN * 4;   // PART 1: waves 0, 1 Q (and the attention), 2, 3 K, 4, 5 V
+        [[dont_unroll]] for (int pn = p0; pn < (PART == 1 ? p0 + 2 : 6); ++pn) {
+            const int n0 = (pn >> 1) * X + 32 * hh + 16 * (pn & 1);
+            [[unroll]] for (int j = 0; j < HC; ++j) x[j] += ZERO;
+            float a[16];
+            [[unroll]] for (int i = 0; i < 16; ++i) a[i] = 0.0;
+            ROWS(a, 16, p.o_qkv / 16 + n0 * (C / 8), C / 8, x, HC)
+            if (pn < 4) {
+                uint w[8];
+                [[unroll]] for (int j = 0; j < 8; ++j) {
+                    const uint v = packFloat2x16(f16vec2(a[2 * j], a[2 * j + 1]));
+                    qw[j] = pn == 0 ? v : qw[j], qw[8 + j] = pn == 1 ? v : qw[8 + j];
+                    w[j] = v;
+                }
+                if (pn >= 2) [[unroll]] for (int j = 0; j < 8; ++j) S[hb + q * 16 + 8 * (pn & 1) + j] = w[j];
+            } else {   // V as pairs of tokens (2 kp, 2 kp + 1) by channel, [kp][32]: the even lane channels 0..15, the odd 16..31
+                uint v[16];
+                [[unroll]] for (int j = 0; j < 16; ++j) {
+                    const float e = subgroupShuffleXor(a[j], 1u);
+                    v[j] = packFloat2x16(od ? f16vec2(e, a[j]) : f16vec2(a[j], e));
+                }
+                if (od == (pn == 5)) [[unroll]] for (int j = 0; j < 16; ++j) S[hb + 1024 + q * 16 + j] = v[j];
+            }
+        }
+    }
+    barrier();
+    uint ow[16];   // O of the head, f16 pairs
+    if (PART == 0 || s < 2) {
+#if LIN
+        // O = P V, P [q][k] f16 from the blob (scalar): lane = channel, o[i] of the half's 32 tokens
+        float o[32];
+        uint vc[32];
+        [[unroll]] for (int k = 0; k < 32; ++k) vc[k] = S[hb + 1024 + k * 32 + l];
+        [[unroll]] for (int i = 0; i < 32; ++i) o[i] = 0.0;
+        ROWS(o, 32, p.o_tab / 16 + (64 * hh + 32 * t) * 8, 8, vc, 32)
+        // back to a token per lane: the even lane packs tokens 0..15 of channels l, l + 1, the odd 16..31; through S after
+        // the barrier below
+        [[unroll]] for (int j = 0; j < 16; ++j) {
+            const float e = subgroupShuffleXor(od ? o[j] : o[j + 16], 1u);
+            ow[j] = od ? packFloat2x16(f16vec2(e, o[j + 16])) : packFloat2x16(f16vec2(o[j], e));
+        }
+#else
+        // weights of the lane's query: the own half's 32 keys (sc 0..31), then the other's
+        const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
+        const int tr = p.o_tab / 16 + (64 * hh + q) * 16;
+        float sc[64], sum = 0.0;
+        [[unroll]] for (int k = 0; k < 64; ++k) sc[k] = 0.0;
+        [[dont_unroll]] for (int u = 0; u < 64 / KP; ++u) {   // KP keys a pass
+            const int th = t ^ (u * KP / 32), k0 = u * KP % 32;
+            uint kw[16];
+            [[unroll]] for (int j = 0; j < 16; ++j) kw[j] = S[hb + (32 * th + l) * 16 + j], qw[j] += ZERO;
+            [[unroll]] for (int k4 = 0; k4 < KP / 4; ++k4) {
+                const vec4 tb = uintBitsToFloat(U4a(p.wb).v[tr + 8 * th + k0 / 4 + k4]);
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    const int k = 4 * k4 + i;
+                    float a = 0.0;
+                    [[unroll]] for (int j = 0; j < 16; ++j) a = d2(subgroupBroadcast(kw[j], uint(k0 + k)), qw[j], a);
+                    const float z = clamp(a + tb[i], -CAP, CAP), e = exp2(z + C3 * z * z * z + D);
+                    sum += e;
+                    [[unroll]] for (int v = 0; v < 64 / KP; ++v) sc[KP * v + k] = u == v ? e : sc[KP * v + k];
+                }
+            }
+        }
+        const float inv = 1.0 / sum;
+        uint pw[32];
+        [[unroll]] for (int k = 0; k < 32; ++k) pw[k] = packFloat2x16(f16vec2(sc[2 * k] * inv, sc[2 * k + 1] * inv));
+        float o[32];
+        [[unroll]] for (int c = 0; c < 32; ++c) o[c] = 0.0;
+        [[dont_unroll]] for (int u = 0; u < 2; ++u) {
+            uint vw[16], y[16];
+            [[unroll]] for (int j = 0; j < 16; ++j) vw[j] = S[hb + 1024 + (32 * (t ^ u) + l) * 16 + j], y[j] = (u == 0 ? pw[j] : pw[16 + j]) + ZERO;
+            [[unroll]] for (int c = 0; c < 32; ++c)
+                [[unroll]] for (int k = 0; k < 16; ++k) o[c] = d2(subgroupBroadcast(vw[c & 15], uint(2 * k + (c >> 4))), y[k], o[c]);
+        }
+        [[unroll]] for (int j = 0; j < 16; ++j) ow[j] = packFloat2x16(f16vec2(o[2 * j], o[2 * j + 1]));
+#endif
+#if PART == 1
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            U4a(p.obuf).v[((win * 64u + uint(q)) * uint(H) + uint(hh)) * 4u + uint(j)] = uvec4(ow[4 * j], ow[4 * j + 1], ow[4 * j + 2], ow[4 * j + 3]);
+#endif
+    }
+#endif   // PART != 2
+
+#if PART != 1
+#if PART == 2
+    [[unroll]] for (int j = 0; j < X / 8; ++j) {   // O of every head; each wave of the token a part
+        const uvec4 d = U4a(p.obuf).v[(win * 64u + uint(q)) * uint(X / 8) + uint(j)];
+        if (j % G == g) S[ql * (X / 2) + 4 * j] = d.x, S[ql * (X / 2) + 4 * j + 1] = d.y, S[ql * (X / 2) + 4 * j + 2] = d.z, S[ql * (X / 2) + 4 * j + 3] = d.w;
+    }
+    barrier();
+#else
+    barrier();   // K and V of the other half read: O goes over them
+#if LIN
+    [[unroll]] for (int j = 0; j < 16; ++j) S[(32 * t + j + (od ? 16 : 0)) * (X / 2) + 16 * hh + (l >> 1)] = ow[j];
+#else
+    [[unroll]] for (int j = 0; j < 16; ++j) S[q * (X / 2) + 16 * hh + j] = ow[j];
+#endif
+    barrier();
+#endif
+    float acc[CO];
+    const int c0 = g * CO;
+    [[unroll]] for (int i = 0; i < CO / 2; ++i) {
+        const vec2 v = vec2(unpackFloat2x16(xo[i]));
+        acc[2 * i] = v.x + wf32(p.o_bo, c0 + 2 * i), acc[2 * i + 1] = v.y + wf32(p.o_bo, c0 + 2 * i + 1);
+    }
+    ROWS_S(acc, CO, p.o_wo / 16 + c0 * (X / 8), X / 8, ql * (X / 2), X / 2)   // x1 = input + bo + Wo O
+    [[unroll]] for (int i = 0; i < CO / 2; ++i) S[X1 + ql * HC + c0 / 2 + i] = packFloat2x16(f16vec2(acc[2 * i], acc[2 * i + 1]));
+    [[unroll]] for (int i = 0; i < CO; ++i) acc[i] += wf32(p.o_b2, c0 + i);
+    barrier();   // x1 whole for the other waves of the token; the hidden neurons go over O
+#ifdef XR
+    [[unroll]] for (int j = 0; j < HC; ++j) x[j] = S[X1 + ql * HC + j];
+    barrier();
+#endif
+    [[dont_unroll]] for (int r0 = 0; r0 < 4 * C; r0 += CHN) {
+        // h = gelu(W1 x1 + b1), the wave's share of the round, 16 neurons a pass
+        [[dont_unroll]] for (int k = 0; k < CHN / G; k += 16) {
+            const int n0 = r0 + g * (CHN / G) + k;
+            float a[16];
+            [[unroll]] for (int i = 0; i < 16; ++i) a[i] = 0.0;
+#ifdef XR
+            [[unroll]] for (int j = 0; j < HC; ++j) x[j] += ZERO;
+            ROWS(a, 16, p.o_w1 / 16 + n0 * (C / 8), C / 8, x, HC)
+#else
+            ROWS_S(a, 16, p.o_w1 / 16 + n0 * (C / 8), C / 8, X1 + ql * HC, HC)
+#endif
+            [[unroll]] for (int i = 0; i < 16; ++i) a[i] = gelu_poly(a[i] + wf32(p.o_b1, n0 + i));
+            [[unroll]] for (int i = 0; i < 8; ++i) S[ql * (CHN / 2) + (n0 - r0) / 2 + i] = packFloat2x16(f16vec2(a[2 * i], a[2 * i + 1]));
+        }
+        barrier();
+        ROWS_S(acc, CO, p.o_w2 / 16 + c0 * (4 * C / 8) + r0 / 8, 4 * C / 8, ql * (CHN / 2), CHN / 2)   // acc += W2 h
+        barrier();
+    }
+    // the output, and the merge's input
+    {
+        const bool inside = Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h;
+        uvec4 d[CO / 8];
+        [[unroll]] for (int j = 0; j < CO / 8; ++j)
+            d[j] = PK8(acc[8 * j], acc[8 * j + 1], acc[8 * j + 2], acc[8 * j + 3], acc[8 * j + 4], acc[8 * j + 5], acc[8 * j + 6], acc[8 * j + 7]);
+        if (inside) [[unroll]] for (int j = 0; j < CO / 8; ++j) U4a(p.out_).v[(Yi * p.w + Xi) * (C / 8) + c0 / 8 + j] = d[j];
+#ifdef FUSE_MERGE
+        [[unroll]] for (int j = 0; j < CO / 8; ++j) {
+            const int o = ql * HC + c0 / 2 + 4 * j;
+            S[o] = d[j].x, S[o + 1] = d[j].y, S[o + 2] = d[j].z, S[o + 3] = d[j].w;
+        }
+#endif
+    }
+#ifdef FUSE_MERGE
+    barrier();
+    {   // merge 2x2: lane = low resolution pixel (the workgroup has 16, PART 2 8), a wave 8 outputs a pass
+        const int np = TK / 4, ml = l & (np - 1), m = ml + (PART == 2 ? 8 * t : 0);
+        const int px = bx + (m & 3), py = by + (m >> 2);
+        const bool mine = l < np && px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2;
+        [[dont_unroll]] for (int n0 = 8 * s; n0 < NOUT; n0 += 8 * NW) {
+            float a[8];
+            [[unroll]] for (int i = 0; i < 8; ++i) a[i] = 0.0;
+            [[dont_unroll]] for (int ps = 0; ps < 4; ++ps) {
+                const int qt = 8 * (2 * (ml >> 2) + (ps >> 1)) + 2 * (ml & 3) + (ps & 1);
+                ROWS_S(a, 8, p.o_wf / 16 + n0 * (4 * C / 8) + ps * (C / 8), 4 * C / 8, qt * HC, HC)
+            }
+            [[unroll]] for (int i = 0; i < 8; ++i) a[i] += wf32(p.o_bf, n0 + i);
+            if (mine) U4a(p.out2).v[(py * (p.w / 2) + px) * (NOUT / 8) + n0 / 8] = PK8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+        }
+    }
+#endif
+#endif   // PART != 1
+}

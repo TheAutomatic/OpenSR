@@ -22,11 +22,19 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_spirv_intrinsics : require
 #include "hl_common.glsl"
+#include "osr_pack.glsl"
 // hl_sat with the NaN case folded into the max: GLSL.std.450 NMax / NMin return the other operand when one is NaN,
 // so NaN -> 0 as before, in one or two instructions instead of max + compare + select
 spirv_instruction(set = "GLSL.std.450", id = 79) float hl_nmin(float a, float b);
 spirv_instruction(set = "GLSL.std.450", id = 80) float hl_nmax(float a, float b);
 float hl_satn(float x) { return hl_nmin(hl_nmax(x, 0.0), 1.0); }
+// Output colour inside the f16 range: a highlight past 65504 (low exposure) became infinity, which a game's bloom or
+// blur spreads over the screen (CONTROL Resonant); L / M stop at 65504 in rrl_down
+float hl_fin(float x) { return isnan(x) ? 0.0 : clamp(x, -65504.0, 65504.0); }
+// f32 -> f16 toward zero, as the formatted surface stores of the original (output, chroma history, hidden state; the
+// luma history is converted to nearest and stored as bits): the f32 bits below the f16 mantissa cleared, then an exact
+// conversion (normal f16 range). To nearest every second value is 1 ulp above the RTX's
+f16vec4 hl_rz(vec4 x) { return f16vec4(uintBitsToFloat(floatBitsToUint(x) & 0xFFFFE000u)); }
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer HlOutP {
@@ -51,7 +59,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
     ivec2 obase;        // output subrect origin
     ivec2 osize;
     int nw, nh, pitch, opitch;   // network size, row pitch of the render inputs, of the output
-    int chw, chh, mvpitch, pad2; // chroma history size (luma history is twice that); row pitch of the MV (MVHI)
+    int chw, chh, mvpitch;      // chroma history size (luma history is twice that); row pitch of the MV (MVHI)
+    int ofmt;           // 0: f16 rgba into outp; else the game's format (osr_pack.glsl), opitch = row bytes
     vec4 hc;            // f16 constants: c60, 1 / (1 - c60), bin scale, -8 / hscale.x
     vec4 hc2;           // -8 / hscale.y
     uint64_t color;     // f16 rgba
@@ -70,6 +79,52 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
     int odirect;        // VIEWS: 1 = store into the game's output texture (rgba16f UAV) at obase, 0 = into outp
 };
 layout(push_constant) uniform PC { OSR_PC0 uint64_t prm; } pc;
+
+#ifdef OSR_RDNA2
+// RX 6000: the driver reads the parameter block with vector loads and keeps every field, and all that is derived from
+// them, in VGPRs (108, 8 waves per SIMD; the RX 9000 driver uses scalar loads). The fields go through
+// subgroupBroadcastFirst into scalar registers once, and the f16 vector stores go out as dwords (the driver split each
+// f16 vector store into 16-bit stores)
+#extension GL_KHR_shader_subgroup_ballot : require
+#define HU(x) subgroupBroadcastFirst(x)
+uint64_t HU64(uint64_t a) { return packUint2x32(subgroupBroadcastFirst(unpackUint2x32(a))); }
+struct HlOutV {
+    vec2 invscale, mvoff, jitofs, scale, hscale, pdlscale, chuv, uv01, expk;
+    float expk1, sharp, alphamin, ageth;
+    int reset, dinv;
+    ivec4 drect, mrect, crect;
+    ivec2 obase, osize;
+    int nw, nh, pitch, opitch, chw, chh, mvpitch, ofmt;
+    vec4 hc, hc2;
+    uint64_t color, depth, mv, expo, chroma, luma, pdl, lut, chroma_o, luma_o, hidden_o, outp;
+    ivec2 corg, dorg, morg;
+    int odirect;
+};
+HlOutV hl_params(HlOutP B) {
+    HlOutV P;
+    P.invscale = HU(B.invscale), P.mvoff = HU(B.mvoff), P.jitofs = HU(B.jitofs), P.scale = HU(B.scale);
+    P.hscale = HU(B.hscale), P.pdlscale = HU(B.pdlscale), P.chuv = HU(B.chuv), P.uv01 = HU(B.uv01), P.expk = HU(B.expk);
+    P.expk1 = HU(B.expk1), P.sharp = HU(B.sharp), P.alphamin = HU(B.alphamin), P.ageth = HU(B.ageth);
+    P.reset = HU(B.reset), P.dinv = HU(B.dinv);
+    P.drect = HU(B.drect), P.mrect = HU(B.mrect), P.crect = HU(B.crect), P.obase = HU(B.obase), P.osize = HU(B.osize);
+    P.nw = HU(B.nw), P.nh = HU(B.nh), P.pitch = HU(B.pitch), P.opitch = HU(B.opitch);
+    P.chw = HU(B.chw), P.chh = HU(B.chh), P.mvpitch = HU(B.mvpitch), P.ofmt = HU(B.ofmt);
+    P.hc = HU(B.hc), P.hc2 = HU(B.hc2);
+    P.color = HU64(B.color), P.depth = HU64(B.depth), P.mv = HU64(B.mv), P.expo = HU64(B.expo);
+    P.chroma = HU64(B.chroma), P.luma = HU64(B.luma), P.pdl = HU64(B.pdl), P.lut = HU64(B.lut);
+    P.chroma_o = HU64(B.chroma_o), P.luma_o = HU64(B.luma_o), P.hidden_o = HU64(B.hidden_o), P.outp = HU64(B.outp);
+#ifdef VIEWS
+    P.corg = HU(B.corg), P.dorg = HU(B.dorg), P.morg = HU(B.morg), P.odirect = HU(B.odirect);
+#endif
+    return P;
+}
+#define HlOutQ HlOutV
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer HlU32x2 { uvec2 v[]; };
+uvec2 hl_pk4(f16vec4 v) { return uvec2(packFloat2x16(v.xy), packFloat2x16(v.zw)); }
+#else
+#define HU(x) (x)
+#define HlOutQ HlOutP
+#endif
 
 shared f16vec4 sColor[24 * 24];
 shared float sDepth[24 * 24];
@@ -130,7 +185,7 @@ float fwd_tm(float x) {
 // luma history texel, soft-clamped above 0.99: v < 0.99 ? v : s is min(v, s) (slope 0.001 < 1: s > v below 0.99, s <= v
 // above; NaN and infinities too), the same bits on all 65536 f16 texel values (checked on RDNA4), one instruction
 // instead of compare + select
-float luma_at(HlOutP P, int x, int y) {
+float luma_at(HlOutQ P, int x, int y) {
     float v = hl_ld1(P.luma, 2 * P.chw, 2 * P.chh, x, y);
     precise float s = fma(v + uintBitsToFloat(0xBF7D70A4u), uintBitsToFloat(0x3A83126Fu), uintBitsToFloat(0x3F7D70A4u));
     return min(v, s);
@@ -183,12 +238,16 @@ void hl_filter(int i0, float16_t mc0, float16_t sl, f16vec4 smin16, f16vec4 smaj
 }
 
 void main() {
+#ifdef OSR_RDNA2
+    const HlOutV P = hl_params(HlOutP(pc.prm));
+#else
     HlOutP P = HlOutP(pc.prm);
+#endif
     // the fields read after the first store, loaded up front: a store through a buffer reference may alias P, so the
     // compiler turns every later read of P into a vector load waited on in place (a dozen round trips at the end)
     const uint64_t luma_o = P.luma_o, chroma_o = P.chroma_o, outp = P.outp, hidden_o = P.hidden_o, pdl = P.pdl;
     const ivec2 obase = P.obase, osize = P.osize;
-    const int opitch = P.opitch, nw = P.nw, nh = P.nh, chw = P.chw;
+    const int opitch = P.opitch, nw = P.nw, nh = P.nh, chw = P.chw, ofmt = P.ofmt;
 #ifdef VIEWS
     const int odirect = P.odirect;
 #endif
@@ -202,23 +261,23 @@ void main() {
     precise float b0 = fma(float(r2) + 0.5, P.scale.y, P.jitofs.y);
     precise float a1 = fma(float(r1 | 15) + 0.5, P.scale.x, P.jitofs.x);
     precise float b1 = fma(float(r2 | 15) + 0.5, P.scale.y, P.jitofs.y);
-    int t0x = hl_round(a0) - 4, t0y = hl_round(b0) - 4;
-    int tw = hl_round(a1) + 4 - t0x + 1, th = hl_round(b1) + 4 - t0y + 1;
+    int t0x = HU(hl_round(a0) - 4), t0y = HU(hl_round(b0) - 4);
+    int tw = HU(hl_round(a1) + 4 - t0x + 1), th = HU(hl_round(b1) + 4 - t0y + 1);
 
     // exposure
     HlF32 E = HlF32(P.expo);
-    float e0 = hl_expo(E.v[3]), e1 = hl_expo(E.v[4]);
+    float e0 = hl_expo(HU(E.v[3])), e1 = hl_expo(HU(E.v[4]));
     precise float f497 = P.expk.x * e1;
     precise float f503 = P.expk.x * e0;
     precise float f505 = P.expk1 * f503;
-    float k1 = f505 == 0.0 ? 1.0 : f505;
-    float k2 = divn(f503, f497);
+    float k1 = HU(f505 == 0.0 ? 1.0 : f505);
+    float k2 = HU(divn(f503, f497));
     precise float k2m1 = k2 - 1.0;
 
     // tile: tone-mapped YCoCg + alpha, depth. row = i / tw through the f32 reciprocal: (i + 0.5) / tw is at least
     // 0.5 / 24 away from an integer (i < 576, tw <= 24) and the product is off by far less, so the truncation is exact
     // (an integer division by a non-constant is a ~15-instruction sequence)
-    float rtw = 1.0 / float(tw);
+    float rtw = HU(1.0 / float(tw));
     for (int i = tid; i < tw * th; i += 256) {
         int row = int((float(i) + 0.5) * rtw), col = i - row * tw;
         int x = col + t0x, y = row + t0y;
@@ -228,7 +287,7 @@ void main() {
 #else
         vec4 c = vec4(HlF16x4(hl_el(P.color, hl_mul16(cy, P.pitch) + cx, 8u)).v[0]);
 #endif
-        vec3 m = max(c.xyz, vec3(0.0));
+        vec3 m = hl_fincol(c.xyz);
         precise float r4 = m.x * 0.25;
         precise float g2 = m.y * 0.5;
         precise float b4 = m.z * 0.25;
@@ -325,7 +384,11 @@ void main() {
     bool invalid = P.reset != 0 || u01 < 0.0 || u01 > 1.0 || v01 > 1.0 || v01 < 0.0;
     precise float chu = prev.x * P.chuv.x;
     precise float chv = P.chuv.y * prev.y;
+#ifdef TEX_HIST
+    vec4 hch = hl_bilin4_hw(HL_V_CHROMA, chu, chv);
+#else
     vec4 hch = hl_bilin4(P.chroma, P.chw, P.chh, chu, chv);
+#endif
 
     // luma history: sharpened Catmull-Rom at the 2x2 luma samples (2x resolution), 5x5 texels
     vec4 lh;    // samples (0,0), (1,0), (0,1), (1,1)
@@ -565,8 +628,13 @@ void main() {
         lst[s] = lnew[s] < uintBitsToFloat(0x3F7D70A4u) ? lnew[s] : t;
     }
     int lw = 2 * chw;
+#ifdef OSR_RDNA2
+    HlU32(hl_el(luma_o, (hl_mul16(2 * oy, lw) + 2 * ox) >> 1, 4u)).v[0] = packFloat2x16(f16vec2(lst.xy));
+    HlU32(hl_el(luma_o, (hl_mul16(2 * oy + 1, lw) + 2 * ox) >> 1, 4u)).v[0] = packFloat2x16(f16vec2(lst.zw));
+#else
     HlF16x2(hl_el(luma_o, (hl_mul16(2 * oy, lw) + 2 * ox) >> 1, 4u)).v[0] = f16vec2(lst.xy);
     HlF16x2(hl_el(luma_o, (hl_mul16(2 * oy + 1, lw) + 2 * ox) >> 1, 4u)).v[0] = f16vec2(lst.zw);
+#endif
 
     // new chroma (as a ratio to luma), output colour
     precise float omac = 1.0 - achroma;
@@ -595,12 +663,22 @@ void main() {
         precise float G = Cgo + fma(Coo, 0.0, Yo);
         precise float B = (Yo - Coo) - Cgo;
         if (ox < osize.x && oy < osize.y) {
+            const f16vec4 px = hl_rz(vec4(hl_fin(R), hl_fin(G), hl_fin(B), cb.w));
+#ifdef OPACK   // *_p_v: the game's RGBA8 / BGRA8 / RGB10A2 / R11G11B10F texture, the bits osr_pack would write
+            imageStore(hl_outs_p[0], obase + ivec2(ox, oy), osr_pack_value(ofmt, vec4(px)));
+#else
 #ifdef VIEWS
             // the f16 value stored as is (rgba16f UAV: the store conversion of an f16 value is exact)
-            if (odirect != 0) imageStore(hl_outs[0], obase + ivec2(ox, oy), vec4(f16vec4(R, G, B, cb.w)));
+            if (odirect != 0) imageStore(hl_outs[0], obase + ivec2(ox, oy), vec4(px));
             else
 #endif
-            HlF16x4(hl_el(outp, hl_mul16(obase.y + oy, opitch) + obase.x + ox, 8u)).v[0] = f16vec4(R, G, B, cb.w);
+            if (ofmt != 0) osr_pack_store(outp + uint64_t(uint(oy) * uint(opitch)), uint(ox), ofmt, vec4(px));
+#ifdef OSR_RDNA2
+            else HlU32x2(hl_el(outp, hl_mul16(obase.y + oy, opitch) + obase.x + ox, 8u)).v[0] = hl_pk4(px);
+#else
+            else HlF16x4(hl_el(outp, hl_mul16(obase.y + oy, opitch) + obase.x + ox, 8u)).v[0] = px;
+#endif
+#endif
         }
     }
 
@@ -619,7 +697,13 @@ void main() {
         float s = m > l ? divn(l, m) : 1.0;
         precise float a = oco * s;
         precise float b = ocg * s;
-        HlF16x4(hl_el(chroma_o, hl_mul16(oy, chw) + ox, 8u)).v[0] = f16vec4(l, a, b, hl_satn(agenew));
+#ifdef TEX_HIST   // the f16 values (cut toward zero) stored as they are (the store conversion of an f16 value is exact)
+        imageStore(hl_outs[1], ivec2(ox, oy), vec4(hl_rz(vec4(l, a, b, hl_satn(agenew)))));
+#elif defined(OSR_RDNA2)
+        HlU32x2(hl_el(chroma_o, hl_mul16(oy, chw) + ox, 8u)).v[0] = hl_pk4(hl_rz(vec4(l, a, b, hl_satn(agenew))));
+#else
+        HlF16x4(hl_el(chroma_o, hl_mul16(oy, chw) + ox, 8u)).v[0] = hl_rz(vec4(l, a, b, hl_satn(agenew)));
+#endif
     }
 
     // hidden state: per sub-position, mean of channels 3..7, normalised with 1
@@ -636,6 +720,12 @@ void main() {
         precise float n2 = fma(hm.w, hm.w, fma(hm.z, hm.z, fma(hm.x, hm.x, hm.y * hm.y))) + 1.0;
         float rs = inversesqrt(n2);
         precise vec4 o = hm * rs;
-        HlF16x4(hl_el(hidden_o, hl_mul16(oy, nw) + ox, 8u)).v[0] = f16vec4(o);
+#ifdef TEX_HIST
+        imageStore(hl_outs[2], ivec2(ox, oy), vec4(hl_rz(o)));
+#elif defined(OSR_RDNA2)
+        HlU32x2(hl_el(hidden_o, hl_mul16(oy, nw) + ox, 8u)).v[0] = hl_pk4(hl_rz(o));
+#else
+        HlF16x4(hl_el(hidden_o, hl_mul16(oy, nw) + ox, 8u)).v[0] = hl_rz(o);
+#endif
     }
 }

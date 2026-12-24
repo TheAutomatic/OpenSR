@@ -1,0 +1,5 @@
+LIBRARY "opensr-amd.asi"
+EXPORTS
+    InitializeASI
+    OptiPluginInit
+    OsrGetApi
