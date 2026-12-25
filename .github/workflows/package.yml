@@ -11,6 +11,11 @@ on:
         required: false
         default: ''
         type: string
+      draft_tag:
+        description: 'Optional tag name (e.g. v0.1.4plus1) to attach/create a draft prerelease without pushing a git tag'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -66,7 +71,7 @@ jobs:
           OPENSR_BUILD_RDNA2: '0'
           OPENSR_SIGN: '1'
           OPENSR_PACKAGE_ZIP: '1'
-          OPENSR_PACKAGE_NAME: ${{ inputs.package_name }}
+          OPENSR_PACKAGE_NAME: ${{ inputs.package_name != '' && inputs.package_name || (inputs.draft_tag != '' && format('OpenSR-{0}-OptiScaler', inputs.draft_tag) || '') }}
         run: |
           bash asi/build/build_asi.sh build/asi
 
@@ -156,3 +161,34 @@ jobs:
             -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/TheAutomatic/dlss-5-amd-project/actions/workflows/sync-manifest.yml/dispatches \
             -d "$payload"
+
+  github-draft-release:
+    needs: build-and-package
+    if: github.event_name == 'workflow_dispatch' && inputs.draft_tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download packaged release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: OpenSR-OptiScaler-Package
+          path: dist
+
+      - name: Upload assets to draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT_TAG: ${{ inputs.draft_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" dist/*.zip dist/*.sha256 --clobber
+          else
+            gh release create "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" dist/*.zip dist/*.sha256 \
+              --draft \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "OpenSR ${DRAFT_TAG} (OptiScaler Plugin)" \
+              --generate-notes
+          fi
