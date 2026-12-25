@@ -165,25 +165,6 @@ if(OSR_RDNA2)   # RX 6000: int8 variants (OSR_I8, osr_frag.glsl), the RX 6000 de
     spv(blk_dec2_i8 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=96 OSR_I8=1)
     spv(blk_dec1_i8 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=64 OSR_I8=1)
 endif()
-# RX 6000: one token per lane (model_k.cpp lanes). WVM: the weights by a vector load and readlane (osr_lane.glsl). Scalar
-# loads are 8 % faster on an RX 6800, but gave wrong pictures there under a lowered voltage and these did not (kit 10)
-if(OSR_RDNA2)
-    spv(blk_enc0_l ${GPU_SH}/pwin_reg_r2.comp C=32 H=2 MODE=1 FUSE_MERGE=1 NOUT=64 WVM=1)
-    spv(blk_dec0_l ${GPU_SH}/pwin_reg_r2.comp C=32 H=2 MODE=2 IN32=1 CIN=64 FUSE_PDL=1 WVM=1)
-    set(LANE ${GPU_SH}/pwin_lane.comp)
-    spv(blk_enc1_l ${LANE} C=64 H=2 G=2 LIN=1 MODE=0 CHN=128 XR=1 FUSE_MERGE=1 NOUT=64 WVM=1)
-    spv(blk_enc2_l ${LANE} C=64 H=2 G=2 LIN=0 MODE=0 CHN=128 XR=1 FUSE_MERGE=1 NOUT=96)
-    spv(blk_enc3_l ${LANE} C=96 H=4 G=4 LIN=0 MODE=0 CHN=384 FUSE_MERGE=1 NOUT=128 WVM=1)
-    spv(blk_enc4_la ${LANE} PART=1 C=128 H=4 G=1 NW=6 LIN=0 MODE=0 CHN=512)
-    spv(blk_enc4_lb ${LANE} PART=2 C=128 H=4 G=8 LIN=0 MODE=0 CHN=512 FUSE_MERGE=1 NOUT=160 WVM=1)
-    spv(blk_dec5_la ${LANE} PART=1 C=160 H=8 G=1 NW=6 LIN=0 MODE=0 CHN=640)
-    spv(blk_dec5_lb ${LANE} PART=2 C=160 H=8 G=10 LIN=0 MODE=0 CHN=640 WVM=1)
-    spv(blk_dec4_la ${LANE} PART=1 C=128 H=4 G=1 NW=12 LIN=0 MODE=2 CIN=160 CHN=512)
-    spv(blk_dec4_lb ${LANE} PART=2 C=128 H=4 G=8 LIN=0 MODE=2 CIN=160 CHN=512 WVM=1)
-    spv(blk_dec3_l ${LANE} C=96 H=4 G=4 LIN=0 MODE=2 CIN=128 CHN=384 WVM=1)
-    spv(blk_dec2_l ${LANE} C=64 H=2 G=2 LIN=0 MODE=2 CIN=96 CHN=128 XR=1)
-    spv(blk_dec1_l ${LANE} C=64 H=2 G=2 LIN=0 MODE=2 CIN=64 CHN=128 XR=1 WVM=1)
-endif()
 # enc4, dec5, dec4 split by head (model_k.cpp): pwin_head.comp (window, head) writes O, pwin_tok.comp OBUF (window,
 # token block) runs Wo, the MLP and the output
 # RX 6000: a workgroup of 512 threads leaves 128 VGPRs a lane (CU mode, 8 waves a SIMD) and the RX 6800 driver spilled

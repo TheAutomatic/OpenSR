@@ -164,16 +164,6 @@ if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     mkdir -p -- "$stage/opensr-amd/shaders-gfx11/aco"
     cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"
 fi
-build_rdna2=${OPENSR_BUILD_RDNA2:-0}
-spirv_opt=${OPENSR_SPIRV_OPT:-$(command -v spirv-opt || true)}
-if [[ "$build_rdna2" == "auto" ]]; then
-    [[ -n "$spirv_opt" ]] && build_rdna2=1 || build_rdna2=0
-fi
-if [[ "$build_rdna2" == "1" ]]; then
-    [[ -n "$spirv_opt" ]] || { echo "FATAL: OPENSR_BUILD_RDNA2=1 requires spirv-opt" >&2; exit 1; }
-    python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx103" --rdna2 --spirv-opt "$spirv_opt" --jobs "$jobs" --prune
-    python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders-gfx103" "$stage/opensr-amd/shaders-gfx103/radv"
-fi
 python3 asi/build/make_lang.py "$stage/opensr-amd/lang/English.txt" asi/src/osr_opti_plugin.cpp
 cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt asi/lang/pt-BR.txt "$stage/opensr-amd/lang/"
 cp -- asi/lang/fonts/README.txt asi/lang/fonts/Noto-CJK-LICENSE.txt "$stage/opensr-amd/lang/fonts/"
@@ -191,7 +181,7 @@ cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
 cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
 cp -- asi/package/README_OpenSR.txt "$stage/README_OpenSR.txt"
 
-# Post-stage completeness checks for RDNA4 + RDNA3 + RDNA2 + RADV + OPACK + i18n + legal assets
+# Post-stage completeness checks for RDNA4 + RDNA3 + RADV + OPACK + i18n + legal assets
 for req in \
     "$stage/README_OpenSR.txt" \
     "$stage/opensr-amd/shaders/osr_pack.spv" \
@@ -227,18 +217,6 @@ if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
         "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"; do
         if [[ ! -s "$req" ]]; then
             echo "FATAL: missing required RDNA3 staged asset: $req" >&2
-            exit 1
-        fi
-    done
-fi
-if [[ "$build_rdna2" == "1" ]]; then
-    for req in \
-        "$stage/opensr-amd/shaders-gfx103/rdna2.txt" \
-        "$stage/opensr-amd/shaders-gfx103/osr_pack.spv" \
-        "$stage/opensr-amd/shaders-gfx103/blk_enc0_l.spv" \
-        "$stage/opensr-amd/shaders-gfx103/radv/blk_enc0_l.spv"; do
-        if [[ ! -s "$req" ]]; then
-            echo "FATAL: missing required RDNA2 staged asset: $req" >&2
             exit 1
         fi
     done
@@ -289,7 +267,7 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
         if [[ "$exact_tag" == v* ]]; then
             pkg_name="OpenSR-${exact_tag}-OptiScaler"
         else
-            pkg_name="OpenSR-v0.1.4-${stamp}-OptiScaler"
+            pkg_name="OpenSR-v0.1.5-${stamp}-OptiScaler"
         fi
     fi
     mkdir -p -- dist

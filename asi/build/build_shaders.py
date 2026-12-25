@@ -1,63 +1,28 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Compiles all OpenSR SPIR-V kernels (exact parity with runtime/CMakeLists.txt v0.1.4) in parallel.
-Usage: build_shaders.py <glslangValidator> <repo_root> <out_dir> [--gfx11 | --rdna2] [--spirv-opt PATH] [--no-radv] [--jobs N] [--prune]
+"""Compiles all OpenSR SPIR-V kernels (exact parity with runtime/CMakeLists.txt v0.1.5) in parallel.
+Usage: build_shaders.py <glslangValidator> <repo_root> <out_dir> [--gfx11] [--no-radv] [--jobs N] [--prune]
 """
 import argparse
 import os
 import re
-import shutil
-import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-UNROLL_PASSES = [
-    "--merge-return", "--inline-entry-points-exhaustive", "--eliminate-dead-functions",
-    "--private-to-local", "--eliminate-local-single-block", "--eliminate-local-single-store",
-    "--ssa-rewrite", "--ccp", "--loop-unroll", "--ccp", "--simplify-instructions",
-    "--eliminate-dead-branches", "--merge-blocks", "--eliminate-dead-code-aggressive",
-]
-LANE_EXTRA_PASSES = [
-    "--scalar-replacement=0", "--ssa-rewrite", "--simplify-instructions",
-    "--redundancy-elimination", "--eliminate-dead-code-aggressive",
-    "--strip-debug", "--compact-ids",
-]
 
-
-def mark_spv_loops_unroll(path: Path) -> None:
-    """Marks every OpLoopMerge with LoopControl None as Unroll (parity with runtime/cmake/spv_unroll.py)."""
-    raw = path.read_bytes()
-    w = list(struct.unpack(f"<{len(raw) // 4}I", raw))
-    i = 5
-    while i < len(w):
-        n, op = w[i] >> 16, w[i] & 0xFFFF
-        if op == 246 and w[i + 3] == 0:  # OpLoopMerge, LoopControl None
-            w[i + 3] = 1
-        i += n or 1
-    path.write_bytes(struct.pack(f"<{len(w)}I", *w))
-
-
-def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, rdna2: bool, build_radv: bool):
+def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, build_radv: bool):
     specs = []
-    frag_defs = ["OSR_RDNA2=1"] if rdna2 else (["OSR_GFX11=1"] if gfx11 else [])
+    frag_defs = ["OSR_GFX11=1"] if gfx11 else []
 
     def spv(name: str, src: Path, *defs: str):
         if frag_defs and ("f8" in name or "tlay" in name):
             return
-        if rdna2 and name.startswith("rrl_"):
-            return
         dlist = frag_defs + list(defs)
-        if rdna2 and name in ("blk_enc1", "blk_dec1", "blk_dec1_i8"):
-            dlist.append("R2DE=1")
-        is_lane = bool(re.match(r"^blk_.*_l[ab]?$", name))
-        specs.append((f"{name}.spv", src, dlist, rdna2, is_lane))
-        if build_radv:
-            if rdna2 and is_lane:
-                specs.append((f"radv/{name}.spv", src, dlist + ["OSR_ACO=1"], True, True))
-            elif not rdna2 and re.match(r"^(blk_|rrl_blk|rrl_fc)", name):
-                specs.append((f"radv/{name}.spv", src, dlist + ["OSR_ACO=1"], False, False))
+        specs.append((f"{name}.spv", src, dlist))
+        if build_radv and re.match(r"^(blk_|rrl_blk|rrl_fc)", name):
+            specs.append((f"radv/{name}.spv", src, dlist + ["OSR_ACO=1"]))
 
     # Preset K network blocks
     if gfx11:
@@ -89,39 +54,12 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, rdna2: bool, build_rad
     spv("blk_dec2_f8", gpu_sh / "pwin_block_f8.comp", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=96")
     spv("blk_dec1_f8", gpu_sh / "pwin_block_f8.comp", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=64")
 
-    if rdna2:
-        spv("blk_enc0_i8", gpu_sh / "pwin_reg.comp", "C=32", "H=2", "MODE=1", "FUSE_MERGE=1", "NOUT=64", "OSR_I8=1")
-        spv("blk_dec0_i8", gpu_sh / "pwin_reg.comp", "C=32", "H=2", "MODE=2", "IN32=1", "CIN=64", "FUSE_PDL=1", "OSR_I8=1")
-        spv("blk_enc2_i8", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=96", "OSR_I8=1")
-        spv("blk_dec2_i8", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=96", "OSR_I8=1")
-        spv("blk_dec1_i8", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=64", "OSR_I8=1")
-
-        lane = gpu_sh / "pwin_lane.comp"
-        spv("blk_enc0_l", gpu_sh / "pwin_reg_r2.comp", "C=32", "H=2", "MODE=1", "FUSE_MERGE=1", "NOUT=64", "WVM=1")
-        spv("blk_dec0_l", gpu_sh / "pwin_reg_r2.comp", "C=32", "H=2", "MODE=2", "IN32=1", "CIN=64", "FUSE_PDL=1", "WVM=1")
-        spv("blk_enc1_l", lane, "C=64", "H=2", "G=2", "LIN=1", "MODE=0", "CHN=128", "XR=1", "FUSE_MERGE=1", "NOUT=64", "WVM=1")
-        spv("blk_enc2_l", lane, "C=64", "H=2", "G=2", "LIN=0", "MODE=0", "CHN=128", "XR=1", "FUSE_MERGE=1", "NOUT=96")
-        spv("blk_enc3_l", lane, "C=96", "H=4", "G=4", "LIN=0", "MODE=0", "CHN=384", "FUSE_MERGE=1", "NOUT=128", "WVM=1")
-        spv("blk_enc4_la", lane, "PART=1", "C=128", "H=4", "G=1", "NW=6", "LIN=0", "MODE=0", "CHN=512")
-        spv("blk_enc4_lb", lane, "PART=2", "C=128", "H=4", "G=8", "LIN=0", "MODE=0", "CHN=512", "FUSE_MERGE=1", "NOUT=160", "WVM=1")
-        spv("blk_dec5_la", lane, "PART=1", "C=160", "H=8", "G=1", "NW=6", "LIN=0", "MODE=0", "CHN=640")
-        spv("blk_dec5_lb", lane, "PART=2", "C=160", "H=8", "G=10", "LIN=0", "MODE=0", "CHN=640", "WVM=1")
-        spv("blk_dec4_la", lane, "PART=1", "C=128", "H=4", "G=1", "NW=12", "LIN=0", "MODE=2", "CIN=160", "CHN=512")
-        spv("blk_dec4_lb", lane, "PART=2", "C=128", "H=4", "G=8", "LIN=0", "MODE=2", "CIN=160", "CHN=512", "WVM=1")
-        spv("blk_dec3_l", lane, "C=96", "H=4", "G=4", "LIN=0", "MODE=2", "CIN=128", "CHN=384", "WVM=1")
-        spv("blk_dec2_l", lane, "C=64", "H=2", "G=2", "LIN=0", "MODE=2", "CIN=96", "CHN=128", "XR=1")
-        spv("blk_dec1_l", lane, "C=64", "H=2", "G=2", "LIN=0", "MODE=2", "CIN=64", "CHN=128", "XR=1", "WVM=1")
-
-    nw_head = 16
-    nw_tok = 8 if rdna2 else 16
-    nw_tok160 = 10 if rdna2 else 16
-    nw_dec4a = 8 if rdna2 else 16
-    spv("blk_enc4_a", gpu_sh / "pwin_head.comp", "C=128", "H=4", f"NW={nw_head}")
-    spv("blk_enc4_b", gpu_sh / "pwin_tok.comp", "C=128", "H=4", f"NW={nw_tok}", "OBUF=1", "FUSE_MERGE=1", "NOUT=160")
-    spv("blk_dec5_a", gpu_sh / "pwin_head.comp", "C=160", "H=8", f"NW={nw_head}")
-    spv("blk_dec5_b", gpu_sh / "pwin_tok.comp", "C=160", "H=8", f"NW={nw_tok160}", "OBUF=1")
-    spv("blk_dec4_a", gpu_sh / "pwin_head.comp", "C=128", "H=4", f"NW={nw_dec4a}", "MODE=2", "FUSE_UP=1", "CIN=160")
-    spv("blk_dec4_b", gpu_sh / "pwin_tok.comp", "C=128", "H=4", f"NW={nw_tok}", "OBUF=1", "MODE=2", "FUSE_UP=1", "CIN=160")
+    spv("blk_enc4_a", gpu_sh / "pwin_head.comp", "C=128", "H=4", "NW=16")
+    spv("blk_enc4_b", gpu_sh / "pwin_tok.comp", "C=128", "H=4", "NW=16", "OBUF=1", "FUSE_MERGE=1", "NOUT=160")
+    spv("blk_dec5_a", gpu_sh / "pwin_head.comp", "C=160", "H=8", "NW=16")
+    spv("blk_dec5_b", gpu_sh / "pwin_tok.comp", "C=160", "H=8", "NW=16", "OBUF=1")
+    spv("blk_dec4_a", gpu_sh / "pwin_head.comp", "C=128", "H=4", "NW=16", "MODE=2", "FUSE_UP=1", "CIN=160")
+    spv("blk_dec4_b", gpu_sh / "pwin_tok.comp", "C=128", "H=4", "NW=16", "OBUF=1", "MODE=2", "FUSE_UP=1", "CIN=160")
 
     # Preset K hiluma + views + OPACK + OSR_K_TEX
     spv("hl_input", gpu_sh / "hl_input.comp")
@@ -140,8 +78,7 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, rdna2: bool, build_rad
             defs.append("LDR=1")
         spv(f"hl_input{v}_v", gpu_sh / "hl_input.comp", *defs)
         spv(f"hl_output{v}_v", gpu_sh / "hl_output.comp", *defs)
-        if not rdna2:
-            spv(f"hl_output{v}_p_v", gpu_sh / "hl_output.comp", *defs, "OPACK=1")
+        spv(f"hl_output{v}_p_v", gpu_sh / "hl_output.comp", *defs, "OPACK=1")
     if not frag_defs:
         for v in ("", "_mvhi", "_ldr", "_mvhi_ldr"):
             defs = ["TEX_HIST=1"]
@@ -352,19 +289,11 @@ def main():
     ap.add_argument("glslang")
     ap.add_argument("repo_root")
     ap.add_argument("out_dir")
-    grp = ap.add_mutually_exclusive_group()
-    grp.add_argument("--gfx11", action="store_true", help="Build RX 7000 / RDNA3.5 kernel set")
-    grp.add_argument("--rdna2", action="store_true", help="Build RX 6000 / RDNA2 kernel set (Preset K)")
-    ap.add_argument("--spirv-opt", default="", help="Path to spirv-opt (required for --rdna2)")
+    ap.add_argument("--gfx11", action="store_true", help="Build RX 7000 / RDNA3.5 kernel set")
     ap.add_argument("--no-radv", action="store_true", help="Skip Mesa RADV (OSR_ACO=1) subdirectory kernels")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--prune", action="store_true", help="Remove stale .spv files in out_dir not in current spec")
     args = ap.parse_args()
-
-    spirv_opt = args.spirv_opt or shutil.which("spirv-opt") or ""
-    if args.rdna2 and not spirv_opt:
-        print("FATAL: --rdna2 requires spirv-opt (pass --spirv-opt or install spirv-tools)", file=sys.stderr)
-        return 1
 
     root = Path(args.repo_root).resolve()
     gpu_sh = root / "gpu" / "shaders"
@@ -377,7 +306,7 @@ def main():
     inc_mtime = max((p.stat().st_mtime for p in inc_dir.glob("*.glsl")), default=0.0)
     spec_mtime = Path(__file__).stat().st_mtime
 
-    specs = collect_specs(gpu_sh, rt_sh, args.gfx11, args.rdna2, not args.no_radv)
+    specs = collect_specs(gpu_sh, rt_sh, args.gfx11, not args.no_radv)
     pruned = 0
     if args.prune:
         expected = {rel_out for rel_out, *_ in specs}
@@ -389,35 +318,24 @@ def main():
                     pruned += 1
 
     to_build = []
-    for rel_out, src, defs, unroll, is_lane in specs:
+    for rel_out, src, defs in specs:
         out = out_dir / rel_out
         out.parent.mkdir(parents=True, exist_ok=True)
         src_mtime = max(src.stat().st_mtime, inc_mtime, spec_mtime)
         if out.exists() and out.stat().st_mtime >= src_mtime and out.stat().st_size > 0:
             continue
-        to_build.append((rel_out, src, defs, out, unroll, is_lane))
+        to_build.append((rel_out, src, defs, out))
 
     def compile_one(item):
-        rel_out, src, defs, out, unroll, is_lane = item
-        tmp_out = out.with_name(out.name + ".0") if unroll else out
+        rel_out, src, defs, out = item
         cmd = [args.glslang, "-V", "--target-env", "vulkan1.3", f"-I{inc_dir}"]
         for d in defs:
             cmd.append(f"-D{d}")
-        cmd.extend(["-o", str(tmp_out), str(src)])
+        cmd.extend(["-o", str(out), str(src)])
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
-            tmp_out.unlink(missing_ok=True)
+            out.unlink(missing_ok=True)
             return f"{rel_out}: {r.stdout}\n{r.stderr}"
-        if unroll:
-            try:
-                mark_spv_loops_unroll(tmp_out)
-                passes = UNROLL_PASSES + (LANE_EXTRA_PASSES if is_lane else [])
-                opt_cmd = [spirv_opt, "--target-env=vulkan1.3", "--scalar-block-layout", *passes, str(tmp_out), "-o", str(out)]
-                ro = subprocess.run(opt_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-                if ro.returncode != 0:
-                    return f"{rel_out} (spirv-opt): {ro.stdout}\n{ro.stderr}"
-            finally:
-                tmp_out.unlink(missing_ok=True)
         return None
 
     errors = []
@@ -433,12 +351,10 @@ def main():
             print(e, file=sys.stderr)
         return 1
 
-    if args.rdna2:
-        (out_dir / "rdna2.txt").write_text("kernels built for RDNA2 (RX 6000)\n", encoding="utf-8")
-    elif args.gfx11:
+    if args.gfx11:
         (out_dir / "rdna3.txt").write_text("kernels built for RDNA3 (RX 7000) and RDNA 3.5\n", encoding="utf-8")
 
-    tag = "gfx103" if args.rdna2 else ("gfx11" if args.gfx11 else "rdna4")
+    tag = "gfx11" if args.gfx11 else "rdna4"
     prune_note = f", {pruned} stale pruned" if pruned else ""
     print(f"[{tag}] {len(specs)} SPIR-V shaders ready ({len(to_build)} compiled, {len(specs) - len(to_build)} up-to-date{prune_note}) -> {out_dir}")
     return 0

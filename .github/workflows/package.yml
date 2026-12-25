@@ -12,7 +12,7 @@ on:
         default: ''
         type: string
       draft_tag:
-        description: 'Optional tag name (e.g. v0.1.4plus1) to attach/create a draft prerelease without pushing a git tag'
+        description: 'Optional tag name (e.g. v0.1.5m1) to attach/create a draft prerelease without pushing a git tag'
         required: false
         default: ''
         type: string
@@ -68,7 +68,6 @@ jobs:
         env:
           OPENSR_CLEAN_STAGE: '1'
           OPENSR_BUILD_GFX11: '1'
-          OPENSR_BUILD_RDNA2: '0'
           OPENSR_SIGN: '1'
           OPENSR_PACKAGE_ZIP: '1'
           OPENSR_PACKAGE_NAME: ${{ inputs.package_name != '' && inputs.package_name || (inputs.draft_tag != '' && format('OpenSR-{0}-OptiScaler', inputs.draft_tag) || '') }}
@@ -130,14 +129,23 @@ jobs:
           path: dist
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          name: OpenSR ${{ github.ref_name }} (OptiScaler Plugin)
-          files: |
-            dist/*.zip
-            dist/*.sha256
-          generate_release_notes: true
-          prerelease: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq '(.isDraft == false) and ((.assets | length) > 0)' 2>/dev/null | grep -qx true; then
+            echo "Published release ${TAG} already has assets; skipping overwrite."
+            exit 0
+          fi
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.zip dist/*.sha256 --clobber
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" dist/*.zip dist/*.sha256 \
+              --draft \
+              --title "OpenSR ${TAG} (OptiScaler Plugin)" \
+              --generate-notes
+          fi
 
       - name: Notify RedOtter manifest sync
         continue-on-error: true
@@ -187,7 +195,6 @@ jobs:
           else
             gh release create "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" dist/*.zip dist/*.sha256 \
               --draft \
-              --prerelease \
               --target "$GITHUB_SHA" \
               --title "OpenSR ${DRAFT_TAG} (OptiScaler Plugin)" \
               --generate-notes
