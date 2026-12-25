@@ -254,7 +254,7 @@ void main() {
     return;
 #endif
     const int ofmt = F.ofmt;
-#ifdef OPACK   // *_op_v / *_iop_v: the game's RGBA8 / BGRA8 / RGB10A2 / R11G11B10F texture, the bits osr_pack would write
+#ifdef OPACK   // *_op_v / *_iop_v: the game's texture of another format than rgba16f, the bits osr_pack would write
     imageStore(rrl_outs_p[0], F.obase + ivec2(ox, oy), osr_pack_value(ofmt, vec4(o16)));
     return;
 #endif

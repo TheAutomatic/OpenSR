@@ -25,8 +25,10 @@ struct ID3D12QueryHeap;
 struct ID3D12Resource;
 struct ID3D12DescriptorHeap;
 struct IUnknown;
-struct OsrVkImage;
+struct D3D12_RESOURCE_BARRIER;
+struct OsrTexture;
 struct OsrVkDevice;
+struct OsrVkImage;
 
 namespace osr {
 
@@ -35,6 +37,13 @@ struct Buffer {
     uint64_t addr = 0;
     uint64_t size = 0;
     void* map = nullptr;   // upload buffers: persistently mapped
+};
+
+// a w x h box of a game texture (from its x, y) and the buffer rows, `pitch` bytes apart, of `texel` bytes a texel
+struct TexCopy {
+    const OsrTexture* tex;
+    const Buffer* buf;
+    uint32_t pitch, texel, w, h;
 };
 
 struct Kernel {
@@ -51,6 +60,7 @@ struct Kernel {
 // descriptor, the layout of OpenRR's d3d_ kernels (OpenNR-Denoiser gpu/src/vk.cpp d3d_layout_, ours). *_tv / *_tbv
 // (OSR_OPTION_HISTORY_TEX): kViews - kViewSrvs storage images and a linear clamp sampler at binding 2.
 constexpr uint32_t kViewSrvs = 16, kViews = kViewSrvs + 8;
+constexpr uint32_t kViewExpo = 8;   // the game's exposure texture (k_expo_v), after the views of the *_tv kernels
 inline bool ends(const std::string& s, const char* e) { const size_t n = strlen(e); return s.size() > n && !s.compare(s.size() - n, n, e); }
 inline bool tex_kernel(const std::string& stem) { return ends(stem, "_tv") || ends(stem, "_tbv"); }
 inline bool views_kernel(const std::string& stem) { return ends(stem, "_v") || tex_kernel(stem); }
@@ -121,6 +131,12 @@ uint32_t elf_mach(const std::vector<uint8_t>& elf);
 // Carrier root signature creation bypassing D3D12 device wrappers (ported from OpenRR gpu/src/d3d12.cpp).
 bool create_carrier_root_signature(ID3D12Device* dev, uint32_t dwords, ID3D12RootSignature** out_rs, std::string* err = nullptr);
 
+// A recorded frame, as its owner numbers it, and whether it asked for a reset.
+struct LostFrame {
+    uint64_t number = 0;
+    bool reset = false;
+};
+
 // RX 6000 (and OSR_VK_EXEC=1): the kernels on a Vulkan device of the game's adapter instead of ELFs in D3D12 PSOs
 // (vkexec.cpp). Buffers the game's list copies into or out of are D3D12 shared resources imported into Vulkan; a
 // frame's Vulkan commands run between the halves of the game's list, cut at the hand-over (split.cpp): the game's
@@ -137,10 +153,9 @@ public:
     bool init_host(const OsrVkDevice& vd, const std::wstring& cache, std::string& err);
     void begin_host(void* cmd, uint32_t slot);
     void end_host();
-    // in the recording: the image's box (x0, y0) w x h <-> buffer rows `pitch` bytes apart of `texel` bytes; to_image:
-    // the buffer into the image. An image in another layout than GENERAL goes to the copy's layout and back
-    void copy_image(const OsrVkImage& im, uint32_t layout, const Buffer& b, uint32_t pitch, uint32_t texel, uint32_t w, uint32_t h, uint32_t x0,
-                    uint32_t y0, bool to_image);
+    // in the recording: the images into the buffers, or the buffers into the images (to_image), one barrier before all of
+    // them and one after. An image in another layout than GENERAL goes to the copy's layout and back
+    void copy_images(const std::vector<TexCopy>& cs, bool to_image);
     std::string name, driver_info;
     bool coopmat = false, fp8 = false;   // cooperative matrices, and on FP8 (the GPU family when there is no driver ELF)
     bool mesa = false;                   // Vulkan host on RADV: no pipeline ELF
@@ -154,6 +169,7 @@ public:
     bool init_views(std::string& why);
     bool viewable(ID3D12Resource* r, uint32_t dxgi_format) const;
     void view(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format, uint32_t state);
+    void view(const OsrVkImage& im, uint32_t index, uint32_t layout);   // Vulkan host
     void stamp_list(ID3D12GraphicsCommandList* cl, uint32_t query, bool first);
     uint64_t frequency = 1;   // timestamp ticks per second
     bool profile = false;     // OSR_VK_PROFILE: every dispatch timed (last_profile)
@@ -181,8 +197,8 @@ public:
     // the list's state is known (its Reset was seen) and it may be cut; throws when the cut is off for good
     bool can_cut(ID3D12GraphicsCommandList* cl, std::string& why);
     // ends the frame's recording and cuts cl here: its Vulkan commands run when the game executes the list
-    void handover(ID3D12GraphicsCommandList* cl, bool reset);
-    bool take_lost_reset();   // since the last call, a frame handed over with `reset` was thrown away unexecuted
+    void handover(ID3D12GraphicsCommandList* cl, LostFrame frame);
+    std::vector<LostFrame> take_lost();   // the frames thrown away unexecuted since the last call
     static ID3D12Resource* d3d(const Buffer& b);   // the D3D12 side of a shared buffer, null for the others
 
 private:
@@ -208,10 +224,8 @@ public:
                    const std::string& pack_spv, std::function<void(const char*)> log, std::string& err);
     bool host() const { return host_; }
     void bind_host(void* cmd, uint32_t slot);   // a frame into the game's command buffer until unbind()
-    void copy_image(const OsrVkImage& im, uint32_t layout, const Buffer& b, uint32_t pitch, uint32_t texel, uint32_t w, uint32_t h, uint32_t x0,
-                    uint32_t y0, bool to_image) {
-        vx_->copy_image(im, layout, b, pitch, texel, w, h, x0, y0, to_image);
-    }
+    void copy_images(const std::vector<TexCopy>& cs, bool to_image) { vx_->copy_images(cs, to_image); }
+    void view(const OsrVkImage& im, uint32_t index, uint32_t layout) { vx_->view(im, index, layout); }
     std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);   // from the cache, else compiled
     bool elf_cached(const std::string& spv_path, uint32_t subgroup) const;          // in the cache (no compile)
     VkCompiler& compiler();                                                         // the Vulkan device, made if missing
@@ -239,28 +253,28 @@ public:
     // shared: the game's list copies into or out of it (with the Vulkan executor a D3D12 shared resource)
     Buffer create(uint64_t size, bool shared = false);
     Buffer create_tex(uint32_t w, uint32_t h, uint32_t dxgi_format);   // 2D, UAV, in COMMON (res only, no address)
-    void move(const Buffer& t, uint32_t& state, uint32_t want);   // a texture to `want` in the bound list (state: where it is)
+    void move(const Buffer& t, uint32_t& state, uint32_t want);   // a texture to `want` before the next dispatch (state: where it is)
     Buffer create_upload(uint64_t size);   // CPU-written, read by the kernels through its address (parameter rings)
     void destroy(Buffer& b);
     void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0);   // own list, waits
     void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0);       // own list, waits
-    Kernel load(const std::string& spv_path, uint32_t subgroup = 0);
+    Kernel load(const std::string& spv_path, uint32_t subgroup = 0, bool aco = true);   // aco: its ACO record where aco.txt names it
     void destroy(Kernel& k);
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
     void barrier();   // UAV barrier (all buffers)
-    void independent();   // Vulkan executor: no barrier before the next dispatch (it does not read the previous one's output)
+    void independent();   // no barrier before the next dispatch (it does not touch the previous ones' output)
     void stamp();
     uint32_t queries() const { return nquery_; }
 
-    // texture (subresource 0, box from (x0, y0)) -> buffer at off, rows `pitch` bytes apart (multiple of 256);
-    // the texture goes to COPY_SOURCE and back to `state`
-    void copy_texture_to_buffer(ID3D12Resource* tex, uint32_t state, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w,
-                                uint32_t h, uint32_t x0 = 0, uint32_t y0 = 0);
+    // textures (subresource 0) -> buffers, pitches multiples of 256; the textures go to COPY_SOURCE and back to their
+    // states, one ResourceBarrier before all the copies and one after
+    void copy_to_buffers(const std::vector<TexCopy>& cs);
     // Views of textures for the *_v kernels, in the bound recording's slot of a shader-visible heap (as OpenRR's
     // D3dDevice::srv / uav). init_views makes the heap: false when the descriptor size is not the 32 bytes the ELFs
-    // assume or the heap's CPU handle is not plain memory (ReShade's add-on hooks): the copy path stays.
+    // assume or the heap's CPU handle is not plain memory: the copy path stays.
     bool init_views(std::string& why);
     bool viewable(ID3D12Resource* r, uint32_t dxgi_format) const { return !vx_ || vx_->viewable(r, dxgi_format); }
+    bool views_native() const { return vdev_ && vdev_ != dev_; }   // made by the device under a layer's
     void srv(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format, uint32_t state = 0);   // state: its D3D12 state while the kernels run (Vulkan executor)
     void uav(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format);   // index kViewSrvs or kViewSrvs + 1
 
@@ -282,10 +296,10 @@ public:
     bool stuck() const { return stuck_; }   // a list of ours did not finish: nothing it reads may be released
     const void* key() const { return vx_ ? static_cast<const void*>(vx_.get()) : dev_; }   // buffers are of this device
     bool can_cut(ID3D12GraphicsCommandList* cl, std::string& why) { return !vx_ || vx_->can_cut(cl, why); }
-    // the Vulkan executor: the frame's kernels end here, the list is cut (reset: the frame starts the history anew);
-    // D3D12: nothing
-    void handover(bool reset = false);
-    bool take_lost_reset() { return vx_ && vx_->take_lost_reset(); }
+    // the Vulkan executor: the frame's kernels end here, the list is cut (`frame` comes back in take_lost
+    // if it is thrown away); D3D12: nothing
+    void handover(LostFrame frame = {});
+    std::vector<LostFrame> take_lost() { return vx_ ? vx_->take_lost() : std::vector<LostFrame>{}; }
 
 private:
     bool wait_own();   // false: the own list did not finish in 20 s
@@ -312,9 +326,11 @@ private:
     uint32_t slot_ = 0, nquery_ = 0;
     bool handed_ = false;   // Vulkan executor: the bound recording is past its hand-over
     ID3D12DescriptorHeap* heap_ = nullptr;
+    ID3D12Device* vdev_ = nullptr;   // the device that made heap_ (under ReShade's add-on hooks not dev_)
     uint64_t heap_cpu_ = 0, heap_gpu_ = 0;
     uint32_t desc_lo_ = 0;   // root constant 61 of the *_v kernels in the bound recording
     bool dirty_ = false;
+    std::vector<D3D12_RESOURCE_BARRIER> moves_;   // of move(), recorded with the next barrier
     const Kernel* bound_ = nullptr;
     std::mutex own_m_;
     uint32_t hits_ = 0, misses_ = 0;

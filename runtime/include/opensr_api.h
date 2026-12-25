@@ -15,7 +15,7 @@ extern "C" {
 
 #define OSR_ABI_VERSION 1      // OsrApi: D3D12
 #define OSR_ABI_VERSION_VK 2   // OsrApi2: OsrApi + the Vulkan host's device setup
-#define OSR_RUNTIME_VERSION "0.1.4"
+#define OSR_RUNTIME_VERSION "0.1.5"
 
 enum OsrResult {
     OSR_OK = 0,
@@ -71,8 +71,12 @@ enum OsrFrameFlags {
 // it to COPY_SOURCE / COPY_DEST and back). Formats read: colour RGBA16F, R11G11B10F, RGBA32F, RGBA8, BGRA8, RGB10A2;
 // depth R32F / D32 / D24S8 / R16; motion RG16F / RG32F; exposure R32F / R16F 1x1. Output: RGBA16F, R11G11B10F,
 // RGBA32F, RGBA8, BGRA8 (the _SRGB ones stored sRGB-encoded), RGB10A2, R9G9B9E5 (colour may be R9G9B9E5 too).
+// Also, converted: the 16-bit UNORM / SNORM, 8-bit SNORM, RG8, R8, RGB32F (D3D12), B5G6R5, B5G5R5A1, B4G4R4A4 and extended range
+// RGB10A2 formats, the Vulkan ones with other channel orders too (src/fmt_x.hpp); as output those with red, green and blue.
 // Vulkan: resource = const OsrVkImage*, state = its VkImageLayout while recorded (left as is: images in another layout than
-// GENERAL go to TRANSFER_SRC / TRANSFER_DST and back). Inputs and output are copied (usage TRANSFER_SRC / TRANSFER_DST).
+// GENERAL go to TRANSFER_SRC / TRANSFER_DST and back). An input whose usage says SAMPLED, in GENERAL or a read-only layout,
+// and an output whose usage says STORAGE, in GENERAL, are used in place through `view` where the kernels can; the others
+// are copied (usage TRANSFER_SRC / TRANSFER_DST). In place only with OSR_VK_VIEWS=1 in the environment.
 typedef struct OsrTexture {
     void* resource;
     uint32_t state;
@@ -84,7 +88,7 @@ typedef struct OsrVkImage {
     uint64_t view;             // VkImageView, may be 0 (then the runtime makes one)
     uint32_t format;           // VkFormat
     uint32_t width, height;
-    uint32_t usage;            // VkImageUsageFlags known to the host (0: unknown)
+    uint32_t usage;            // VkImageUsageFlags known to the host (0: unknown, copied)
     uint32_t mip, layer;       // the subresource read or written
 } OsrVkImage;
 

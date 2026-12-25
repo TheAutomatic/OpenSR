@@ -72,13 +72,18 @@ float small_value(uint q, uint mb) {
     const uint e = q >> mb, m = q & ((1u << mb) - 1u);
     return e == 0u ? ldexp(float(m), -14 - int(mb)) : ldexp(float(m | (1u << mb)), int(e) - 15 - int(mb));
 }
-// For a typed UAV of format 1, 2, 3 or 10 (f32 data, the texture's own channel order): a value that the store turns into
-// the bits osr_pack_store writes. UNORM: the code k as (k + 1/4) / (2^n - 1), k whether the store rounds or truncates;
-// R11G11B10F: the code's exact value.
+// For a typed UAV of format 1, 2, 3, 10, 11 or 13 (f32 data, the texture's own channel order): a value that the store
+// turns into the bits osr_pack_store writes. UNORM: the code k as (k + 1/4) / (2^n - 1), k whether the store rounds or
+// truncates; R11G11B10F, R9G9B9E5: the code's exact value; RGBA32F: as it is.
 vec4 osr_pack_value(int fmt, vec4 c) {
     if (fmt == 10) {
         const uint r = small_float(c.r, 6u), g = small_float(c.g, 6u), b = small_float(c.b, 5u);
         return vec4(small_value(r, 6u), small_value(g, 6u), small_value(b, 5u), 1.0);
+    }
+    if (fmt == 11) return c;
+    if (fmt == 13) {
+        const uint w = pack_rgb9e5(c.rgb);
+        return vec4(vec3(uvec3(w, w >> 9, w >> 18) & 511u) * uintBitsToFloat(((w >> 27) + 103u) << 23), 1.0);
     }
     if (fmt == 3) return vec4((roundEven(clamp(c.rgb, 0.0, 1.0) * 1023.0) + 0.25) / 1023.0, (roundEven(clamp(c.a, 0.0, 1.0) * 3.0) + 0.25) / 3.0);
     return (roundEven(clamp(c, 0.0, 1.0) * 255.0) + 0.25) / 255.0;   // 1, 2 (BGRA8: the store swaps)

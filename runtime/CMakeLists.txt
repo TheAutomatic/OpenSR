@@ -97,6 +97,10 @@ function(spv name src)
             DEPENDS ${src} ${SHADER_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py VERBATIM)
         list(APPEND SPVS ${o})
     elseif(NOT OSR_RDNA2 AND NOT OSR_LDS_COPY AND name MATCHES "^(blk_|rrl_blk|rrl_fc)")
+        if(RADV_ARGS)   # another source for RADV: file, then its defines
+            list(POP_FRONT RADV_ARGS src)
+            list(TRANSFORM RADV_ARGS PREPEND -D OUTPUT_VARIABLE defs)
+        endif()
         add_custom_command(OUTPUT ${o}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}/radv
             COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -DOSR_ACO=1 -I${GPU_SH}/include -o ${o} ${src}
@@ -109,17 +113,38 @@ endfunction()
 # network: one block kernel per layer (C, heads, positional-only attention, mode 1 = embedding in, 2 = up + skip),
 # with the linears fused in: merge 2x2 at the end of the encoders, up projection in the decoders' staging, the pdl
 # head (f16 hi/lo operands) at the end of the last decoder (on f32 tensors)
-spv(blk_enc0 ${GPU_SH}/pwin_reg.comp C=32 H=2 MODE=1 FUSE_MERGE=1 NOUT=64 TM=1)   # A4-01: 4 waves, residual in registers
+set(ENC0 ${GPU_SH}/pwin_reg.comp C=32 H=2 MODE=1 FUSE_MERGE=1 NOUT=64 TM=1)   # A4-01: 4 waves, residual in registers
+if(FRAG_DEF)
+    spv(blk_enc0 ${ENC0})
+else()   # RX 9000: one wave per window (RADV, not measured, keeps the other)
+    set(RADV_ARGS ${ENC0})
+    spv(blk_enc0 ${GPU_SH}/pwin_win.comp)
+    unset(RADV_ARGS)
+endif()
 spv(blk_enc1 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=1 MODE=0 SPLIT=2 FUSE_MERGE=1 NOUT=64)
 spv(blk_enc2 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=0 SPLIT=2 FUSE_MERGE=1 NOUT=96)
-spv(blk_enc3 ${GPU_SH}/pwin_block.comp PREF=1 C=96 H=4 LIN=0 MODE=0 SPLIT=2 FUSE_MERGE=1 NOUT=128)
+set(ENC3 ${GPU_SH}/pwin_block.comp PREF=1 C=96 H=4 LIN=0 MODE=0 SPLIT=2 FUSE_MERGE=1 NOUT=128)
+if(FRAG_DEF)
+    spv(blk_enc3 ${ENC3})
+else()   # RX 9000: 28 KB of LDS
+    set(RADV_ARGS ${ENC3})
+    spv(blk_enc3 ${ENC3} X96=1)
+    unset(RADV_ARGS)
+endif()
 spv(blk_enc3_t ${GPU_SH}/pwin_tok.comp C=96 H=4 NW=16 FUSE_MERGE=1 NOUT=128)
 spv(blk_enc4 ${GPU_SH}/pwin_block.comp PREF=1 C=128 H=4 LIN=0 MODE=0 SPLIT=2 FUSE_MERGE=1 NOUT=160)
 spv(blk_enc4_t ${GPU_SH}/pwin_tok.comp C=128 H=4 NW=16 FUSE_MERGE=1 NOUT=160)
 spv(blk_dec5 ${GPU_SH}/pwin_tok.comp C=160 H=8 NW=16)   # 4 workgroups per window (token blocks)
 spv(blk_dec4 ${GPU_SH}/pwin_block.comp PREF=1 C=128 H=4 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=160)
 spv(blk_dec4_t ${GPU_SH}/pwin_tok.comp C=128 H=4 NW=16 MODE=2 FUSE_UP=1 CIN=160)
-spv(blk_dec3 ${GPU_SH}/pwin_block.comp PREF=1 C=96 H=4 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=128)
+set(DEC3 ${GPU_SH}/pwin_block.comp PREF=1 C=96 H=4 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=128)
+if(FRAG_DEF)
+    spv(blk_dec3 ${DEC3})
+else()   # RX 9000: 28 KB of LDS
+    set(RADV_ARGS ${DEC3})
+    spv(blk_dec3 ${DEC3} X96=1)
+    unset(RADV_ARGS)
+endif()
 spv(blk_dec3_t ${GPU_SH}/pwin_tok.comp C=96 H=4 NW=16 MODE=2 FUSE_UP=1 CIN=128)
 spv(blk_dec2 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=96)
 spv(blk_dec1 ${GPU_SH}/pwin_block.comp PREF=1 C=64 H=2 LIN=0 MODE=2 SPLIT=2 FUSE_UP=1 CIN=64)
@@ -226,7 +251,12 @@ endif()
 spv(osr_vcheck_v ${RT_SH}/osr_vcheck_v.comp)
 # exposure slots wired as the DLL, auto exposure
 spv(k_expo ${GPU_SH}/k_expo.comp)
+spv(k_expo_v ${GPU_SH}/k_expo.comp VIEWS=1)
 spv(osr_ingest ${RT_SH}/osr_ingest.comp)
+spv(osr_fmtx ${RT_SH}/osr_fmtx.comp)   # the formats of src/fmt_x.hpp
+if(NOT OSR_RDNA2)
+    spv(osr_ingest_v ${RT_SH}/osr_ingest.comp VIN=1)
+endif()
 # presets L and M (RRLite): blocks rrl_blk<C>_<mode>[h], linears rrl_fc<kind>_<kin>_<nout>, frame kernels
 spv(rrl_blk32_1 ${GPU_SH}/rrl_block_c32.comp C=32 MODE=1 RRL_PVTRUNC=1)
 spv(rrl_blk64_0 ${GPU_SH}/rrl_block.comp C=64 MODE=0 RRL_WPG=1)
@@ -250,6 +280,7 @@ spv(rrl_blk32_1_f8txfc ${GPU_SH}/rrl_block_c32x.comp MODE=1 RRL_FP8=1 NW=2 G2=1 
 spv(rrl_blk32_1_f8txfe8 ${GPU_SH}/rrl_block_c32x.comp MODE=1 RRL_FP8=1 NW=2 NOCL=1 G2=1 W4=1 FEAT_E8=1 GELU_3S=1)
 spv(rrl_blk32_1_f8txfce8 ${GPU_SH}/rrl_block_c32x.comp MODE=1 RRL_FP8=1 NW=2 G2=1 W4=1 FEAT_E8=1 GELU_3S=1)
 spv(rrl_blk32_2h_f8txf ${GPU_SH}/rrl_block_c32x.comp MODE=2 RRL_WPG=4 NW=2 HEADFUSE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1 UPH=1 GELU_3S=1)
+spv(rrl_blk32_2h_f8txfp ${GPU_SH}/rrl_block_c32x.comp MODE=2 RRL_WPG=4 NW=2 HEADFUSE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1 UPH=1 HEAD12=1 GELU_3S=1)   # see rrl_blk64_2f8txfhp
 spv(rrl_blk32_2h_f8txfc ${GPU_SH}/rrl_block_c32x.comp MODE=2 RRL_WPG=4 NW=2 HEADFUSE=1 RRL_FP8=1 G2=1 W4=1 UPH=1 GELU_3S=1)
 spv(rrl_fc1_32_64_f8 ${GPU_SH}/rrl_fc.comp FC=1 KIN=32 NOUT=64 FP8=1)
 spv(rrl_fc1_32_64_f8t ${GPU_SH}/rrl_fc1_c32.comp)
@@ -284,6 +315,8 @@ spv(rrl_blk64_2f8txf ${GPU_SH}/rrl_block.comp C=64 MODE=2 RRL_WPG=1 FP8=1 RRL_TL
 spv(rrl_blk64_2f8txfc ${GPU_SH}/rrl_block.comp C=64 MODE=2 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 NW=2 GELU_3S=1)
 # M: the dec0 up and the head in the dec1 epilogue (HEADM, include/rrl_head_m.glsl; no d1 tensor, no rrl_head1ux); _x: the bits of rrl_head1ux
 spv(rrl_blk64_2f8txfh ${GPU_SH}/rrl_block.comp C=64 MODE=2 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 NW=2 NOCL=1 HEADM=1 HEAD_V2=1 GELU_3S=1)
+# "p" (D3D12 with the history textures): Aniso, Mvec and Ajab as one 12-byte record for rrl_post3 / rrl_post4 *_b0xp*
+spv(rrl_blk64_2f8txfhp ${GPU_SH}/rrl_block.comp C=64 MODE=2 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 NW=2 NOCL=1 HEADM=1 HEAD_V2=1 HEAD12=1 GELU_3S=1)
 spv(rrl_blk64_2f8txfch ${GPU_SH}/rrl_block.comp C=64 MODE=2 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 NW=2 HEADM=1 HEAD_V2=1 GELU_3S=1)
 spv(rrl_blk64_2f8txfh_x ${GPU_SH}/rrl_block.comp C=64 MODE=2 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 NW=2 NOCL=1 HEADM=1 HMX_K=1 GELU_3S=1)
 spv(rrl_blk96_0f8tx ${GPU_SH}/rrl_block.comp C=96 MODE=0 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 FX_K32=1 FX_RMS=1 FX_SM=1)
@@ -421,6 +454,9 @@ if(NOT FRAG_DEF AND NOT OSR_LDS_COPY)
                 spv(rrl_post${t}${l}_b0${msfx} ${GPU_SH}/rrl_post.comp TAPS=${t} ${ld} VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0)
                 spv(rrl_post${t}${l}_b0x${msfx} ${GPU_SH}/rrl_post.comp TAPS=${t} ${ld} VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0 FAST=1)
             endforeach()
+        endforeach()
+        foreach(t 3 4)   # the 12-byte head records (rrl_blk64_2f8txfhp / rrl_blk32_2h_f8txfp)
+            spv(rrl_post${t}_b0xp${msfx} ${GPU_SH}/rrl_post.comp TAPS=${t} VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0 FAST=1 HEAD12=1)
         endforeach()
     endforeach()
 endif()

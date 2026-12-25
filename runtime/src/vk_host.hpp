@@ -10,6 +10,9 @@ namespace osr::vk_host {
 struct DeviceInfo {
     uint32_t family = 0, index = 0;   // the runtime's own queue
     bool coopmat = false, fp8 = false;
+    // OSR_VK_VIEWS=1: partially bound descriptors and storage images without a format, for the *_v kernels. Off by
+    // default: a game's images in OpenRR's descriptors hung the GPU in Indiana Jones (its docs/FASE23-VULKAN.md 11.3)
+    bool views = false;
 };
 
 // out = in plus our extensions, features and one queue; features already in the game's chain are switched on in place

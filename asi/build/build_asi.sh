@@ -216,6 +216,7 @@ for req in \
         exit 1
     fi
 done
+
 if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     for req in \
         "$stage/opensr-amd/shaders-gfx11/rdna3.txt" \

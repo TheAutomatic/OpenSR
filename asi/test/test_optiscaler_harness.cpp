@@ -10,6 +10,8 @@
 //   ReleaseFeature (proving GPU fence retirement!) -> Shutdown1 (2-arg) -> FreeLibrary clean unload.
 // Mode 3 ("retire"): as direct-asi, then contexts released while their list was thrown away, destroyed, wrapped by another
 //   layer or still queued: what is freed and when, by the adapter's video memory.
+// Mode 4 ("drs"): as direct-asi, then frames larger than the size the feature was made with.
+// Mode 5 ("memory"): as direct-asi, after a CreateFeature that found no memory.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -286,10 +288,29 @@ static NVSDK_NGX_Result OSR_NGX_MSABI mp_get_ull(const NVSDK_NGX_Parameter* p, c
 }
 static void OSR_NGX_MSABI mp_reset(NVSDK_NGX_Parameter*) {}
 
+// The device out of memory while g_no_memory is on: every default-heap resource refused
+bool g_no_memory = false;
+using PfnCommitted = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                                 D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+PfnCommitted g_committed = nullptr;
+HRESULT STDMETHODCALLTYPE committed(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* rd,
+                                    D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID id, void** out) {
+    return g_no_memory && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT ? E_OUTOFMEMORY : g_committed(d, hp, f, rd, s, c, id, out);
+}
+void patch_committed(ID3D12Device* d) {
+    void** slot = *reinterpret_cast<void***>(d) + 27;
+    DWORD old = 0;
+    g_committed = reinterpret_cast<PfnCommitted>(*slot);
+    VirtualProtect(slot, sizeof *slot, PAGE_EXECUTE_READWRITE, &old);
+    *slot = reinterpret_cast<void*>(&committed);
+    VirtualProtect(slot, sizeof *slot, old, &old);
+}
+
 struct FrameSummary {
     size_t nonzero = 0;
     size_t nonfinite = 0;
     double sum_luma = 0.0;
+    double right_blue = 0.0;   // mean blue of the right 1/16 of the image: 0.68 with the whole input shown, less when it is cut
 };
 
 FrameSummary evaluate_and_verify(Gpu& g, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int frames,
@@ -380,6 +401,7 @@ FrameSummary evaluate_and_verify(Gpu& g, uint32_t rw, uint32_t rh, uint32_t ow, 
                         const float fv = h2f(hv);
                         if (fv > 0.001f) ++last.nonzero;
                         last.sum_luma += double(fv);
+                        if (c == 2 && x >= ow - ow / 16) last.right_blue += double(fv) / (double(ow / 16) * oh);
                     }
                 }
             }
@@ -583,7 +605,7 @@ void retire_cases(Gpu& g, NVSDK_NGX_Parameter* p,
     std::printf("[PASS] retire\n");
 }
 
-int run_direct_asi(const char* asi_path, const char* preset_str, int frames, bool retire = false) {
+int run_direct_asi(const char* asi_path, const char* preset_str, int frames, bool retire = false, bool drs = false, bool memory = false) {
     std::printf("=== Mode: direct-asi (%s, preset=%s, frames=%d) ===\n", asi_path, preset_str, frames);
     g_mock_host = {};
     g_mock_host.strings["Preset"] = preset_str;
@@ -688,6 +710,15 @@ int run_direct_asi(const char* asi_path, const char* preset_str, int frames, boo
     }
 
     NVSDK_NGX_Handle* handle = nullptr;
+    if (memory) {   // no memory for the first feature: the next one works
+        patch_committed(g.dev);
+        g_no_memory = true;
+        const NVSDK_NGX_Result none = p_create(g.cl, NVSDK_NGX_Feature_SuperSampling, p, &handle);
+        g_no_memory = false;
+        std::printf("CreateFeature without memory -> 0x%08X\n", unsigned(none));
+        if (!NVSDK_NGX_FAILED(none)) throw std::runtime_error("CreateFeature went on without memory");
+        handle = nullptr;
+    }
     const NVSDK_NGX_Result cr = p_create(g.cl, NVSDK_NGX_Feature_SuperSampling, p, &handle);
     std::printf("CreateFeature -> 0x%08X (handle=0x%08X)\n", unsigned(cr), handle ? handle->Id : 0u);
     if (NVSDK_NGX_FAILED(cr) || !handle) throw std::runtime_error("CreateFeature failed");
@@ -696,6 +727,11 @@ int run_direct_asi(const char* asi_path, const char* preset_str, int frames, boo
     std::printf("Readback last frame: nonzero=%zu nonfinite=%zu avg=%.4f\n",
                 fs.nonzero, fs.nonfinite, fs.sum_luma / double(size_t(ow) * oh * 3));
     if (fs.nonzero == 0 || fs.nonfinite != 0) throw std::runtime_error("bad output pixels");
+    if (drs) {   // dynamic resolution goes past the size the feature was made with
+        const FrameSummary up = evaluate_and_verify(g, 960, 540, ow, oh, frames, p, handle, p_eval);
+        std::printf("blue at the right edge: %.4f at 640x360, %.4f at 960x540\n", fs.right_blue, up.right_blue);
+        if (std::fabs(up.right_blue - fs.right_blue) > 0.02) throw std::runtime_error("the larger frame was cut");
+    }
 
     const NVSDK_NGX_Result rr = p_rel(handle);
     std::printf("ReleaseFeature -> 0x%08X\n", unsigned(rr));
@@ -788,11 +824,13 @@ int main(int argc, char** argv) {
             return run_direct_asi(asi, preset, frames);
         }
         if (argc >= 3 && std::strcmp(argv[1], "retire") == 0) return run_direct_asi(argv[2], argc >= 4 ? argv[3] : "K", 0, true);
+        if (argc >= 3 && std::strcmp(argv[1], "drs") == 0) return run_direct_asi(argv[2], argc >= 4 ? argv[3] : "K", 8, false, true);
+        if (argc >= 3 && std::strcmp(argv[1], "memory") == 0) return run_direct_asi(argv[2], argc >= 4 ? argv[3] : "K", 4, false, false, true);
         if (argc >= 2 && std::strcmp(argv[1], "optiscaler") == 0) {
             const int frames = argc >= 3 ? std::atoi(argv[2]) : 4;
             return run_optiscaler_host(frames);
         }
-        std::fprintf(stderr, "usage: test_optiscaler_harness direct-asi <asi_path> [K|L|M] [frames] | retire <asi_path> [K|L|M] | optiscaler [frames]\n");
+        std::fprintf(stderr, "usage: test_optiscaler_harness direct-asi <asi_path> [K|L|M] [frames] | retire <asi_path> [K|L|M] | drs <asi_path> [K|L|M] | memory <asi_path> [K|L|M] | optiscaler [frames]\n");
         return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

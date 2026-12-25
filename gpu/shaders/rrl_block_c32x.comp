@@ -9,7 +9,7 @@
 // the up of their 4 x 4 d1 pixels through LDS), HEADFUSE (L head on channels 0..12, out_ = the RrlFrame block);
 // NOCL: the RMSNorm outputs, Q, O and the MLP hidden converted without the +-448 clamp (blob bounds checked at Create).
 // FEAT_E8 (MODE 1): the features read as the E4M3 codes rrl_feat.comp FEAT_E8 writes (24 bytes per point), same bits.
-// G2: the GELU with one fewer instruction, same bits. W4: each four E4M3 codes joined into a word first (one v_perm), same bits. UPH (MODE 2): the up output in LDS as f16 (8 KB per group: 12 waves
+// G2: the GELU with one fewer instruction, same bits. W4: each four E4M3 codes joined into a word first, same bits. UPH (MODE 2): the up output in LDS as f16 (8 KB per group: 12 waves
 // per SIMD instead of 8; changes bits).
 #version 460
 // rows of windows from the last: enc0 starts on the features rrl_feat stored last and dec0 on the d1 rows written last
@@ -151,7 +151,12 @@ f16vec2 exp_num2(f16vec2 s) {
     z = clamp(z, f16vec2(-CAP), f16vec2(CAP));
     precise f16vec2 t = fma(z, -z, f16vec2(PA));
     precise f16vec2 y = fma(z, t, f16vec2(PB));
+#ifdef RRL_H8
     return uint16BitsToFloat16((float16BitsToUint16(y) << u16vec2(5)) & u16vec2(0x7FE0));
+#else   // y is in [1.03, 1.72]: bit 10 is always 1, so without the mask every numerator is the same value with the sign set; the sum and
+        // its reciprocal are negative too and the quotients come out with the same bits (rrl_block.comp)
+    return uint16BitsToFloat16(float16BitsToUint16(y) << u16vec2(5));
+#endif
 }
 #ifdef RRL_H8
 vec4 h8v4(vec4 v) { return vec4(h8v(v.x), h8v(v.y), h8v(v.z), h8v(v.w)); }
@@ -225,12 +230,13 @@ fe4m3vec4 qa4(vec4 v) { return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw)); }
 #else
 #define E8(w, k) uintBitsToFloate4m3EXT(uint8_t((w) >> (8 * (k))))
 #endif
-#ifdef W4   // the four codes as one word, the two pairs joined as 16-bit halves (one v_perm; filled per element the LLPC joins
-            // them with a shift and an and_or), the fragment filled from the word's bytes (rrl_block.comp w4)
+#ifdef W4   // the four codes as one word, the two pairs joined as f16 halves (the LLPC writes the second conversion straight into the
+            // high half; as uint16_t halves: one v_perm per word), the fragment filled from the word's bytes (rrl_block.comp w4)
 #ifdef OSR_ACO
 uint w4(fe4m3vec4 q) { return pack32(floate4m3BitsToUintEXT(q)); }
 #else
-uint w4(fe4m3vec4 q) { return pack32(u16vec2(pack16(floate4m3BitsToUintEXT(q.xy)), pack16(floate4m3BitsToUintEXT(q.zw)))); }
+float16_t w2(fe4m3vec2 q) { return uint16BitsToFloat16(pack16(floate4m3BitsToUintEXT(q))); }
+uint w4(fe4m3vec4 q) { return packFloat2x16(f16vec2(w2(q.xy), w2(q.zw))); }
 #endif
 #define PUT4(f, i, q) { const uint w_ = w4(q); f[i] = E8(w_, 0); f[(i) + 1] = E8(w_, 1); f[(i) + 2] = E8(w_, 2); f[(i) + 3] = E8(w_, 3); }
 #define PUT4AB(a, b, i, q) { const uint w_ = w4(q); a[i] = E8(w_, 0); a[(i) + 1] = E8(w_, 1); a[(i) + 2] = E8(w_, 2); a[(i) + 3] = E8(w_, 3);                              b[i] = E8(w_, 0); b[(i) + 1] = E8(w_, 1); b[(i) + 2] = E8(w_, 2); b[(i) + 3] = E8(w_, 3); }
@@ -307,12 +313,8 @@ void ld2fb(uvec4 q, out MBB b0, out MBB b1) {
 }
 void lta(uint64_t base, int mat, int K, int row0, int k0, out MAA a0, out MAA a1) { ld2fa(ldt(base, mat, K, row0, k0), a0, a1); }
 void ltb(uint64_t base, int mat, int K, int row0, int k0, out MBB b0, out MBB b1) { ld2fb(ldt(base, mat, K, row0, k0), b0, b1); }
-// four E4M3 bytes of an arena word as f32 (NaN codes 0x7F / 0xFF -> 0, as e4m3_to_h)
-vec4 w8f(uint w) {
-    uint tq = w & 0x7F7F7F7Fu;
-    uint m = ((tq + 0x01010101u) & 0x80808080u) >> 7;
-    return vec4(uintBitsToFloate4m3EXT(unpack8(w & ~(m * 0xFFu))));
-}
+// four E4M3 bytes of e0 as f32 (no NaN codes: enc0 above clamps before it converts)
+vec4 w8f(uint w) { return vec4(uintBitsToFloate4m3EXT(unpack8(w))); }
 #endif
 
 #if !defined(RRL_H8)
@@ -368,12 +370,16 @@ void rms_f(MC xf[2 * NW], int og, out MAA ta[2 * NW], out MBB tb[2 * NW]) {
 // the subgroup with each weight / bias tile loaded once for all of them
 void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
     const int st = p.o_st / 2;
-    MC zc;   // zero accumulator loaded (a constant MC(0.0) shared with the f16 P V crashes the driver compiler)
+    MC zc;   // zero accumulator (a constant MC(0.0) shared with the f16 P V crashes the driver compiler)
+#ifdef RRL_H8
     {
         MH z;
         GLD(z, RF16(p.wb), st + O_PB, 0, RM);
         zc = ZC0(z);
     }
+#else   // +0 the compiler cannot see: wb8p is 16-byte aligned (RU4)
+    zc = MC(uintBitsToFloat(uint(p.wb8p) & 15u));
+#endif
     MAA at[2 * NW];
     MBB atq[2 * NW];
     rms_f(xf, st + O_G1, at, atq);
@@ -430,13 +436,19 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
             float s = float(s0) + float(s1);
             s += subgroupShuffleXor(s, 16u);
             const float16_t ri = float16_t(1.0 / s);
-            [[unroll]] for (int i = 0; i < 8; ++i) pbs[n][i] = nm[i] * ri;
-#else   // the same f16 operations on packed pairs (v_pk_*, one rounding each: same bits); pair i = elements i, i + 4, so
-        // the pair sums are (s0, s1) of the scalar order
+            [[unroll]] for (int i = 0; i < 8; ++i) pb[i] = nm[i] * ri;
+#else   // the same f16 operations on packed pairs (v_pk_*, one rounding each: same bits), the sums in the scalar order. Pairs
+    // (i, i + 1) lie in one register of the fragment, (i, i + 4) cost a v_mov_b16 each
             f16vec2 nm[4];
+#ifdef RRL_H8
             [[unroll]] for (int i = 0; i < 4; ++i) nm[i] = exp_num2(f16vec2(sc[i], sc[i + 4]));
             precise f16vec2 u0 = nm[0] + nm[1];
             precise f16vec2 u1 = nm[2] + nm[3];
+#else
+            [[unroll]] for (int i = 0; i < 4; ++i) nm[i] = exp_num2(f16vec2(sc[2 * i], sc[2 * i + 1]));
+            precise f16vec2 u0 = f16vec2(a16(nm[0].x, nm[0].y), a16(nm[2].x, nm[2].y));
+            precise f16vec2 u1 = f16vec2(a16(nm[1].x, nm[1].y), a16(nm[3].x, nm[3].y));
+#endif
             precise f16vec2 u = u0 + u1;
             float s = float(u.x) + float(u.y);
             s += subgroupShuffleXor(s, 16u);
@@ -445,7 +457,7 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
             [[unroll]] for (int i = 0; i < 4; ++i) { precise f16vec2 q = nm[i] * ri; sc[i] = q.x; sc[i + 4] = q.y; }
             CPB(pbs[n], sc)
 #else
-            [[unroll]] for (int i = 0; i < 4; ++i) { precise f16vec2 q = nm[i] * ri; pbs[n][i] = q.x; pbs[n][i + 4] = q.y; }
+            [[unroll]] for (int i = 0; i < 4; ++i) { precise f16vec2 q = nm[i] * ri; pbs[n][2 * i] = q.x; pbs[n][2 * i + 1] = q.y; }
 #endif
 #endif
         }
@@ -624,17 +636,17 @@ void store_out(int wx, int wy, MC xf[2]) {
     const uint lane = gl_SubgroupInvocationID;
     const int t = int(lane & 15u), hh = int(lane >> 4u);
     const int Xi = 4 * wx + (t & 3) - p.sx, Yi = 4 * wy + (t >> 2) - p.sy;
-    uvec4 w4;
+    uvec4 cw;
 #ifdef RRL_H8
     ROWS8F(t0, xf[0])
     ROWS8F(t1, xf[1])
     [[unroll]] for (int m = 0; m < 4; ++m)
-        w4[m] = h8code(t0[2 * m]) | (h8code(t0[2 * m + 1]) << 8) | (h8code(t1[2 * m]) << 16) | (h8code(t1[2 * m + 1]) << 24);
+        cw[m] = h8code(t0[2 * m]) | (h8code(t0[2 * m + 1]) << 8) | (h8code(t1[2 * m]) << 16) | (h8code(t1[2 * m + 1]) << 24);
 #else
     [[unroll]] for (int m = 0; m < 4; ++m)
-        w4[m] = pack32(floate4m3BitsToUintEXT(q4(vec4(xf[0][2 * m], xf[0][2 * m + 1], xf[1][2 * m], xf[1][2 * m + 1]))));
+        cw[m] = w4(q4(vec4(xf[0][2 * m], xf[0][2 * m + 1], xf[1][2 * m], xf[1][2 * m + 1])));
 #endif
-    if (Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h) RU4(p.out_).v[(uint(Yi * p.w + Xi) * 32u + uint(16 * hh)) >> 4] = w4;
+    if (Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h) RU4(p.out_).v[(uint(Yi * p.w + Xi) * 32u + uint(16 * hh)) >> 4] = cw;
 }
 #else
 // the up of the group's 2 NW x 2 windows = 4 NW x 4 d1 pixels (sx, sy even): slot s = 4 w + 2 b + a (window w = 2 NW ly + lx
@@ -724,8 +736,10 @@ void up_fused() {
 #endif
         }
     }
+#ifdef RRL_H8
     memoryBarrierShared();
-    barrier();
+#endif
+    barrier();   // orders the shared memory by itself; with memoryBarrierShared() the driver also drops the L0 cache (global_inv)
 }
 // 1. x^T = up + skip in f32: lane l = token l % 16, logical channels 8 (l / 16) .. (tile 0) and 16 + 8 (l / 16) .. (tile 1)
 void stage(int wx, int wy, out MC xf[2]) {
@@ -733,7 +747,11 @@ void stage(int wx, int wy, out MC xf[2]) {
     const int t = int(lane & 15u);
     const uint h = lane >> 4;
     const int Xi = rrl_reflect(4 * wx + (t & 3) - p.sx, p.w), Yi = rrl_reflect(4 * wy + (t >> 2) - p.sy, p.h);
+#ifdef RRL_H8
     const uvec4 ws = RU32x4(p.skip).v[uint(Yi * p.w + Xi) * 2u + h];
+#else   // uniform base + 32-bit offset, no 64-bit address per lane
+    const uvec4 ws = RU4(p.skip + uint64_t(uint(Yi * p.w + Xi) * 32u + 16u * h)).v[0];
+#endif
     const int w_ = 2 * NW * (wy - 2 * int(WGY)) + wx - 2 * NW * int(gl_WorkGroupID.x);   // window of the group
     const uint ub = uint(128 * (4 * w_ + 2 * (t >> 3) + ((t & 3) >> 1)) + 32 * (2 * ((t >> 2) & 1) + (t & 1))) + 8u * h;
 #ifdef UPH
@@ -787,6 +805,18 @@ void stage(int wx, int wy, out MC xf[2]) {
 #else
 #define HX(i) xf[0][i]
 #endif
+#ifndef RRL_H8   // the four codes round(k v) made by the add into 2^23 (unorm) / 1.5 2^23 (snorm): the f32 product rounded to even as
+                 // packUnorm4x8 / packSnorm4x8 do, |v| <= 1 so no clamp (rrl_head_m.glsl HEAD_V2)
+uint cd8(vec4 v, float k, float m) {
+    precise vec4 t = v * k;
+    precise vec4 r = t + m;
+    const uvec4 c = floatBitsToUint(r) & 0xFFu;
+    return c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
+}
+#endif
+#ifdef HEAD12
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer RHU3 { uvec3 v[]; };
+#endif
 void head_out(int wx, int wy, MC xf[2]) {
 #ifdef RRL_H8
     ROWS8F(x0_, xf[0])
@@ -811,6 +841,26 @@ void head_out(int wx, int wy, MC xf[2]) {
     const vec4 sc = hi ? vec4(-LOG2E, -LOG2E, 2.0 * LOG2E, 0.0) : vec4(2.0 * LOG2E);
     const vec4 ya = hi ? vec4(y.xy, abs(y.z), 0.0) : abs(y);
     const vec4 q = 1.0 / (1.0 + exp2(ya * sc));
+#ifndef RRL_H8
+    const vec4 th = uintBitsToFloat(floatBitsToUint(fma(vec4(-2.0), q, vec4(1.0))) | (floatBitsToUint(y) & 0x80000000u));   // tanh, the sign by its bit
+    const uint w3 = cd8(vec4(v3, 0.0), 255.0, 8388608.0) & 0xFFFFFFu;
+#ifdef HEAD12
+    const uint aj = subgroupShuffleXor(w3, 16u);
+#endif
+    if (hi) {
+        const float A = F.k_scale * q.x, B = F.k_scale * q.y;
+#ifdef HEAD12   // the 12-byte record of rrl_head_m.glsl, whole in lane t + 16 (Ajab from lane t)
+        RHU3(F.aniso + uint64_t(12u * pix)).v[0] = uvec3(packFloat2x16(f16vec2(A * A, B * B)), packFloat2x16(f16vec2(A * B * th.z, 0.0)) | (w3 << 16), (w3 >> 16) | (aj << 8));
+    } else {
+#else
+        RF16x4(F.aniso + uint64_t(8u * pix)).v[0] = f16vec4(vec4(A * A, B * B, A * B * th.z, 0.0));
+        RU32(F.mvec + uint64_t(4u * pix)).v[0] = w3;
+    } else {
+        RU32(F.ajab + uint64_t(4u * pix)).v[0] = w3;
+#endif
+        RU32(F.hid_cur + uint64_t(4u * pix)).v[0] = cd8(th, 127.0, 12582912.0);
+    }
+#else
     const vec4 th = mix(fma(vec4(-2.0), q, vec4(1.0)), fma(vec4(2.0), q, vec4(-1.0)), lessThan(y, vec4(0.0)));   // tanh
     if (hi) {
         const float A = F.k_scale * q.x, B = F.k_scale * q.y;
@@ -820,6 +870,7 @@ void head_out(int wx, int wy, MC xf[2]) {
         RU32(F.ajab).v[pix] = packUnorm4x8(vec4(v3, 0.0));
         RU32(F.hid_cur).v[pix] = packSnorm4x8(th);
     }
+#endif
 }
 #endif
 #endif

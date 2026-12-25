@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// enc0 (preset K, C = 32, positional-only attention) with one wave per 8x8 window, RX 9000 only: the layers of
+// pwin_reg.comp, the same products, order per accumulator and roundings (same bits). The wave holds the window's 4 blocks
+// of 16 tokens, so U^T stays in registers as the A operand of U^T P^T, each weight tile feeds 4 products and there is no
+// workgroup barrier; the LDS (2 KB) only turns the tokens into the merge tile. Weights from the tile-major copy of the
+// blob (wbt, model_k.cpp).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "osr_common.glsl"
+layout(local_size_x = 32) in;
+
+#define C 32
+#define H 2
+#define NT 2
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+// tile (r0, k0) of the f16 matrix at byte offset mat (K columns) in the tile-major copy
+#define TT(mat, K, r0, k0) ((mat) / 2 + (((r0) >> 4) * ((K) >> 4) + ((k0) >> 4)) * 256)
+#define WT Ha(p.wbt)
+
+layout(push_constant) uniform PC {
+    uint64_t in_, skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+    uint64_t hob_, hxb_, wbt;
+} p;
+
+shared float16_t L[1024];   // 4 tiles of 16 x 16
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const int l15 = int(lane & 15u), lh = int(lane >> 4);
+    const int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+    const int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;   // the window's 4x4 low resolution pixels
+    // x1^T accumulators (channel tile j x tokens of block b), xn as A operands: lane l holds token 16 b + (l & 15), channels
+    // 16 j + 8 (l >> 4) .. + 7 of both
+    MC acc[4 * NT];
+    MA xa[4 * NT];
+    float ss[4];
+    [[unroll]] for (int b = 0; b < 4; ++b) ss[b] = 0.0;
+    {   // e^T = relu(We x^T + be)
+        MB xin[4];
+        [[unroll]] for (int b = 0; b < 4; ++b) {
+            const int q = 16 * b + l15;
+            const int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            const uvec4 d = U4a(p.in_).v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * 2 + lh];
+            [[unroll]] for (int i = 0; i < 8; ++i) xin[b][i] = unpackFloat2x16(d[i >> 1])[i & 1];
+        }
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            MA wh;
+            GLD(wh, Ha(p.wb), p.o_g1 / 2 + 16 * j * 16, 16, RM);
+            MC be, bo;
+            GLD(be, Fa(p.wb + p.o_be), 16 * j, 0, CM);
+            GLD(bo, Fa(p.wb + p.o_bo), 16 * j, 0, CM);
+            [[unroll]] for (int b = 0; b < 4; ++b) {
+                MC e = coopMatMulAdd(wh, xin[b], be);
+                [[unroll]] for (int i = 0; i < 8; ++i) {
+                    const float16_t v = float16_t(max(e[i], 0.0));
+                    xa[b * NT + j][i] = v;
+                    e[i] = float(v);
+                    ss[b] += float(v) * float(v);
+                }
+                acc[b * NT + j] = e + bo;
+            }
+        }
+    }
+    [[unroll]] for (int b = 0; b < 4; ++b) {
+        const float s = ss[b] + subgroupShuffleXor(ss[b], 16u);
+        const float rs = inversesqrt(s / float(C));
+        [[unroll]] for (int j = 0; j < NT; ++j)
+            [[unroll]] for (int i = 0; i < 8; ++i) xa[b * NT + j][i] = float16_t(float(xa[b * NT + j][i]) * rs);
+    }
+
+    [[unroll]] for (int hh = 0; hh < H; ++hh) {
+        MA ut[2 * 4];   // U^T (channels 16 nt .., tokens of block b): the accumulator of U rounded element by element
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            MB m[NT];
+            [[unroll]] for (int k = 0; k < NT; ++k) GLD(m[k], WT, TT(p.o_wo, C, 32 * hh + 16 * nt, 16 * k), 16, CM);
+            [[unroll]] for (int b = 0; b < 4; ++b) {
+                MC r = MC(0.0);
+                [[unroll]] for (int k = 0; k < NT; ++k) r = coopMatMulAdd(xa[b * NT + k], m[k], r);
+                [[unroll]] for (int i = 0; i < 8; ++i) ut[nt * 4 + b][i] = float16_t(r[i]);
+            }
+        }
+        [[unroll]] for (int b = 0; b < 4; ++b)   // x1^T += U_h^T P_h^T
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                MB pt;
+                GLD(pt, WT, TT(p.o_tab, 64, 64 * hh + 16 * b, 16 * k), 16, CM);
+                [[unroll]] for (int nt = 0; nt < 2; ++nt) acc[b * NT + nt] = coopMatMulAdd(ut[nt * 4 + k], pt, acc[b * NT + nt]);
+            }
+    }
+
+    {   // MLP: 16 neurons at a time, h^T = gelu(W1 x1^T + b1), acc += W2 h^T
+        MB xb[4 * NT];
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            MC b2;
+            GLD(b2, Fa(p.wb + p.o_b2), 16 * j, 0, CM);
+            [[unroll]] for (int b = 0; b < 4; ++b) {
+                [[unroll]] for (int i = 0; i < 8; ++i) xb[b * NT + j][i] = float16_t(acc[b * NT + j][i]);
+                acc[b * NT + j] = acc[b * NT + j] + b2;
+            }
+        }
+        [[unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 16) {
+            MA w1[NT], w2[NT];
+            [[unroll]] for (int k = 0; k < NT; ++k) GLD(w1[k], WT, TT(p.o_w1, C, n0, 16 * k), 16, RM);
+            MC b1;
+            GLD(b1, Fa(p.wb + p.o_b1), n0, 0, CM);
+            [[unroll]] for (int j = 0; j < NT; ++j) GLD(w2[j], WT, TT(p.o_w2, 4 * C, 16 * j, n0), 16, RM);
+            [[unroll]] for (int b = 0; b < 4; ++b) {
+                MC r = MC(0.0);
+                [[unroll]] for (int k = 0; k < NT; ++k) r = coopMatMulAdd(w1[k], xb[b * NT + k], r);
+                r = r + b1;
+                MB hb;
+                [[unroll]] for (int i = 0; i < 8; ++i) hb[i] = float16_t(gelu_poly(r[i]));
+                [[unroll]] for (int j = 0; j < NT; ++j) acc[b * NT + j] = coopMatMulAdd(w2[j], hb, acc[b * NT + j]);
+            }
+        }
+    }
+
+    {   // output, then merge 2x2: out^T = Wm A^T with A^T (channels 32 pos + c x low resolution pixels) in registers
+        MB mt[4 * NT];
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            [[unroll]] for (int b = 0; b < 4; ++b) {
+                const int q = 16 * b + l15;
+                const int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+                const MC a = acc[b * NT + j];
+                const uvec4 d = PK8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+                const int m = 4 * b + ((q & 7) >> 1), pos = ((q >> 3) & 1) * 2 + (q & 1);
+                ST8(L, pos * 256 + m * 16 + 8 * lh, d);
+                if (Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h)
+                    U4a(p.out_ + uint64_t(uint((Yi * p.w + Xi) * C + 16 * j + 8 * lh) * 2u)).v[0] = d;
+            }
+            subgroupBarrier();
+            [[unroll]] for (int pos = 0; pos < 4; ++pos) coopMatLoad(mt[pos * NT + j], L, pos * 256, 16, CM);
+            subgroupBarrier();
+        }
+        const int px = bx + (l15 & 3), py = by + (l15 >> 2);
+        const bool in2 = px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2;
+        [[unroll]] for (int n0 = 0; n0 < 64; n0 += 16) {
+            MC r = MC(0.0), bf;
+            GLD(bf, Fa(p.wb + p.o_bf), n0, 0, CM);
+            [[unroll]] for (int k = 0; k < 4 * NT; ++k) {
+                MA a;
+                GLD(a, WT, TT(p.o_wf, 4 * C, n0, 16 * k), 16, RM);
+                r = coopMatMulAdd(a, mt[k], r);
+            }
+            r = r + bf;
+            if (in2)
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * 64 + n0 + 8 * lh) * 2u)).v[0] = PK8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        }
+    }
+}

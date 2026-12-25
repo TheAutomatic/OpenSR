@@ -514,12 +514,14 @@ fe4m3vec4 qa4_(vec4 v) { return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw)); }
 #define qa4_ q4
 #endif
 #define qa4 qa4_
-// the four codes as one word, the two pairs joined as 16-bit halves (one v_perm / v_bfi; through u8vec4 or the fe4m3vec4
-// the LLPC joins them with a shift and an and_or); filling the fragment from the word's bytes costs nothing
+// the four codes as one word, the two pairs joined as f16 halves: the LLPC writes the second conversion straight into the high
+// half (as uint16_t halves: one v_perm per word; through u8vec4 or the fe4m3vec4: a shift and an and_or); filling the fragment
+// from the word's bytes costs nothing
 #ifdef OSR_ACO
 uint w4(fe4m3vec4 q) { return pack32(floate4m3BitsToUintEXT(q)); }
 #else
-uint w4(fe4m3vec4 q) { return pack32(u16vec2(pack16(floate4m3BitsToUintEXT(q.xy)), pack16(floate4m3BitsToUintEXT(q.zw)))); }
+float16_t w2(fe4m3vec2 q) { return uint16BitsToFloat16(pack16(floate4m3BitsToUintEXT(q))); }
+uint w4(fe4m3vec4 q) { return packFloat2x16(f16vec2(w2(q.xy), w2(q.zw))); }
 #endif
 #ifdef OSR_ACO
 #define E8(w, k) uintBitsToFloate4m3EXT(unpack8(w)[k])
@@ -1078,6 +1080,58 @@ void stage_xf2(int wx, int wy, out MC x0[C / 16], out MC x1[C / 16]) {
         }
 }
 #endif
+#if NW == 2 && MODE == 0 && defined(MFUSE) && MFUSE == 1 && !defined(RRL_H8) && (MKIN != 32 || defined(IN_C32X))
+#define STAGE2
+// stage_xf2 for the merge of the fast blocks' own output (E4M3 codes, never a NaN): stage_xf of both windows with each merge
+// weight tile and bias loaded once
+void stage_xf2(int wx, int wy, out MC x0[C / 16], out MC x1[C / 16]) {
+    const uint lane = gl_SubgroupInvocationID;
+    const int t = int(lane & 15u), hq = int(lane >> 4u);
+    const int X0a = 4 * wx + (t & 3) - p.sx, Y0 = 4 * wy + (t >> 2) - p.sy;
+    const int Xia = rrl_reflect(X0a, p.w), Xib = rrl_reflect(X0a + 4, p.w), Yi = rrl_reflect(Y0, p.h);
+    const int mw = p.o_emb / 2, mb = p.fstride / 2, MK = 4 * MKIN, iw = 2 * p.w, ih = 2 * p.h;
+    const int GJ = (C / 16) % 4 == 0 ? 4 : 3;
+    MC m0[C / 16], m1[C / 16];
+    [[unroll]] for (int j = 0; j < C / 16; ++j) {
+        GLD(m0[j], WFR, mb + 16 * j, 0, CM);
+        m1[j] = m0[j];
+    }
+    [[unroll]] for (int kc = 0; kc < MK / 32; ++kc) {
+        MBB ba[2], bb[2];
+        const int tap = kc / (MKIN / 32), plane = kc % (MKIN / 32);
+        const uint64_t pb = p.in_ + uint64_t(uint(plane) * uint(iw * ih * 32));
+        const uint oa = uint((2 * Yi + (tap >> 1)) * iw + 2 * Xia + (tap & 1)) * 32u + uint(8 * hq);
+        const uint ob = uint((2 * Yi + (tap >> 1)) * iw + 2 * Xib + (tap & 1)) * 32u + uint(8 * hq);
+        [[unroll]] for (int kk = 0; kk < 2; ++kk) {
+            const uvec2 qa = RU64(pb + uint64_t(oa) + uint64_t(16 * kk)).v[0], qb = RU64(pb + uint64_t(ob) + uint64_t(16 * kk)).v[0];
+            PUT4(ba[kk], 0, qa.x) PUT4(ba[kk], 4, qa.y)
+            PUT4(bb[kk], 0, qb.x) PUT4(bb[kk], 4, qb.y)
+        }
+        [[unroll]] for (int j0 = 0; j0 < C / 16; j0 += GJ) {
+            uvec4 wm[GJ];
+            [[unroll]] for (int u = 0; u < GJ; ++u) wm[u] = ldt(p.wb8p, mw, MK, 16 * (j0 + u), 32 * kc);
+            subgroupMemoryBarrierBuffer();
+            [[unroll]] for (int u = 0; u < GJ; ++u) {
+                MAA a0, a1;
+                ld2fa(wm[u], a0, a1);
+                m0[j0 + u] = coopMatMulAdd(a0, ba[0], m0[j0 + u]);
+                m0[j0 + u] = coopMatMulAdd(a1, ba[1], m0[j0 + u]);
+                m1[j0 + u] = coopMatMulAdd(a0, bb[0], m1[j0 + u]);
+                m1[j0 + u] = coopMatMulAdd(a1, bb[1], m1[j0 + u]);
+            }
+        }
+    }
+    [[unroll]] for (int j = 0; j < C / 16; ++j)
+        [[unroll]] for (int i = 0; i < 8; i += 4) {
+            const vec4 va = clamp(vec4(m0[j][i], m0[j][i + 1], m0[j][i + 2], m0[j][i + 3]), vec4(-6.28125), vec4(6.28125));
+            const vec4 vb = clamp(vec4(m1[j][i], m1[j][i + 1], m1[j][i + 2], m1[j][i + 3]), vec4(-6.28125), vec4(6.28125));
+            const vec4 qa = vec4(vec2(fe4m3vec2(va.xy)), vec2(fe4m3vec2(va.zw)));
+            const vec4 qb = vec4(vec2(fe4m3vec2(vb.xy)), vec2(fe4m3vec2(vb.zw)));
+            x0[j][i] = qa.x; x0[j][i + 1] = qa.y; x0[j][i + 2] = qa.z; x0[j][i + 3] = qa.w;
+            x1[j][i] = qb.x; x1[j][i + 1] = qb.y; x1[j][i + 2] = qb.z; x1[j][i + 3] = qb.w;
+        }
+}
+#endif
 // exp_num on two values (packed f16 ops, the same rounded operations per component)
 f16vec2 exp_num2(f16vec2 s) {
     const float16_t SCALE = float16_t(0.0171875), CAP = float16_t(0.55615234375);
@@ -1086,17 +1140,28 @@ f16vec2 exp_num2(f16vec2 s) {
     z = clamp(z, f16vec2(-CAP), f16vec2(CAP));
     precise f16vec2 t = fma(z, -z, f16vec2(PA));
     precise f16vec2 y = fma(z, t, f16vec2(PB));
+#ifdef RRL_H8
     return uint16BitsToFloat16((float16BitsToUint16(y) << u16vec2(5)) & u16vec2(0x7FE0));
+#else   // y is in [1.03, 1.72]: bit 10 is always 1, so without the mask every numerator is the same value with the sign set; the sum and
+        // its reciprocal are negative too and the quotients come out with the same bits
+    return uint16BitsToFloat16(float16BitsToUint16(y) << u16vec2(5));
+#endif
 }
-// softmax of the scores^T (accumulator), P^T as the B operand of O^T = V^T P^T. Packed f16 pairs (elements i, i + 4, so
-// the pair sums are the (s0, s1) of the scalar order): the same bits as exp_num / a16 per element
+// softmax of the scores^T (accumulator), P^T as the B operand of O^T = V^T P^T. Packed f16 pairs, the sums in the scalar order: the
+// same bits as exp_num / a16 per element. Pairs (i, i + 1) lie in one register of the fragment, (i, i + 4) cost a v_mov_b16 each
 MB smax(MC r) {
     MB pb;
     MH sc = HF(r);
     f16vec2 nm[4];
+#ifdef RRL_H8
     [[unroll]] for (int i = 0; i < 4; ++i) nm[i] = exp_num2(f16vec2(sc[i], sc[i + 4]));
     precise f16vec2 u0 = nm[0] + nm[1];
     precise f16vec2 u1 = nm[2] + nm[3];
+#else
+    [[unroll]] for (int i = 0; i < 4; ++i) nm[i] = exp_num2(f16vec2(sc[2 * i], sc[2 * i + 1]));
+    precise f16vec2 u0 = f16vec2(a16(nm[0].x, nm[0].y), a16(nm[2].x, nm[2].y));
+    precise f16vec2 u1 = f16vec2(a16(nm[1].x, nm[1].y), a16(nm[3].x, nm[3].y));
+#endif
     precise f16vec2 u = u0 + u1;
     float s = float(u.x) + float(u.y);
     s += subgroupShuffleXor(s, 16u);
@@ -1105,7 +1170,7 @@ MB smax(MC r) {
     [[unroll]] for (int i = 0; i < 4; ++i) { precise f16vec2 q = nm[i] * ri; sc[i] = q.x; sc[i + 4] = q.y; }
     CPB(pb, sc)
 #else
-    [[unroll]] for (int i = 0; i < 4; ++i) { precise f16vec2 q = nm[i] * ri; pb[i] = q.x; pb[i + 4] = q.y; }
+    [[unroll]] for (int i = 0; i < 4; ++i) { precise f16vec2 q = nm[i] * ri; pb[2 * i] = q.x; pb[2 * i + 1] = q.y; }
 #endif
     return pb;
 }
@@ -1666,7 +1731,7 @@ void main_xf() {
 #if NW == 2
     MC x1[C / 16];
     MBB b1[C / 16];
-#if MODE == 0 && defined(MFUSE) && MFUSE == 2 && !defined(RRL_H8) && !defined(NOK80)
+#if defined(STAGE2) || MODE == 0 && defined(MFUSE) && MFUSE == 2 && !defined(RRL_H8) && !defined(NOK80)
     stage_xf2(wx, wy, x0, x1);
 #else
     stage_xf(wx, wy, x0);

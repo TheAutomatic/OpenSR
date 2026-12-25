@@ -114,6 +114,11 @@ void r2vw(out float16_t m[8], uvec4 d) {
 #endif
 #if !LIN && C == 96 && H == 4 && SPLIT == 2 && defined(PREF) && !defined(STAGE_OLD) && !defined(HILO) && !defined(NOHPAR)
 #define HPAR 1         // C-01: enc3, dec3 (K in qkv, V^T and O in sf, xn from an)
+#ifdef X96
+// 28 KB, two workgroups per CU (49.7: one): the normalised tokens in registers (XREG), so K goes over an; the MLP's
+// hidden chunks over V^T, the output staging over O
+#define XREG 1
+#endif
 #endif
 #if LIN && SPLIT == 2 && !defined(BIGLDS) && !defined(ACT32) && !defined(NOFOLD) && !defined(HILO_A) && !defined(HILO_M1) && !defined(HILO_M2)
 #define LDSLIN 1           // A-03: ph in qkv, oh and rs in sf
@@ -184,6 +189,10 @@ shared float16_t qkv[2 * 64 * 32];    // Q | K of one head; P [64][64] over them
 shared float sf[64 * 64];             // scores; rows 16s + 8h .. + 7 then V and O of subgroup (s, h) (f16, VO); rs
 #define ph qkv
 #define VO(s_, h_) ((16 * int(s_) + 8 * int(h_)) * 64)
+#elif defined(X96)
+#define VOFF 4096
+#define qkv an
+shared float sf[64 * 64];             // V^T, O (HPAR); MLP hidden f16, output staging
 #elif LIN && !defined(BIGLDS)
 #define VOFF 0
 shared float16_t qkv[64 * 32];        // V of one head
@@ -966,7 +975,7 @@ void main() {
 #if defined(REGMLP) && (defined(HILO) || defined(ACT32) || defined(NOFOLD) || !defined(TR) || SPLIT != 2 || defined(FUSE_PDL) || C > 64)
 #error REGMLP: the f16 fast path with SPLIT 2 (C <= 64: x1 f32 fits in sf)
 #endif
-#if defined(XREG) && !defined(REGMLP)
+#if defined(XREG) && !defined(REGMLP) && !defined(X96)
 #error XREG: the MLP in registers (an holds x1, the hidden layer is not staged in qkv)
 #endif
 #ifdef REGMLP
@@ -1154,7 +1163,7 @@ void main() {
 #define PHT(s_, nt_) T32(s_, nt_)
 #define PHS TS
 #define MLP_SYNC2 1
-#elif defined(LDSLIN)
+#elif defined(LDSLIN) || defined(X96)
     // A3-04: the hidden chunk in two buffers by chunk parity, so the barrier that kept the next chunk's W1 stores off
     // a buffer still read by the other half's W2 goes (a buffer is written again two chunks later, behind the next
     // chunk's barrier). LDSLIN: both buffers in sf (free during the MLP; f16 tiles as O), one barrier after the loop
@@ -1284,6 +1293,9 @@ void main() {
 #define TOOUT(x) TOACT(x)
 #endif
     uint so = (16u * s) * 32u + half_ * 256u;   // inside this token block's MLP region (no overlap with others)
+#ifdef X96
+    so += 2048u;   // past the last hidden chunk, which the other half may still read
+#endif
     [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
         int j = jj * SPLIT + int(half_);
 #ifdef LIN16

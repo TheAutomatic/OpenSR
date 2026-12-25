@@ -486,6 +486,7 @@ struct FeatureCtx {
     bool auto_exposure = false;
     bool unreal = false;
     bool warn_ldr = false;
+    bool no_grow = false;
     uint64_t frames = 0;
     uint64_t last_submitted_val = 0;
     uint32_t pending_unsubmitted = 0;
@@ -839,10 +840,16 @@ bool create_runtime_ctx(const FeatureCtx& c, ID3D12Device* dev, const NVSDK_NGX_
                  (s.history_texture ? OSR_OPTION_HISTORY_TEX : 0);
 
     out_osr = nullptr;
-    const int32_t rc = g_api.Create(&ci, &out_osr);
+    int32_t rc = g_api.Create(&ci, &out_osr);
+    if (rc == OSR_INVALID_ARGUMENT && out_preset != OSR_PRESET_K && runtime_error().find("preset K only") != std::string::npos) {
+        log_msg("[opensr] preset %s: %s, K instead", preset_name(out_preset), runtime_error().c_str());
+        out_preset = ci.preset = OSR_PRESET_K;
+        rc = g_api.Create(&ci, &out_osr);
+    }
     if (rc == OSR_OK && out_osr) return true;
     why = "OsrApi::Create failed (rc=" + std::to_string(rc) + "): " + runtime_error();
-    if (rc != OSR_INVALID_ARGUMENT) block_session(why);
+    // E_OUTOFMEMORY is of the moment, not of the session
+    if (rc != OSR_INVALID_ARGUMENT && why.find("(0x8007000e)") == std::string::npos) block_session(why);
     return false;
 }
 
@@ -1059,7 +1066,7 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_create(ID3D12GraphicsCommandList* 
     }
 }
 
-void remake_live_context(FeatureCtx& c, const NVSDK_NGX_Parameter* params) {
+bool remake_live_context(FeatureCtx& c, const NVSDK_NGX_Parameter* params) {
     const uint32_t new_gen = osr::plugin::settings_generation();
     c.gen = new_gen;
     const osr::plugin::Settings s = osr::plugin::current_settings();
@@ -1068,7 +1075,7 @@ void remake_live_context(FeatureCtx& c, const NVSDK_NGX_Parameter* params) {
     std::string why;
     if (!create_runtime_ctx(c, c.dev, params, s, fresh, new_preset, why)) {
         log_msg("[opensr] live remake failed: %s", why.c_str());
-        return;
+        return false;
     }
     uint64_t old_uid = 0;
     uint64_t old_fv = 0;
@@ -1092,6 +1099,18 @@ void remake_live_context(FeatureCtx& c, const NVSDK_NGX_Parameter* params) {
     retire_osr_instance(old_uid, c.dev, c.fence, old_fv, old_pend, old_osr);
     log_msg("[opensr] live remake applied: preset=%s (old uid=%llu queued for GPU fence retirement val=%llu)",
             preset_name(new_preset), (unsigned long long)old_uid, (unsigned long long)old_fv);
+    return true;
+}
+
+// Dynamic resolution past the size the game created with (DLSS takes any up to the output's): a context for that
+void grow(FeatureCtx& c, const NVSDK_NGX_Parameter* params, ID3D12Resource* color, unsigned w, unsigned h) {
+    if ((w <= c.mw && h <= c.mh) || w > c.ow || h > c.oh || c.no_grow) return;
+    const D3D12_RESOURCE_DESC d = color->GetDesc();
+    if (w > d.Width || h > d.Height) return;
+    const uint32_t mw = c.mw, mh = c.mh;
+    c.mw = std::max(mw, c.ow), c.mh = std::max(mh, c.oh);
+    log_msg("[opensr] render %ux%u past the %ux%u it was created with", w, h, mw, mh);
+    if (!remake_live_context(c, params)) c.mw = mw, c.mh = mh, c.no_grow = true;
 }
 
 NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList* list,
@@ -1168,6 +1187,8 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             h = c->mh;
             osr::ngx::get_uint(params, "Width", w);
             osr::ngx::get_uint(params, "Height", h);
+        } else {
+            grow(*c, params, color, w, h);
         }
         f.render_width = std::min<uint32_t>(w, c->mw);
         f.render_height = std::min<uint32_t>(h, c->mh);

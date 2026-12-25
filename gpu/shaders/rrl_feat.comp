@@ -9,7 +9,7 @@
 // Reads RrlFrame render, net, internal, down, jitter, prev_jitter, mv_scale, reset, frame_index, depth_inverted,
 // motion_gain, color, depth, mv, noise, expo_cur, expo_prev, mvd_prev, dsh, hid_prev.
 // Writes feat f16 [Hn + 2][Wn + 2][20] (row stride Wn + 2), and for render pixels mvd_cur / mve / mvn (f16x2,
-// internal px) and hidp (f16x4).
+// internal px) and hidp (f16x4; address 0 for L, whose head does not read it).
 // Features: 0-2 colour, 3-5 history at the dilated MV, 6-8 at the pixel MV, 9-11 at the eroded MV, 12-14 at the
 // jittered pixel + pixel MV, 15 motion, 16-19 hidden state (all log-encoded colours x exposure).
 // RRL_LDR (rrlite_enc0_4x4_*_ldr*): the same features without exposure and log encoding: colour clamped (32752,
@@ -356,7 +356,7 @@ void main() {
 #endif
     }
     for (int k = 0; k < 4; ++k) feat[16 + k] = hid[k];
-    if (inside) st_h4(Fhidp, rowi(y, w, x), f16vec4(hid));
+    if (inside && Fhidp != 0ul) st_h4(Fhidp, rowi(y, w, x), f16vec4(hid));
 
     // clamp (NaN -> 0, > 1024 -> 1024; FAST: +-448), f16, dither with the noise LUT (row frame % 8, unmirrored coordinate)
     uint nz = ld_u16(Fnoise, (Ffi & 7) * 256 + (Y & 15) * 16 + (X & 15)) >> 9;

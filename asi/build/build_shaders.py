@@ -60,17 +60,21 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, rdna2: bool, build_rad
                 specs.append((f"radv/{name}.spv", src, dlist + ["OSR_ACO=1"], False, False))
 
     # Preset K network blocks
-    spv("blk_enc0", gpu_sh / "pwin_reg.comp", "C=32", "H=2", "MODE=1", "FUSE_MERGE=1", "NOUT=64", "TM=1")
+    if gfx11:
+        spv("blk_enc0", gpu_sh / "pwin_reg.comp", "C=32", "H=2", "MODE=1", "FUSE_MERGE=1", "NOUT=64", "TM=1")
+    else:
+        spv("blk_enc0", gpu_sh / "pwin_win.comp")
+    x96 = [] if gfx11 else ["X96=1"]
     spv("blk_enc1", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=1", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=64")
     spv("blk_enc2", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=96")
-    spv("blk_enc3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=128")
+    spv("blk_enc3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=128", *x96)
     spv("blk_enc3_t", gpu_sh / "pwin_tok.comp", "C=96", "H=4", "NW=16", "FUSE_MERGE=1", "NOUT=128")
     spv("blk_enc4", gpu_sh / "pwin_block.comp", "PREF=1", "C=128", "H=4", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=160")
     spv("blk_enc4_t", gpu_sh / "pwin_tok.comp", "C=128", "H=4", "NW=16", "FUSE_MERGE=1", "NOUT=160")
     spv("blk_dec5", gpu_sh / "pwin_tok.comp", "C=160", "H=8", "NW=16")
     spv("blk_dec4", gpu_sh / "pwin_block.comp", "PREF=1", "C=128", "H=4", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=160")
     spv("blk_dec4_t", gpu_sh / "pwin_tok.comp", "C=128", "H=4", "NW=16", "MODE=2", "FUSE_UP=1", "CIN=160")
-    spv("blk_dec3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=128")
+    spv("blk_dec3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=128", *x96)
     spv("blk_dec3_t", gpu_sh / "pwin_tok.comp", "C=96", "H=4", "NW=16", "MODE=2", "FUSE_UP=1", "CIN=128")
     spv("blk_dec2", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=96")
     spv("blk_dec1", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=64")
@@ -153,7 +157,11 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, rdna2: bool, build_rad
 
     spv("osr_vcheck_v", rt_sh / "osr_vcheck_v.comp")
     spv("k_expo", gpu_sh / "k_expo.comp")
+    spv("k_expo_v", gpu_sh / "k_expo.comp", "VIEWS=1")
     spv("osr_ingest", rt_sh / "osr_ingest.comp")
+    spv("osr_fmtx", rt_sh / "osr_fmtx.comp")
+    spv("osr_ingest_v", rt_sh / "osr_ingest.comp", "VIN=1")
+    spv("osr_pack", rt_sh / "osr_pack.comp")
 
     # Presets L and M (RRLite)
     spv("rrl_blk32_1", gpu_sh / "rrl_block_c32.comp", "C=32", "MODE=1", "RRL_PVTRUNC=1")
@@ -304,12 +312,15 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, rdna2: bool, build_rad
     spv("rrl_post3_b0", gpu_sh / "rrl_post.comp", "TAPS=3", "RRL_BL_MODEL=0")
     spv("rrl_post4_ldr_b0", gpu_sh / "rrl_post.comp", "TAPS=4", "RRL_LDR=1", "RRL_BL_MODEL=0")
     spv("rrl_post3_ldr_b0", gpu_sh / "rrl_post.comp", "TAPS=3", "RRL_LDR=1", "RRL_BL_MODEL=0")
-    spv("osr_pack", rt_sh / "osr_pack.comp")
 
     # OSR_OPTION_HISTORY_TEX (RX 9000 only)
     if not frag_defs:
+        spv("rrl_blk32_2h_f8txfp", gpu_sh / "rrl_block_c32x.comp", "MODE=2", "RRL_WPG=4", "NW=2", "HEADFUSE=1", "RRL_FP8=1", "NOCL=1", "G2=1", "W4=1", "UPH=1", "HEAD12=1", "GELU_3S=1")
+        spv("rrl_blk64_2f8txfhp", gpu_sh / "rrl_block.comp", "C=64", "MODE=2", "RRL_WPG=1", "FP8=1", "RRL_TLAY=1", "FAST=1", "NW=2", "NOCL=1", "HEADM=1", "HEAD_V2=1", "HEAD12=1", "GELU_3S=1")
         for msfx, mvin in (("_tv", ["VIN=1"]), ("_tbv", [])):
             spv(f"rrl_feat_f8_b0x{msfx}", gpu_sh / "rrl_feat.comp", "VIEWS=1", *mvin, "TEX_HIST=1", "RRL_BL_MODEL=0", "FAST=1", "FEAT_E8=1", "RRL_FP8=1")
+            for t in (3, 4):
+                spv(f"rrl_post{t}_b0xp{msfx}", gpu_sh / "rrl_post.comp", f"TAPS={t}", "VIEWS=1", *mvin, "TEX_HIST=1", "RRL_BL_MODEL=0", "FAST=1", "HEAD12=1")
             for l in ("", "_ldr"):
                 ld = ["RRL_LDR=1"] if l else []
                 spv(f"rrl_feat{l}_b0{msfx}", gpu_sh / "rrl_feat.comp", *ld, "VIEWS=1", *mvin, "TEX_HIST=1", "RRL_BL_MODEL=0")

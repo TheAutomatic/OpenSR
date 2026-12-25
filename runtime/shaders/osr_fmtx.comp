@@ -1,0 +1,84 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The texture formats described by where their channels are (runtime/src/fmt_x.hpp), as rows of the game's texels
+// `pitch` bytes apart: modes 0 to 3 read them into what the kernels read (as osr_ingest.comp: 0 colour f16 RGBA,
+// 1 depth f32, 2 motion f32 RG, 3 exposure f32 [6]); mode 4 writes the model's output (f16 RGBA, `spitch` texels per
+// row) as them, for the copy into the game's texture. chan: first bit | number of bits << 8 (0 bits: absent).
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef OSR_RDNA2   // RX 6000: f32 -> f16 to nearest even, as RDNA3 / RDNA4 do (gfx103x narrows toward zero by default)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+#define OSR_PC0 layout(offset = 16)   // push dwords 0..2 unread: D3D12 cannot place them on RX 6000 (d3d12.cpp patch_elf)
+#else
+#define OSR_PC0
+#endif
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F16x4 { f16vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    OSR_PC0 uint64_t src; uint64_t dst;
+    uint pitch;
+    int w, h, mode;
+    float scale;
+    int spitch;
+    uint bytes, kind;   // kind: 0 UNORM, 1 SNORM, 2 f32, 3 extended range (k - 384) / 510 with UNORM alpha
+    uint chan[4];
+} p;
+
+float load(uint texel, int c) {
+    const uint n = p.chan[c] >> 8;
+    if (n == 0u) return c == 3 ? 1.0 : 0.0;
+    const uint at = texel * 8u + (p.chan[c] & 255u), w = U32(p.src).v[at >> 5];   // no channel crosses a dword
+    if (p.kind == 2u) return uintBitsToFloat(w);
+    const uint k = bitfieldExtract(w, int(at & 31u), int(n));
+    precise float r;
+    if (p.kind == 1u) r = max(float(bitfieldExtract(int(k), 0, int(n))) / float((1u << (n - 1u)) - 1u), -1.0);
+    else if (p.kind == 3u && c != 3) r = (float(k) - 384.0) / 510.0;
+    else r = float(k) / float((1u << n) - 1u);
+    return r;
+}
+
+// to the nearest step, halves to even; NaN as 0
+uint code(float v, int c, uint n) {
+    if (p.kind == 2u) return floatBitsToUint(v);
+    if (isnan(v)) v = 0.0;
+    if (p.kind == 1u) return uint(int(roundEven(clamp(v, -1.0, 1.0) * float((1u << (n - 1u)) - 1u)))) & ((1u << n) - 1u);
+    if (p.kind == 3u && c != 3) return uint(clamp(roundEven(clamp(v, -1.0, 2.0) * 510.0 + 384.0), 0.0, 1023.0));
+    return uint(roundEven(clamp(v, 0.0, 1.0) * float((1u << n) - 1u)));
+}
+
+void main() {
+    const int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.w || y >= p.h) return;
+    const uint texel = uint(y) * p.pitch + uint(x) * p.bytes;
+    if (p.mode == 4) {
+        const vec4 c = vec4(F16x4(p.src).v[y * p.spitch + x]);
+        uint w[3] = uint[](0u, 0u, 0u);
+        for (int i = 0; i < 4; ++i) {
+            const uint n = p.chan[i] >> 8, at = p.chan[i] & 255u;
+            if (n != 0u) w[at >> 5] |= code(c[i], i, n) << (at & 31u);
+        }
+        if (p.bytes == 2u) U16(p.dst).v[texel >> 1] = uint16_t(w[0]);
+        else for (uint i = 0u; i < p.bytes >> 2; ++i) U32(p.dst).v[(texel >> 2) + i] = w[i];
+        return;
+    }
+    if (p.mode == 3) {   // one texel; [5]: the value itself, for preset K's own wiring
+        const float e = load(texel, 0);
+        precise float es = e * p.scale;
+        for (int i = 0; i < 5; ++i) F32(p.dst).v[i] = es;
+        F32(p.dst).v[5] = e;
+        return;
+    }
+    const int i = y * p.w + x;
+    if (p.mode == 0) F16x4(p.dst).v[i] = f16vec4(load(texel, 0), load(texel, 1), load(texel, 2), load(texel, 3));
+    else if (p.mode == 1) F32(p.dst).v[i] = load(texel, 0);
+    else {
+        F32(p.dst).v[2 * i] = load(texel, 0);
+        F32(p.dst).v[2 * i + 1] = load(texel, 1);
+    }
+}

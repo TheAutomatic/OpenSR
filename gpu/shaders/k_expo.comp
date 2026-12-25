@@ -6,11 +6,13 @@
 // cuda_auto_exposure_copy (researcher C, opt-loop 2026-11-15 C-02 / C-03).
 //
 // expo f32 slots: [0] texA, [1] prevA, [2] texB (input kernel); [3] texA, [4] prevA (output kernel); [5] the game's
-// exposure texture as ingested (osr_ingest mode 3, 0 when absent); [6] auto exposure; [7] texA of the last frame.
+// exposure texture as ingested (osr_ingest mode 3); [6] auto exposure; [7] texA of the last frame; [8..12] the slots of
+// the auto exposure's frame in between (nothing new: prev = A). *_v (VIEWS): the render colour and the game's exposure
+// read from their textures.
 // mode 0  luma: one thread per sample of a w2 x h2 grid over the render colour (nearest texel),
 //         ln(Y / pre + 1e-6) / (w2 h2), Y = 0.25 R + 0.5 G + 0.25 B (0 when Y <= 0 or not finite), per workgroup sums
-// mode 1  (one workgroup) [6] = a / (1 - a) * exp(-sum), a = 0.18
-// mode 2  (one thread) A = B = source (0 none, 1 game texture, 2 auto exposure); prev = reset ? A : [7]
+// mode 1  (one workgroup) [6] = a / (1 - a) * exp(-sum), a = 0.18, then mode 2 and [8..12]
+// mode 2  (one thread) A = B = source (0 none, 1 game texture); prev = reset 1 ? A : reset 2 ? 0 : [7]
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -33,7 +35,20 @@ layout(push_constant, scalar) uniform P {
     int pitch, rw, rh, w2, h2, nparts;
     int mode, src, reset, pad;
     float invpre, mid, invn, pad2;
+    ivec2 org;          // VIEWS: texel (0, 0) of the texture read (its subrect origin)
 } p;
+
+#ifdef VIEWS   // the view indices of the runtime: 0 colour, 8 the game's exposure (runtime/src/gpu.hpp kViewExpo)
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set = 0, binding = 0) uniform texture2D views[16];
+#endif
+
+void wire(float a) {
+    F32 E = F32(p.expo);
+    float prev = p.reset == 1 ? a : p.reset == 2 ? 0.0 : E.v[7];
+    E.v[0] = a, E.v[1] = prev, E.v[2] = a, E.v[3] = a, E.v[4] = prev, E.v[7] = a;
+    if (p.mode == 1) E.v[8] = a, E.v[9] = a, E.v[10] = a, E.v[11] = a, E.v[12] = a;
+}
 
 shared float s_sum[8];
 
@@ -55,7 +70,11 @@ void main() {
             float fx = float(x) / float(p.w2 - 1), fy = float(y) / float(p.h2 - 1);
             int tx = min(int(fx * float(p.rw - 1) + 0.5), p.rw - 1);
             int ty = min(int(fy * float(p.rh - 1) + 0.5), p.rh - 1);
+#ifdef VIEWS
+            vec3 c = texelFetch(views[0], ivec2(tx, ty) + p.org, 0).xyz;
+#else
             vec3 c = vec3(F16x4(p.color).v[ty * p.pitch + tx].xyz);
+#endif
             precise float Y = fma(c.z, 0.25, fma(c.x, 0.25, c.y * 0.5)) * p.invpre;
             float l = 0.0;
             if (Y > 0.0 && !isinf(Y) && !isnan(Y)) l = log2(Y + 1e-6) * 0.6931472;
@@ -68,12 +87,16 @@ void main() {
         float v = 0.0;
         for (int i = int(gl_LocalInvocationIndex); i < p.nparts; i += 256) v += F32(p.part).v[i];
         float s = wg_sum(v);
-        if (gl_LocalInvocationIndex == 0u) F32(p.expo).v[6] = p.mid * exp2(s * -1.4426950);
+        if (gl_LocalInvocationIndex != 0u) return;
+        const float a = p.mid * exp2(s * -1.4426950);
+        F32(p.expo).v[6] = a;
+        wire(a);
     } else {
         if (gl_LocalInvocationIndex != 0u || gl_WorkGroupID.x != 0u) return;
-        F32 E = F32(p.expo);
-        float a = p.src == 1 ? E.v[5] : (p.src == 2 ? E.v[6] : 0.0);
-        float prev = p.reset != 0 ? a : E.v[7];
-        E.v[0] = a, E.v[1] = prev, E.v[2] = a, E.v[3] = a, E.v[4] = prev, E.v[7] = a;
+#ifdef VIEWS
+        wire(p.src == 1 ? texelFetch(views[8], p.org, 0).x : 0.0);
+#else
+        wire(p.src == 1 ? F32(p.expo).v[5] : 0.0);
+#endif
     }
 }

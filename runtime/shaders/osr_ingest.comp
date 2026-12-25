@@ -5,6 +5,7 @@
 // codes as runtime.cpp Fmt; conversions as OpenFG runtime/shaders/ingest.comp (ours): UNORM k / (2^n - 1),
 // small floats exact, f16 -> f32 exact. Format bits (runtime.cpp fmt_bits): 256 = sRGB 8-bit colour, decoded as a
 // view of that format reads it (the f16 of the exact sRGB -> linear curve), 512 = X8 (alpha 1).
+// osr_ingest_v (VIN): modes 0..2 straight from the game's texture through view `mode`, texel (0, 0) at org, no copy.
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -25,7 +26,14 @@ layout(push_constant, scalar) uniform P {
     uint pitch;
     int w, h, mode, fmt, has;
     float scale;
+#ifdef VIN
+    ivec2 org;
+#endif
 } p;
+#ifdef VIN
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set = 0, binding = 0) uniform texture2D views[16];
+#endif
 
 const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RG16F = 5, F_RG32F = 6, F_R32F = 7, F_R16F = 8,
           F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12, F_RGB9E5 = 13;
@@ -106,6 +114,7 @@ vec4 texel(int x, int y) {
 
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+#ifndef VIN
     if (p.mode == 3) {
         if (x != 0 || y != 0) return;
         float e = p.has != 0 ? texel(0, 0).x : 1.0;
@@ -114,8 +123,14 @@ void main() {
         F32(p.dst).v[5] = p.has != 0 ? e : 0.0;   // the texture value itself (0 = absent), for preset K's own wiring
         return;
     }
+#endif
     if (x >= p.w || y >= p.h) return;
+#ifdef VIN
+    const ivec2 q = ivec2(x, y) + p.org;
+    vec4 v = p.mode == 0 ? texelFetch(views[0], q, 0) : p.mode == 1 ? texelFetch(views[1], q, 0) : texelFetch(views[2], q, 0);
+#else
     vec4 v = texel(x, y);
+#endif
     int i = y * p.w + x;
     if (p.mode == 0) F16x4(p.dst).v[i] = f16vec4(v);
     else if (p.mode == 1) F32(p.dst).v[i] = v.x;

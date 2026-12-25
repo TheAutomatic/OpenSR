@@ -50,6 +50,7 @@ struct ModelRrl : Model {
     // (OsrContext::direct_in), rrl_down stores an rgba16f (or OPACK) output into the game's texture (direct_out), each on its own
     bool views(uint32_t) const override { return true; }
     bool views_out_alone() const override { return true; }
+    bool needs_exposure(const OsrContext&, const OsrFrame&) const override { return false; }   // L and M always make their own (rrl_expo)
     bool tlay = false;        // their transposed-tile versions (rrl_blk*f8t, RRL_TLAY): only after tlay_probe passes
     // their FAST versions (registers only, no exact P V recount): "x" (the RTX roundings kept: frame 0 still ~66 dB against the
     // RTX) for the tube and the decoders, whose small differences are not amplified much by the rest of the network; "xf" (f32
@@ -103,6 +104,8 @@ struct ModelRrl : Model {
     // (dsh) and the dilated / nearest MV (mvd0 / mvd1, mvn) as textures, views 3..7 / UAVs 1..4 of the *_tv / *_tbv kernels
     bool tex = false;
     std::map<std::string, uint32_t> tst;   // their states
+    bool h12 = false;   // with them: the head writes Aniso, Mvec and Ajab as one 12-byte record in "aniso" (HEAD12; OSR_RRL_NO_HEAD12=1: off)
+    std::string vs(OsrContext& c) const { return tex ? (c.direct_in ? "_tv" : "_tbv") : c.direct_in ? "_v" : ""; }
     void tex_move(OsrContext& c, bool post) {   // rrl_feat writes mvd / mvn and reads dsh; rrl_post the other way, and ih
         const uint32_t R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, U = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         const int cur = int(c.frames & 1);
@@ -400,8 +403,12 @@ struct ModelRrl : Model {
                   tex ? ", history in textures (hardware sampler)" : t ? ", history in buffers (textures need the fast filter, views and an RX 9000 on D3D12: " : env0 ? ", history in buffers (OSR_RRL_TEX=0)" : ", history in buffers (turned off by the host)",
                   !tex && t ? why : "", !tex && t ? ")" : "");
         }
-        for (const char* n : {"mve", "hid0", "hid1", "ajab", "mvec"}) c.mk(n, R * 4);
-        for (const char* n : {"hidp", "aniso"}) c.mk(n, R * 8);
+        h12 = tex && fx == "xf" && (c.flags & OSR_CREATE_HDR) && (P == 2 ? hm && nocl : nocl32) && !getenv("OSR_RRL_NO_HEAD12") && !getenv("OSR_RRL_HM_SFX");
+        if (h12) c.log("head surfaces as 12-byte records");
+        for (const char* n : {"mve", "hid0", "hid1"}) c.mk(n, R * 4);
+        for (const char* n : {"ajab", "mvec"}) c.mk(n, h12 ? 256 : R * 4);   // h12: unused
+        c.mk("aniso", R * (h12 ? 12 : 8));
+        if (P == 2) c.mk("hidp", R * 8);   // the head of L does not read it: rrl_feat gets address 0 and leaves it out
         if (!alias_acts) c.mk("ohr", sz_ohr);
         if (tex) {   // no address: the kernels reach them through views (frame block 0)
             c.b["ih0"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT), c.b["ih1"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -428,12 +435,12 @@ struct ModelRrl : Model {
         if (feat8) c.log("features as E4M3 codes (24 bytes per point)");
         k64(c, "rrl_down" + ldr + featx);
         k64(c, "rrl_feat" + ldr + blf + featx + (tex ? "_tbv" : ""));
-        k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (tex ? "_tbv" : ""));
+        k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (h12 ? "p" : "") + (tex ? "_tbv" : ""));
         if (c.views_ok) {
             k64(c, "rrl_feat" + ldr + blf + featx + (tex ? "_tv" : "_v"));
-            k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (tex ? "_tv" : "_v"));
+            k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (h12 ? "p" : "") + (tex ? "_tv" : "_v"));
             for (const char* s : {"_v", "_i_v", "_io_v"}) k64(c, "rrl_down" + ldr + featx + s);
-            if (!c.gpu->vk())
+            if (c.packs())
                 for (const char* s : {"_op_v", "_iop_v"}) k64(c, "rrl_down" + ldr + featx + s);
             if (ldr.empty()) c.K("rrl_expo_v");
         }
@@ -441,7 +448,7 @@ struct ModelRrl : Model {
         if (P == 1)
             for (const char* n : {"rrl_blk32_1", "rrl_blk32_2h", "rrl_fc1_32_64"}) {
                 if (c.rdna2 && !strcmp(n, "rrl_fc1_32_64")) continue;   // unused with the merges in the blocks; not in the RX 6000 set
-                c.K(kname(n) + (feat8 && !strcmp(n, "rrl_blk32_1") ? "e8" : ""));
+                c.K(kname(n) + (feat8 && !strcmp(n, "rrl_blk32_1") ? "e8" : h12 && !strcmp(n, "rrl_blk32_2h") ? "p" : ""));
             }
         else if (!(c.rdna2 && hm))   // the M head in the dec1 block: no fc2 / head kernels in the RX 6000 set
             for (const char* n : {"rrl_fc2_0_64", fp8 ? (tlay && fxs("rrl_head1u") == "xf" ? "rrl_head1ux" : "rrl_head1u") : "rrl_head1"}) c.K(kname(n));
@@ -454,7 +461,7 @@ struct ModelRrl : Model {
         a_mvd_[0] = c.B("mvd0").addr, a_mvd_[1] = c.B("mvd1").addr;
         a_mve_ = c.B("mve").addr, a_mvn_ = c.B("mvn").addr, a_dsh_ = c.B("dsh").addr;
         a_hid_[0] = c.B("hid0").addr, a_hid_[1] = c.B("hid1").addr;
-        a_feat_ = c.B("feat").addr, a_hidp_ = c.B("hidp").addr;
+        a_feat_ = c.B("feat").addr, a_hidp_ = P == 2 ? c.B("hidp").addr : 0;
         a_u0_ = (P == 1 || fp8) ? 0 : c.B("u0").addr;
         a_aniso_ = c.B("aniso").addr, a_ajab_ = c.B("ajab").addr, a_mvec_ = c.B("mvec").addr;
         a_ih_[0] = c.B("ih0").addr, a_ih_[1] = c.B("ih1").addr;
@@ -470,7 +477,7 @@ struct ModelRrl : Model {
             if (c.views_ok) k_feat_[1] = &k64(c, fn + (tex ? "_tv" : "_v"));
         }
         if (!skip("rrl_post")) {
-            const std::string pn = (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx;
+            const std::string pn = (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (h12 ? "p" : "");
             k_post_[0] = &k64(c, pn + (tex ? "_tbv" : ""));
             if (c.views_ok) k_post_[1] = &k64(c, pn + (tex ? "_tv" : "_v"));
         }
@@ -481,7 +488,7 @@ struct ModelRrl : Model {
                 k_down_[1] = &k64(c, dn + "_v");
                 k_down_[2] = &k64(c, dn + "_i_v");
                 k_down_[3] = &k64(c, dn + "_io_v");
-                if (!c.gpu->vk()) {
+                if (c.packs()) {
                     k_down_[4] = &k64(c, dn + "_op_v");
                     k_down_[5] = &k64(c, dn + "_iop_v");
                 }
@@ -639,7 +646,7 @@ struct ModelRrl : Model {
         return fp8 && twin ? s + (tlay && s.rfind("rrl_blk", 0) == 0 ? "f8t" + fxs(s + "f8t") : "f8") : s;
     }
     std::string hmk() const {   // the M dec1 block with the head (OSR_RRL_HM_SFX: development A/B suffix, "_x" = rrl_head1ux bits)
-        return kname("rrl_blk64_2") + "h" + hm_sfx;
+        return kname("rrl_blk64_2") + (h12 ? "hp" : "h") + hm_sfx;
     }
     uint32_t rw_ = 0, rh_ = 0;   // this frame's render size
     uint32_t need(uint32_t n, bool x) const {   // pixels of a level n wide / high (n = the 32-aligned size >> k) that cover the render
@@ -656,6 +663,7 @@ struct ModelRrl : Model {
         std::string kn = hd ? hmk() : mst ? std::string(kern) + (P == 1 && strstr(kern, "blk64") ? "m32" : "m") + (h8 ? "h8t" : "f8t") + fxs(std::string(kern) + "mf8t") + (feat8 && !strcmp(mst, "enc0") && P == 2 ? "e8" : "") : kname(kern);
         const bool k80 = mst && P == 2 && !strcmp(mst, "enc0") && kn.find("txf") != std::string::npos && !no_k80;
         if (feat8 && P == 1 && st == "enc0") kn += "e8";
+        if (h12 && P == 1 && st == "dec0") kn += "p";
         if (!c32_sfx.empty() && kn.find("rrl_blk32") == 0 && kn.find("txf") != std::string::npos) kn += c32_sfx;
         const bool x32 = strstr(kern, "blk32") && kn.find("txf") != std::string::npos;
         b.k = &c.K(kn);

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace osr {
 namespace {
@@ -81,6 +82,7 @@ struct ModelK : Model {
     std::vector<Disp> net[8];   // the block dispatches of each window-shift phase (frame & 7), recorded once in create
 
     const Kernel* k_expo_ = nullptr;
+    const Kernel* k_expo_v_ = nullptr;
     const Kernel* k_in_[2]{};
     const Kernel* k_out_[2]{};
     const Kernel* k_out_p_ = nullptr;
@@ -89,6 +91,7 @@ struct ModelK : Model {
     bool ldr = false;    // colour already tone mapped (IsHDR off): hl_*_ldr kernels
     bool ae = false;     // auto exposure (HDR only, as the DLL)
     uint64_t ae_calls = 0;
+    bool no_expo = false;   // the last frame had no exposure (its slots all 0)
     uint32_t aw = 0, ah = 0;   // auto exposure luma grid
 
     uint32_t preset() const override { return OSR_PRESET_K; }
@@ -96,8 +99,9 @@ struct ModelK : Model {
         (void)flags;   // HDR and LDR colour, motion vectors at render or output resolution, both depth conventions
     }
     bool needs_depth(uint32_t flags) const override { return (flags & OSR_CREATE_MV_LOW_RES) != 0; }
-    // the auto exposure reads the ingested colour: copies then
-    bool views(uint32_t flags) const override { return !((flags & OSR_CREATE_HDR) && (flags & OSR_CREATE_AUTO_EXPOSURE)); }
+    bool views(uint32_t) const override { return true; }
+    bool views_expo(uint32_t) const override { return !ldr && !ae; }
+    bool needs_exposure(const OsrContext& c, const OsrFrame& fr) const override { return !ldr && !ae && fr.exposure.resource && !c.direct_expo; }
     void destroy(OsrContext& c) override {
         for (Buffer* x : {&chroma[0], &chroma[1], &luma[0], &luma[1]})
             if (x->res) c.gpu->destroy(*x);
@@ -297,17 +301,24 @@ struct ModelK : Model {
         k_in_[0] = &k64(c, hl_in(false));
         k_out_[0] = &k64(c, hl_out(false));
         k_expo_ = &c.K("k_expo");
+        // auto exposure: not the ACO record, whose output differs from the driver's in a few values with it
+        if (c.views_ok && ae) c.k[hl_in(true)] = c.gpu->load(osr::u8::text(c.spv / (hl_in(true) + ".spv")), 32, false);
         if (c.views_ok) {
             k_in_[1] = &k64(c, hl_in(true));
             k_out_[1] = &k64(c, hl_out(true));
+            k_expo_v_ = &c.K("k_expo_v");
         }
-        if (c.views_ok && !c.gpu->vk() && !c.rdna2) k_out_p_ = &k64(c, hl_out_p());   // opensr-gfx103 has no *_p_v
+        if (c.views_ok && c.packs()) k_out_p_ = &k64(c, hl_out_p());   // opensr-gfx103 has no *_p_v
     }
 
+    // The input / output kernels as wave64 on RX 9000 under D3D12: the same bits, less time (their subgroup shuffles stay
+    // inside 32 lanes). OSR_K_WAVE32=1 keeps wave32; RX 7000, RX 6000 and Vulkan were not measured and keep it too.
+    // hl_input_v keeps its ACO record (aco.txt), whose bits are not the driver's when the exposure changes (80 to 98 dB).
+    // OSR_K_IN64=1: wave64 there too
     const Kernel& k64(OsrContext& c, const std::string& n) {
         if (auto it = c.k.find(n); it != c.k.end()) return it->second;
-        if (!wave32) return (c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64));
-        return c.K(n);
+        if (wave32 || (n == "hl_input_v" && !getenv("OSR_K_IN64"))) return c.K(n);
+        return (c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64));
     }
 
     // the blob with the f16 weight matrices of the pwin_reg.comp layers tile-major: tile (r0, k0) of a [rows][K] matrix is
@@ -377,28 +388,33 @@ struct ModelK : Model {
     std::string hl_out_p() const { return std::string("hl_output") + (mvhi ? "_mvhi" : "") + (ldr ? "_ldr" : "") + (tex ? "_p_tv" : "_p_v"); }
 
     // exposure slots as the DLL's host wires them (gpu/shaders/k_expo.comp): HDR: the game texture or the auto
-    // exposure (every 2nd call, as ProcessAutoExposure); LDR: none
-    void exposure(OsrContext& c, const OsrFrame& fr, bool reset) {
+    // exposure (every 2nd call, as ProcessAutoExposure); LDR: none. Returns their address; none in this frame nor in the
+    // last: `zeros`, no dispatch
+    uint64_t exposure(OsrContext& c, const OsrFrame& fr, bool reset, uint64_t zeros) {
         const float pre = fr.pre_exposure != 0 ? fr.pre_exposure : 1.0f;
-        auto pc = [&](int mode, int src) {
+        auto pc = [&](int mode, int src, int rs, const OsrTexture& t) {
             PC p;
             p.a(c.B("color")).a(ae ? c.B("ae_part").addr : 0).a(c.B("expo"));
             p.i(int(fr.render_width)).i(int(fr.render_width)).i(int(fr.render_height)).i(int(aw)).i(int(ah));
-            p.i(int(gdiv(aw, 16) * gdiv(ah, 16))).i(mode).i(src).i(reset ? 1 : 0).i(0);
-            p.f(1.0f / pre).f(0.18f / (1.0f - 0.18f)).f(1.0f / float(aw * ah)).f(0);
+            p.i(int(gdiv(aw, 16) * gdiv(ah, 16))).i(mode).i(src).i(rs).i(0);
+            p.f(1.0f / pre).f(0.18f / (1.0f - 0.18f)).f(1.0f / float(aw * ah)).f(0).i(int(t.x)).i(int(t.y));
             return p;
         };
-        int src = 0;
         if (ae) {
-            src = 2;
-            if (ae_calls++ % 2 == 0) {
-                const PC p0 = pc(0, 2), p1 = pc(1, 2);
-                c.gpu->dispatch(*k_expo_, p0.b, p0.n, gdiv(aw, 16), gdiv(ah, 16), 1);
-                c.gpu->dispatch(*k_expo_, p1.b, p1.n, 1, 1, 1);
-            }
-        } else if (!ldr && fr.exposure.resource) src = 1;
-        const PC p2 = pc(2, src);
-        c.gpu->dispatch(*k_expo_, p2.b, p2.n, 1, 1, 1);
+            if (ae_calls++ % 2) return c.B("expo").addr + 32;   // the slots of the frame in between
+            const Kernel* k0 = c.direct_in && k_expo_v_ ? k_expo_v_ : k_expo_;
+            const PC p0 = pc(0, 2, 0, fr.color), p1 = pc(1, 2, reset ? 1 : 0, fr.color);
+            c.gpu->dispatch(*k0, p0.b, p0.n, gdiv(aw, 16), gdiv(ah, 16), 1);
+            c.gpu->dispatch(*k_expo_, p1.b, p1.n, 1, 1, 1);
+            return c.B("expo").addr;
+        }
+        const int src = !ldr && fr.exposure.resource ? 1 : 0;
+        const bool prev0 = std::exchange(no_expo, !src);
+        if (!src && (prev0 || reset)) return zeros;
+        const Kernel* k2 = c.direct_expo && k_expo_v_ ? k_expo_v_ : k_expo_;
+        const PC p2 = pc(2, src, reset ? 1 : prev0 ? 2 : 0, fr.exposure);
+        c.gpu->dispatch(*k2, p2.b, p2.n, 1, 1, 1);
+        return c.B("expo").addr;
     }
 
     // the per-frame push constants of the network only change with frame & 7 (window shifts): built once in create,
@@ -516,6 +532,7 @@ struct ModelK : Model {
         const float jx = std::isfinite(fr.jitter_x) ? fr.jitter_x : 0.0f, jy = std::isfinite(fr.jitter_y) ? fr.jitter_y : 0.0f;
         uint8_t* pin = c.slot_ptr(slot);
         memset(pin, 0, 1024);
+        const uint64_t expo = exposure(c, fr, reset, c.slot_addr(slot) + 960);
         {
             Blk p{pin};
             const double x6 = 0.5 / (ow * 0.5), x7 = 0.5 / (oh * 0.5);
@@ -535,7 +552,7 @@ struct ModelK : Model {
             p.i(80, {0, 0, rx, ry, 0, 0, rx, ry, 0, 0, rx, ry});
             p.i(128, {int(nw), int(rw), int(ow16), int(oh16), int(nh), dinv, int(ow)});
             if (mvhi) p.i(112, {0, 0, int(ow) - 1, int(oh) - 1});   // motion rect and pitch at output size
-            p.a(160, c.B("color").addr), p.a(168, c.B("depth").addr), p.a(176, c.B("mv").addr), p.a(184, c.B("expo").addr);
+            p.a(160, c.B("color").addr), p.a(168, c.B("depth").addr), p.a(176, c.B("mv").addr), p.a(184, expo);
             p.a(192, chroma[cur].addr), p.a(200, c.B("hidden").addr), p.a(208, c.B("x16").addr);
             if (c.direct_in)   // views: the rects index the game's textures from their subrect origin
                 p.i(216, {int(fr.color.x), int(fr.color.y), int(fr.depth.x), int(fr.depth.y), int(fr.motion.x), int(fr.motion.y)});
@@ -566,7 +583,7 @@ struct ModelK : Model {
             float hc[8] = {half_val(0.04), half_val(1.0 / (1.0 - 0.04)), half_val(8.000800132751465), half_val(-8.0 / (sx * 0.5)),
                            half_val(-8.0 / (sy * 0.5)), 0, 0, 0};
             memcpy(pin + 512 + 192, hc, sizeof hc);
-            p.a(224, c.B("color").addr), p.a(232, c.B("depth").addr), p.a(240, c.B("mv").addr), p.a(248, c.B("expo").addr);
+            p.a(224, c.B("color").addr), p.a(232, c.B("depth").addr), p.a(240, c.B("mv").addr), p.a(248, expo);
             p.a(256, chroma[cur].addr), p.a(264, luma[cur].addr), p.a(272, c.B("pdl").addr);
             p.a(280, lut.addr + uint64_t(lrow) * 2048 * 16);
             p.a(288, chroma[1 - cur].addr), p.a(296, luma[1 - cur].addr), p.a(304, c.B("hidden").addr), p.a(312, c.B(pk && !c.direct_out ? "raw_out" : "out").addr);
@@ -584,7 +601,6 @@ struct ModelK : Model {
             c.gpu->move(chroma[1 - cur], tst_c[1 - cur], U);
             c.gpu->move(luma[1 - cur], tst_l[1 - cur], U);
         }
-        exposure(c, fr, reset);
         const PC pc_in = PC().a(c.slot_addr(slot));
         c.gpu->dispatch(*k_in_[c.direct_in ? 1 : 0], pc_in.b, pc_in.n, gdiv(4 * nw, 16), gdiv(2 * nh, 32), 1);
         c.gpu->stamp();

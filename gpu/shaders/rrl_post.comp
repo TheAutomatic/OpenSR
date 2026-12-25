@@ -143,6 +143,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlPostX { v
 #endif
 RrlFrame F;
 ivec2 R, I;
+#ifdef HEAD12
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer RHU3 { uvec3 v[]; };
+#endif
 
 // buffer access as a uniform 64-bit base + a zero-extended 32-bit byte offset: the compiler emits the global_load /
 // store saddr form instead of 64-bit address arithmetic per access (indices here are < 2^29)
@@ -533,10 +536,17 @@ void main() {
             lc[ch] = isnan(v) ? 0.0 : enc(v);
 #endif
         }
+#ifdef HEAD12   // the 12-byte record of the head (rrl_head_m.glsl rec12)
+        const uvec3 q3 = RHU3(F.aniso + uint64_t(uint(pi) * 12u)).v[0];
+        const vec4 an = vec4(unpackFloat2x16(q3.x), unpackFloat2x16(q3.y & 0xFFFFu));
+        f16vec3 mv = f16vec3(vec3(float((q3.y >> 16) & 255u), float(q3.y >> 24), float(q3.z & 255u)) / 255.0);
+        f16vec3 aj = f16vec3(vec3(float((q3.z >> 8) & 255u), float((q3.z >> 16) & 255u), float(q3.z >> 24)) / 255.0);
+#else
         uint mw = ld_u(F.mvec, pi), aw = ld_u(F.ajab, pi);
         vec4 an = vec4(ld_h4(F.aniso, pi));
         f16vec3 mv = f16vec3(vec3(float(mw & 255u), float((mw >> 8) & 255u), float((mw >> 16) & 255u)) / 255.0);
         f16vec3 aj = f16vec3(vec3(float(aw & 255u), float((aw >> 8) & 255u), float((aw >> 16) & 255u)) / 255.0);
+#endif
         float pa = mu(an.x, AN_XY), pb = mu(an.y, AN_XY), pc = mu(an.z, AN_Z);
         s_col_mx[ti] = f16vec4(f16vec3(lc), mv.x);
         s_my_aj[ti] = f16vec4(mv.y, mv.z, aj.x, aj.y);

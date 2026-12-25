@@ -8,7 +8,12 @@
 //   [--d32] (depth D32_SFLOAT, read in DEPTH_STENCIL_READ_ONLY_OPTIMAL) [--general] (inputs in GENERAL)
 //   [--loop N] (N more frames of the last inputs, then the runtime's GPU time) [--cycles N] (N times a new context
 //   made before the old one goes and 2 frames on it; private bytes, handles and device-local memory after each)
+//   [--ofmt F] (output image 1 RGBA8, 2 BGRA8, 3 RGB10A2, 10 R11G11B10F, 11 RGBA32F; frames written as f%04d.raw)
+//   [--nousage] (the images' usage not told: copies) [--ae] (AutoExposure, no exposure image)
 //   [--unprepared] (the device made without the runtime's additions: Create must refuse and leave the device alive)
+//   [--fc F] [--fd F] [--fm F] [--fe F] [--fref] [--mvn S] [--fo F] [--ldr]: as osr_rt_validate, F a VkFormat
+//   osr_rt_validate_vk --fmtout <dir of --fo F> <dir without it> <ow> <oh> <frames> <F>: as osr_rt_validate
+//   [--fmthw] (after the frames: every format of formats.hpp blitted to RGBA32F by the GPU against the CPU's reading)
 //   [--chain split] (the game's features in the extensions' structures instead of Vulkan12/13Features)
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +21,7 @@
 #include <psapi.h>
 #include <vulkan/vulkan.h>
 
+#include "formats.hpp"
 #include "opensr_api.h"
 
 #include <atomic>
@@ -88,14 +94,14 @@ struct Image {
     bool depth = false;
 };
 
-Image make_image(Game& g, uint32_t w, uint32_t h, VkFormat f, bool depth) {
+Image make_image(Game& g, uint32_t w, uint32_t h, VkFormat f, bool depth, VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT) {
     Image i;
     i.fmt = f, i.w = w, i.h = h, i.depth = depth;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D, ci.format = f, ci.extent = {w, h, 1}, ci.mipLevels = 1, ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
+               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : usage);
     vk(vkCreateImage(g.dev, &ci, nullptr, &i.img), "vkCreateImage");
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(g.dev, i.img, &req);
@@ -144,9 +150,46 @@ HostBuf host_buf(Game& g, uint64_t size) {
     return b;
 }
 
+// 256 x 256 texels of every bit pattern (random ones past 16 bits) blitted to RGBA32F, as osr_rt_validate --fmthw
+int hw_check(Game& g) {
+    constexpr uint32_t W = 256, N = W * W;
+    HostBuf up = host_buf(g, N * 16), rb = host_buf(g, N * 16);
+    Image to = make_image(g, W, W, VK_FORMAT_R32G32B32A32_SFLOAT, false);
+    int bad = 0;
+    for (const auto& x : fmtv::kFormats) {
+        if (!x.vk) continue;
+        VkFormatProperties p{};
+        vkGetPhysicalDeviceFormatProperties(g.phys, VkFormat(x.vk), &p);
+        const auto has = [&](VkFormatFeatureFlags f) { return (p.optimalTilingFeatures & f) == f; };
+        const fmtv::Codec c(x.layout);
+        printf("VkFormat %10d %-16s sampled %d storage %d colour target %d copies %d: ", x.vk, x.layout, has(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT),
+               has(VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT), has(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT), has(VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT));
+        if (!has(VK_FORMAT_FEATURE_BLIT_SRC_BIT) || x.vk >= 124 && x.vk <= 130) {
+            printf("no blit\n");
+            continue;
+        }
+        for (uint32_t i = 0, s = 1; i < N * uint32_t(c.bytes); ++i) s = s * 1664525u + 1013904223u, up.map[i] = c.bytes > 2 ? uint8_t(s >> 24) : uint8_t(i / c.bytes >> (8 * (i % c.bytes)));
+        Image im = make_image(g, W, W, VkFormat(x.vk), false, 0);
+        g.begin();
+        move(g, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {W, W, 1};
+        vkCmdCopyBufferToImage(g.cb, up.buf, im.img, im.layout, 1, &r);
+        move(g, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), move(g, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit b{r.imageSubresource, {{0, 0, 0}, {W, W, 1}}, r.imageSubresource, {{0, 0, 0}, {W, W, 1}}};
+        vkCmdBlitImage(g.cb, im.img, im.layout, to.img, to.layout, 1, &b, VK_FILTER_NEAREST);
+        move(g, to, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(g.cb, to.img, to.layout, rb.buf, 1, &r);
+        g.submit();
+        bad += fmtv::read_check(c, std::vector<uint8_t>(up.map, up.map + size_t(N) * c.bytes), reinterpret_cast<const float*>(rb.map));
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 8 && !strcmp(argv[1], "--fmtout")) return fmtv::out_check(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), fmtv::by_vk(atoi(argv[7])));
     if (argc < 10) {
         fprintf(stderr, "usage: osr_rt_validate_vk <kit dir> <rw> <rh> <ow> <oh> <frames> <jitter file> <nvngx_dlss.dll> <out dir> [options]\n");
         return 2;
@@ -156,8 +199,11 @@ int main(int argc, char** argv) {
         const uint32_t rw = atoi(argv[2]), rh = atoi(argv[3]), ow = atoi(argv[4]), oh = atoi(argv[5]);
         const int nf = atoi(argv[6]);
         uint32_t preset = OSR_PRESET_K;
-        bool d32 = false, general = false, split = false, unprepared = false;
-        int loop = 0, cycles = 0;
+        bool d32 = false, general = false, split = false, unprepared = false, nousage = false, ae = false;
+        int ofmt = 0;
+        int loop = 0, cycles = 0, fc = 0, fd = 0, fm = 0, fe = 0, fo = 0;
+        bool fref = false, ldr = false, fmthw = false;
+        float mvn = 0;
         const char* load_spv = nullptr;
         int load_lds = 0, load_iters = 0, load_groups = 0;
         for (int i = 10; i < argc; ++i) {
@@ -168,6 +214,18 @@ int main(int argc, char** argv) {
             if (!strcmp(argv[i], "--preset") && i + 1 < argc) ++i, preset = argv[i][0] == 'L' ? OSR_PRESET_L : argv[i][0] == 'M' ? OSR_PRESET_M : OSR_PRESET_K;
             else if (!strcmp(argv[i], "--d32")) d32 = true;
             else if (!strcmp(argv[i], "--general")) general = true;
+            else if (!strcmp(argv[i], "--nousage")) nousage = true;
+            else if (!strcmp(argv[i], "--ae")) ae = true;
+            else if (!strcmp(argv[i], "--ofmt") && i + 1 < argc) ofmt = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--fc") && i + 1 < argc) fc = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--fd") && i + 1 < argc) fd = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--fm") && i + 1 < argc) fm = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--fe") && i + 1 < argc) fe = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--fo") && i + 1 < argc) fo = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--mvn") && i + 1 < argc) mvn = float(atof(argv[++i]));
+            else if (!strcmp(argv[i], "--fref")) fref = true;
+            else if (!strcmp(argv[i], "--ldr")) ldr = true;
+            else if (!strcmp(argv[i], "--fmthw")) fmthw = true;
             else if (!strcmp(argv[i], "--unprepared")) unprepared = true;
             else if (!strcmp(argv[i], "--loop") && i + 1 < argc) loop = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--cycles") && i + 1 < argc) cycles = atoi(argv[++i]);
@@ -295,7 +353,7 @@ int main(int argc, char** argv) {
         OsrCreateInfo ci{};
         ci.size = sizeof ci;
         ci.preset = preset;
-        ci.flags = OSR_CREATE_HDR | OSR_CREATE_MV_LOW_RES | OSR_CREATE_DEPTH_INVERTED;
+        ci.flags = (ldr ? 0 : OSR_CREATE_HDR) | OSR_CREATE_MV_LOW_RES | OSR_CREATE_DEPTH_INVERTED | (ae ? OSR_CREATE_AUTO_EXPOSURE : 0);
         ci.backend = OSR_BACKEND_VULKAN_HOST;
         ci.vk_device = &vd;
         ci.max_render_width = rw, ci.max_render_height = rh, ci.output_width = ow, ci.output_height = oh;
@@ -320,15 +378,23 @@ int main(int argc, char** argv) {
         }
         create();
 
-        Image color = make_image(g, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, false);
-        Image depth = d32 ? make_image(g, rw, rh, VK_FORMAT_D32_SFLOAT, true) : make_image(g, rw, rh, VK_FORMAT_R32_SFLOAT, false);
-        Image mv = make_image(g, rw, rh, VK_FORMAT_R16G16_SFLOAT, false);
-        Image expo = make_image(g, 1, 1, VK_FORMAT_R32_SFLOAT, false);
-        Image outi = make_image(g, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, false);
+        auto stored = [&](std::vector<uint8_t> d, const char* base, int f) { return f ? fmtv::convert(d, fmtv::Codec(base), fmtv::by_vk(f), fref) : d; };
+        const int ic = fref ? 0 : fc, id = fref ? 0 : fd, im = fref ? 0 : fm, ie = fref ? 0 : fe;
+        const bool fds = id == 124 || id == 126 || id == 129;
+        d32 |= fds;
+        const VkImageUsageFlags S = VK_IMAGE_USAGE_STORAGE_BIT;
+        Image color = make_image(g, rw, rh, ic ? VkFormat(ic) : VK_FORMAT_R16G16B16A16_SFLOAT, false, ic ? 0 : S);
+        Image depth = id ? make_image(g, rw, rh, VkFormat(id), fds, 0) : d32 ? make_image(g, rw, rh, VK_FORMAT_D32_SFLOAT, true) : make_image(g, rw, rh, VK_FORMAT_R32_SFLOAT, false);
+        Image mv = make_image(g, rw, rh, im ? VkFormat(im) : fm ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R16G16_SFLOAT, false, im ? 0 : S);
+        Image expo = make_image(g, 1, 1, ie ? VkFormat(ie) : VK_FORMAT_R32_SFLOAT, false, ie ? 0 : S);
+        const VkFormat ofm = fo ? VkFormat(fo) : ofmt == 1 ? VK_FORMAT_R8G8B8A8_UNORM : ofmt == 2 ? VK_FORMAT_B8G8R8A8_UNORM : ofmt == 3 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                             : ofmt == 10 ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : ofmt == 11 ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+        const uint64_t obytes = uint64_t(ow) * oh * (fo ? uint64_t(fmtv::by_vk(fo).bytes) : ofmt == 11 ? 16 : ofmt ? 4 : 8);
+        Image outi = make_image(g, ow, oh, ofm, false, fo ? 0 : S);
         const VkImageLayout L_IN = general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         const VkImageLayout L_DEPTH = general ? VK_IMAGE_LAYOUT_GENERAL : d32 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : L_IN;
-        const uint64_t up_size = uint64_t(rw) * rh * (8 + 4 + 4) + 256;
-        HostBuf up = host_buf(g, up_size), rb = host_buf(g, uint64_t(ow) * oh * 8);
+        const uint64_t up_size = uint64_t(rw) * rh * 48 + 256;
+        HostBuf up = host_buf(g, up_size), rb = host_buf(g, obytes);
         g.begin();
         move(g, outi, VK_IMAGE_LAYOUT_GENERAL);
         g.submit();
@@ -343,7 +409,10 @@ int main(int argc, char** argv) {
             vkCmdCopyBufferToImage(g.cb, up.buf, i.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
             move(g, i, to);
         };
-        auto vimg = [](const Image& i) { return OsrVkImage{uint64_t(i.img), uint64_t(i.view), uint32_t(i.fmt), i.w, i.h, 0, 0, 0}; };
+        auto vimg = [&](const Image& i) {
+            const uint32_t use = nousage ? 0 : VK_IMAGE_USAGE_SAMPLED_BIT | (i.depth ? 0 : VK_IMAGE_USAGE_STORAGE_BIT);
+            return OsrVkImage{uint64_t(i.img), uint64_t(i.view), uint32_t(i.fmt), i.w, i.h, use, 0, 0};
+        };
         const OsrVkImage vc = vimg(color), vdp = vimg(depth), vm = vimg(mv), ve = vimg(expo), vo = vimg(outi);
         auto frame = [&](int f, bool load, bool dump) {
             g.begin();
@@ -351,20 +420,28 @@ int main(int argc, char** argv) {
             if (load) {
                 char nm[32];
                 snprintf(nm, sizeof nm, "%04d.raw", f);
-                upload(color, read_file(kit + "/color/" + nm), 0, L_IN);
-                upload(depth, read_file(kit + "/depth/" + nm), uint64_t(rw) * rh * 8, L_DEPTH);
-                upload(mv, read_file(kit + "/motion_vectors/" + nm), uint64_t(rw) * rh * 12, L_IN);
-                upload(expo, read_file(kit + "/exposure/" + nm), uint64_t(rw) * rh * 16, L_IN);
+                const uint64_t at = uint64_t(rw) * rh * 12;   // a whole number of texels of every size
+                std::vector<uint8_t> col = read_file(kit + "/color/" + nm), mvd = read_file(kit + "/motion_vectors/" + nm);
+                auto each = [](std::vector<uint8_t>& d, size_t i, auto f) { uint16_t v; memcpy(&v, &d[i], 2), v = fmtv::to_half(f(fmtv::from_half(v))), memcpy(&d[i], &v, 2); };
+                if (ldr)   // c / (1 + c)
+                    for (size_t i = 0; i < col.size(); i += 2) if (i % 8 != 6) each(col, i, [](double v) { return v > 0 ? v / (1.0 + v) : 0.0; });
+                if (mvn != 0)
+                    for (size_t i = 0; i < mvd.size(); i += 2) each(mvd, i, [&](double v) { return v / mvn; });
+                upload(color, stored(col, "r16g16b16a16f", fc), 0, L_IN);
+                upload(depth, stored(read_file(kit + "/depth/" + nm), "r32f", fd), at, L_DEPTH);
+                upload(mv, fm ? stored(fmtv::convert(mvd, fmtv::Codec("r16g16f"), fmtv::Codec("r32g32f"), false), "r32g32f", fm) : mvd, at * 2, L_IN);
+                upload(expo, stored(read_file(kit + "/exposure/" + nm), "r32f", fe), at * 3, L_IN);
             }
             OsrFrame fr{};
             fr.size = sizeof fr;
             fr.flags = f == 0 && load ? OSR_FRAME_RESET : 0;
             fr.render_width = rw, fr.render_height = rh;
             fr.jitter_x = jit[2 * f], fr.jitter_y = jit[2 * f + 1];
+            fr.mv_scale_x = fr.mv_scale_y = mvn;
             fr.color = {const_cast<OsrVkImage*>(&vc), uint32_t(L_IN)};
             fr.depth = {const_cast<OsrVkImage*>(&vdp), uint32_t(L_DEPTH)};
             fr.motion = {const_cast<OsrVkImage*>(&vm), uint32_t(L_IN)};
-            fr.exposure = {const_cast<OsrVkImage*>(&ve), uint32_t(L_IN)};
+            if (!ae) fr.exposure = {const_cast<OsrVkImage*>(&ve), uint32_t(L_IN)};
             fr.output = {const_cast<OsrVkImage*>(&vo), uint32_t(VK_IMAGE_LAYOUT_GENERAL)};
             if (api.v1.Evaluate(ctx, &fr, g.cb) != OSR_OK) throw std::runtime_error("Evaluate: " + error());
             if (dump) {
@@ -378,12 +455,13 @@ int main(int argc, char** argv) {
             g.submit();
             if (dump) {
                 char nm[64];
-                snprintf(nm, sizeof nm, "/f%04d.rgba16f", f);
+                snprintf(nm, sizeof nm, ofmt || fo ? "/f%04d.raw" : "/f%04d.rgba16f", f);
                 std::ofstream o(outdir + nm, std::ios::binary);
-                o.write(reinterpret_cast<const char*>(rb.map), std::streamsize(uint64_t(ow) * oh * 8));
+                o.write(reinterpret_cast<const char*>(rb.map), std::streamsize(obytes));
             }
         };
         for (int f = 0; f < nf; ++f) frame(f, true, true);
+        if (fmthw && hw_check(g)) throw std::runtime_error("a format is read otherwise by the GPU");
         if (hog_mb && hog_after) take_vram(hog_mb);
         for (int c = 0; c < cycles; ++c) {   // the queue is idle: the old context may go once the new one is made
             void* old = ctx;

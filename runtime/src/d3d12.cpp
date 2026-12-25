@@ -14,8 +14,10 @@
 #pragma comment(lib, "gdi32.lib")
 
 #include "aco_pal.hpp"
+#include "elf_trim.hpp"
 #include "embed.hpp"
 #include "gpu.hpp"
+#include "opensr_api.h"
 #include "path_u8.hpp"
 #include "split.hpp"
 
@@ -489,7 +491,7 @@ D3dGpu::~D3dGpu() {
         if (g.obj) g.obj->Release();
     grave_.clear();
     release(ext_fence_);
-    release(qrb_), release(qh_), release(fence_), release(own_), release(ca_), release(q_), release(rs_), release(heap_);
+    release(qrb_), release(qh_), release(fence_), release(own_), release(ca_), release(q_), release(rs_), release(heap_), release(vdev_);
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
     release(dev_);
 }
@@ -958,18 +960,29 @@ bool D3dGpu::init_views(std::string& why) {
     if (heap_) return true;
     if (dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) != 32) return why = "the descriptor size is not 32 bytes", false;
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots * kViews, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-    ID3D12DescriptorHeap* h = nullptr;
-    if (FAILED(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h)))) return why = "CreateDescriptorHeap failed", false;
-    const uint64_t cpu = h->GetCPUDescriptorHandleForHeapStart().ptr;
-    // under ReShade's add-on hooks the handles are its own, not the heap's memory and address
-    MEMORY_BASIC_INFORMATION mi{};
-    if (!VirtualQuery(reinterpret_cast<void*>(cpu), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
-        !(mi.Protect & (PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_NOCACHE))) {
+    // under ReShade's add-on hooks the handles of a heap are its own, not the heap's memory and address: the heap and its
+    // views are then made by the device under it (the one a memory heap answers with, as create_carrier_root_signature)
+    ID3D12Heap* mh = nullptr;
+    ID3D12Device* native = nullptr;
+    D3D12_HEAP_DESC md{D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    if (SUCCEEDED(dev_->CreateHeap(&md, IID_PPV_ARGS(&mh)))) mh->GetDevice(IID_PPV_ARGS(&native)), mh->Release();
+    why = "CreateDescriptorHeap failed";
+    for (ID3D12Device* d : {dev_, native}) {
+        ID3D12DescriptorHeap* h = nullptr;
+        if (!d || FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h)))) continue;
+        const uint64_t cpu = h->GetCPUDescriptorHandleForHeapStart().ptr;
+        MEMORY_BASIC_INFORMATION mi{};
+        if (VirtualQuery(reinterpret_cast<void*>(cpu), &mi, sizeof mi) && mi.State == MEM_COMMIT &&
+            (mi.Protect & (PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_NOCACHE))) {
+            heap_ = h, heap_cpu_ = cpu, heap_gpu_ = h->GetGPUDescriptorHandleForHeapStart().ptr;
+            vdev_ = d, d->AddRef(), why.clear();
+            break;
+        }
         h->Release();
-        return why = "the descriptor heap is not CPU memory (a layer wraps the device)", false;
+        why = "the descriptor heap is not CPU memory (a layer wraps the device)";
     }
-    heap_ = h, heap_cpu_ = cpu, heap_gpu_ = h->GetGPUDescriptorHandleForHeapStart().ptr;
-    return true;
+    if (native) native->Release();
+    return heap_ != nullptr;
 }
 
 void D3dGpu::srv(ID3D12Resource* r, uint32_t index, uint32_t fmt, uint32_t state) {
@@ -979,7 +992,7 @@ void D3dGpu::srv(ID3D12Resource* r, uint32_t index, uint32_t fmt, uint32_t state
     d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Texture2D.MipLevels = 1;
-    dev_->CreateShaderResourceView(r, &d, {size_t(heap_cpu_ + (uint64_t(slot_) * kViews + index) * 32)});
+    vdev_->CreateShaderResourceView(r, &d, {size_t(heap_cpu_ + (uint64_t(slot_) * kViews + index) * 32)});
 }
 
 void D3dGpu::uav(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
@@ -987,7 +1000,7 @@ void D3dGpu::uav(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.Format = DXGI_FORMAT(fmt);
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    dev_->CreateUnorderedAccessView(r, nullptr, &d, {size_t(heap_cpu_ + (uint64_t(slot_) * kViews + index) * 32)});
+    vdev_->CreateUnorderedAccessView(r, nullptr, &d, {size_t(heap_cpu_ + (uint64_t(slot_) * kViews + index) * 32)});
 }
 
 bool D3dGpu::wait_own() {
@@ -1114,6 +1127,7 @@ void D3dGpu::bind_host(void* cmd, uint32_t slot) {
 
 void D3dGpu::unbind() {
     if (host_ && vx_) vx_->end_host();
+    if (cl_ && !moves_.empty()) barrier();   // a frame that failed before the dispatch they were for
     if (prof_ && cl_) prof_stamp(3), cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, 4, qrb_, uint64_t(slot_) * kSlotQueries * 8);
     if (cl_ && nquery_ && !vx_) cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, nquery_, qrb_, uint64_t(slot_) * kSlotQueries * 8);
     cl_ = nullptr;
@@ -1149,9 +1163,7 @@ Buffer D3dGpu::create_tex(uint32_t w, uint32_t h, uint32_t fmt) {
 
 void D3dGpu::move(const Buffer& t, uint32_t& state, uint32_t want) {
     if (state == want) return;
-    if (dirty_) barrier();
-    const D3D12_RESOURCE_BARRIER b = transition(static_cast<ID3D12Resource*>(t.res), D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATES(want));
-    cl_->ResourceBarrier(1, &b);
+    moves_.push_back(transition(static_cast<ID3D12Resource*>(t.res), D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATES(want)));
     state = want;
 }
 
@@ -1228,28 +1240,33 @@ void D3dGpu::download(const Buffer& b, void* dst, uint64_t size, uint64_t off) {
     rb->Release();
 }
 
-void D3dGpu::copy_texture_to_buffer(ID3D12Resource* tex, uint32_t state, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w,
-                                    uint32_t h, uint32_t x0, uint32_t y0) {
-    auto* d = vx_ ? VkExec::d3d(dst) : static_cast<ID3D12Resource*>(dst.res);
-    if (!d) throw std::runtime_error("texture copy into a buffer the list cannot reach");
+void D3dGpu::copy_to_buffers(const std::vector<TexCopy>& cs) {
+    std::vector<D3D12_RESOURCE_BARRIER> bar;
+    for (const TexCopy& c : cs) {
+        auto* d = vx_ ? VkExec::d3d(*c.buf) : static_cast<ID3D12Resource*>(c.buf->res);
+        if (!d) throw std::runtime_error("texture copy into a buffer the list cannot reach");
+        bar.push_back(transition(d, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+        auto* t = static_cast<ID3D12Resource*>(c.tex->resource);
+        if (c.tex->state != D3D12_RESOURCE_STATE_COPY_SOURCE && std::none_of(bar.begin(), bar.end(), [&](auto& x) { return x.Transition.pResource == t; }))
+            bar.push_back(transition(t, D3D12_RESOURCE_STATES(c.tex->state), D3D12_RESOURCE_STATE_COPY_SOURCE));
+    }
+    if (bar.empty()) return;
     if (dirty_) barrier();
-    D3D12_RESOURCE_BARRIER bar[2] = {transition(d, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-                                     transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_SOURCE)};
-    const UINT nb = state == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
-    cl_->ResourceBarrier(nb, bar);
-    D3D12_RESOURCE_DESC rd = tex->GetDesc();
-    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-    dev_->GetCopyableFootprints(&rd, 0, 1, off, &fp, nullptr, nullptr, nullptr);
-    fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
-    D3D12_TEXTURE_COPY_LOCATION to{d, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-    to.PlacedFootprint = fp;
-    D3D12_TEXTURE_COPY_LOCATION from{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    from.SubresourceIndex = 0;
-    D3D12_BOX box{x0, y0, 0, x0 + w, y0 + h, 1};
-    cl_->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    cl_->ResourceBarrier(UINT(bar.size()), bar.data());
+    for (const TexCopy& c : cs) {
+        auto* t = static_cast<ID3D12Resource*>(c.tex->resource);
+        D3D12_RESOURCE_DESC rd = t->GetDesc();
+        rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
+        D3D12_TEXTURE_COPY_LOCATION to{vx_ ? VkExec::d3d(*c.buf) : static_cast<ID3D12Resource*>(c.buf->res), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dev_->GetCopyableFootprints(&rd, 0, 1, 0, &to.PlacedFootprint, nullptr, nullptr, nullptr);
+        auto& fp = to.PlacedFootprint.Footprint;
+        fp.Width = c.w, fp.Height = c.h, fp.RowPitch = c.pitch;
+        const D3D12_TEXTURE_COPY_LOCATION from{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX box{c.tex->x, c.tex->y, 0, c.tex->x + c.w, c.tex->y + c.h, 1};
+        cl_->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    }
     for (auto& x : bar) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
-    cl_->ResourceBarrier(nb, bar);
+    cl_->ResourceBarrier(UINT(bar.size()), bar.data());
 }
 
 void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, ID3D12Resource* tex, uint32_t state, uint32_t w, uint32_t h,
@@ -1308,7 +1325,7 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgro
 std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* rs) {
     if (cl_) return "first kernel loaded while recording";
     Kernel k;
-    k.pad = std::filesystem::exists(std::filesystem::path(pack_spv).parent_path() / "rdna2.txt");
+    k.pad = std::filesystem::exists(osr::u8::path(pack_spv).parent_path() / "rdna2.txt");
     try {
         const std::vector<uint8_t> e = patch_elf(elf_of(pack_spv, 32));
         AmdElfInfo info;
@@ -1337,7 +1354,7 @@ std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* r
     return memcmp(got, want, sizeof want) ? "check: wrong output" : "";
 }
 
-Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
+Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
     const std::filesystem::path sp = osr::u8::path(spv_path);
     if (vx_) return vx_->load(spv_path, subgroup, std::filesystem::exists(sp.parent_path() / "rdna2.txt"));
     std::string note;
@@ -1370,7 +1387,7 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
     k.pad = std::filesystem::exists(sp.parent_path() / "rdna2.txt");
     if (k.views && !heap_) throw std::runtime_error(k.name + ": views kernel without a descriptor heap");
     ID3D12PipelineState* pso = nullptr;
-    if (subgroup == 32 && aco_wanted(sp.parent_path(), k.name)) {
+    if (aco && subgroup == 32 && aco_wanted(sp.parent_path(), k.name)) {
         // the driver's ELF of the same SPIR-V is the container (machine, workgroup); its code and arguments are replaced
         try {
             std::vector<uint8_t> rb, spv;
@@ -1402,6 +1419,8 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
         } catch (const std::exception& x) {
             throw std::runtime_error(k.name + ": " + x.what());
         }
+        static const char* const trim = getenv("OSR_ELF_TRIM");   // 0: the driver's code as it came
+        if (const uint32_t m = elf_mach(patched); (m == 0x48 || m == 0x4e) && !(trim && *trim == '0')) elf_trim(patched);
         info.elf = patched.data();
         info.size = patched.size();
         check(make(info, &pso), ("ELF pipeline " + k.name).c_str());
@@ -1421,7 +1440,7 @@ void D3dGpu::destroy(Kernel& k) {
 void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (vx_) return vx_->dispatch(k, push, push_size, gx, gy, gz);
     if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
-    if (dirty_) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
+    if (dirty_ || !moves_.empty()) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
     if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
     uint32_t rc[kRootDwords];
     root_constants(push, push_size, rc, k.aco, k.pad);
@@ -1436,12 +1455,15 @@ void D3dGpu::barrier() {
     if (!cl_) return;
     D3D12_RESOURCE_BARRIER u{};
     u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    cl_->ResourceBarrier(1, &u);
+    moves_.push_back(u);
+    cl_->ResourceBarrier(UINT(moves_.size()), moves_.data());
+    moves_.clear();
     dirty_ = false;
 }
 
 void D3dGpu::independent() {
-    if (vx_) vx_->independent();
+    if (vx_) return vx_->independent();
+    dirty_ = false;
 }
 
 void D3dGpu::stamp() {
@@ -1453,11 +1475,11 @@ void D3dGpu::stamp() {
     if (cl_ && nquery_ < kSlotQueries) cl_->EndQuery(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries + nquery_++);
 }
 
-void D3dGpu::handover(bool reset) {
+void D3dGpu::handover(LostFrame frame) {
     if (!vx_) return;
     if (!vx_->vkd3d) stamp();   // the frame's last timestamp: the output copy after it is the game's queue's
     prof_stamp(1);
-    vx_->handover(cl_, reset);
+    vx_->handover(cl_, frame);
     handed_ = true;
     prof_stamp(2);   // into the continuation
 }

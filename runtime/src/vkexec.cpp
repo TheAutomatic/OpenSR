@@ -121,7 +121,7 @@ struct VkExec::Impl {
     struct Link {
         std::mutex m;
         Impl* x = nullptr;
-        bool reset_lost = false;   // the list of a frame that carried a reset was thrown away
+        std::vector<LostFrame> lost;   // their lists were thrown away
     };
     enum : uint8_t { Free, Recording, Recorded, Submitted };
 
@@ -176,6 +176,7 @@ struct VkExec::Impl {
     ID3D12DXVKInteropDevice1* vi = nullptr;
     ID3D12CommandQueue* oq = nullptr;
     bool hosted = false;   // a Vulkan game's device: its queue is shared by every context of the process
+    bool hviews = false;   // that device takes the *_v kernels
     bool defer = false;
     std::vector<std::function<void(VkCommandBuffer)>> ops;
 
@@ -897,10 +898,11 @@ void VkExec::weights(const Buffer& b) {
     vkUpdateDescriptorSets(x.dev, 1, &w, 0, nullptr);
 }
 
-// The views of the *_v kernels (vkd3d-proton only: the game's images are on its device)
+// The views of the *_v kernels (vkd3d-proton and the Vulkan host: the game's images are on this device)
 bool VkExec::init_views(std::string& why) {
     Impl& x = *p_;
-    if (!x.vi) return why = "the Vulkan executor reads copies", false;
+    if (x.hosted && (!x.hviews || mesa)) return why = mesa ? "not tried on Mesa" : "the Vulkan host reads copies (OSR_VK_VIEWS=1 before the game's device is made: views)", false;
+    if (!x.vi && !x.hosted) return why = "the Vulkan executor reads copies", false;
     if (x.vpool) return true;
     const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT},
                                                {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT}};
@@ -956,6 +958,28 @@ void VkExec::view(ID3D12Resource* r, uint32_t index, uint32_t dxgi, uint32_t sta
     vcheck(vkCreateImageView(x.dev, &vc, nullptr, &ii.imageView), "vkCreateImageView");
     x.grave.push_back({x.ticks + kSlots + 2, [d = x.dev, v = ii.imageView] { vkDestroyImageView(d, v, nullptr); }});
     if (!out) x.vi->GetVulkanImageLayout(r, D3D12_RESOURCE_STATES(state), &ii.imageLayout);
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = x.vsets[x.slot], w.dstBinding = out, w.dstArrayElement = out ? index - kViewSrvs : index;
+    w.descriptorCount = 1, w.descriptorType = out ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(x.dev, 1, &w, 0, nullptr);
+}
+
+// the same for a Vulkan game's image, through the game's own view of it when it gives one
+void VkExec::view(const OsrVkImage& im, uint32_t index, uint32_t layout) {
+    Impl& x = *p_;
+    const bool out = index >= kViewSrvs, depth = im.format == VK_FORMAT_D32_SFLOAT || im.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, reinterpret_cast<VkImageView>(im.view), VkImageLayout(layout)};
+    if (!ii.imageView) {
+        VkImageViewUsageCreateInfo ui{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+        ui.usage = out ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+        VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &ui};
+        vc.image = reinterpret_cast<VkImage>(im.image);
+        vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vc.format = VkFormat(im.format);
+        vc.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), im.mip, 1, im.layer, 1};
+        vcheck(vkCreateImageView(x.dev, &vc, nullptr, &ii.imageView), "vkCreateImageView");
+        x.grave.push_back({x.ticks + kSlots + 2, [d = x.dev, v = ii.imageView] { vkDestroyImageView(d, v, nullptr); }});
+    }
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = x.vsets[x.slot], w.dstBinding = out, w.dstArrayElement = out ? index - kViewSrvs : index;
     w.descriptorCount = 1, w.descriptorType = out ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &ii;
@@ -1211,12 +1235,12 @@ bool VkExec::can_cut(ID3D12GraphicsCommandList* cl, std::string& why) {
     return true;
 }
 
-bool VkExec::take_lost_reset() {
+std::vector<LostFrame> VkExec::take_lost() {
     std::lock_guard<std::mutex> l(p_->link->m);
-    return std::exchange(p_->link->reset_lost, false);
+    return std::exchange(p_->link->lost, {});
 }
 
-void VkExec::handover(ID3D12GraphicsCommandList* cl, bool reset) {
+void VkExec::handover(ID3D12GraphicsCommandList* cl, LostFrame frame) {
     Impl& x = *p_;
     if (x.vi) {   // vkd3d-proton: the frame's commands into the list's own command buffer, between full barriers
         if (!x.defer) throw std::runtime_error("VkExec: hand-over outside a frame");
@@ -1250,9 +1274,9 @@ void VkExec::handover(ID3D12GraphicsCommandList* cl, bool reset) {
                        std::lock_guard<std::mutex> g(l->m);
                        if (l->x) l->x->run(q, s);
                    },
-                   [l, s, reset] {   // the list was reset or released unexecuted
+                   [l, s, frame] {   // the list was reset or released unexecuted
                        std::lock_guard<std::mutex> g(l->m);
-                       l->reset_lost |= reset;
+                       l->lost.push_back(frame);
                        if (l->x && l->x->st[s] == Impl::Recorded) l->x->st[s] = Impl::Free;
                    }};
     std::string why;
@@ -1283,7 +1307,7 @@ bool VkExec::init_host(const OsrVkDevice& vd, const std::wstring& cache, std::st
         if (p2.properties.limits.timestampPeriod <= 0) throw std::runtime_error("the Vulkan device has no timestamps");
         frequency = uint64_t(1e9 / double(p2.properties.limits.timestampPeriod) + 0.5);
         x.radv = mesa = drv.driverID == VK_DRIVER_ID_MESA_RADV;
-        coopmat = di.coopmat, fp8 = di.fp8;
+        coopmat = di.coopmat, fp8 = di.fp8, x.hviews = di.views;
         vkGetDeviceQueue(x.dev, di.family, di.index, &x.q);
         if (!x.q) throw std::runtime_error("the runtime's queue is not on the game's device");
         x.qf = di.family;
@@ -1315,45 +1339,60 @@ void VkExec::end_host() {
     x.cur = VK_NULL_HANDLE;
 }
 
-void VkExec::copy_image(const OsrVkImage& im, uint32_t layout, const Buffer& b, uint32_t pitch, uint32_t texel, uint32_t w, uint32_t h,
-                        uint32_t x0, uint32_t y0, bool to_image) {
+void VkExec::copy_images(const std::vector<TexCopy>& cs, bool to_image) {
     Impl& x = *p_;
     if (!x.cur || x.cur == x.own) throw std::runtime_error("VkExec: image copy outside a frame");
-    const VkFormat f = VkFormat(im.format);
-    const bool depth = f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
-                       f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT;
-    const bool stencil = f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT;
-    const VkImageLayout was = VkImageLayout(layout), copy = to_image ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    const bool move = was != VK_IMAGE_LAYOUT_GENERAL && was != copy;
-    VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    ib.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    ib.oldLayout = was, ib.newLayout = copy;
-    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    ib.image = reinterpret_cast<VkImage>(im.image);
-    ib.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0) : VK_IMAGE_ASPECT_COLOR_BIT),
-                           im.mip, 1, im.layer, 1};
-    // what was written before (the game's images, our kernels' buffers) is done and visible to the copy
+    const VkImageLayout copy = to_image ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    auto img = [](const TexCopy& c) -> const OsrVkImage& { return *static_cast<const OsrVkImage*>(c.tex->resource); };
+    auto has_depth = [](VkFormat f) {
+        return f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
+               f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT;
+    };
+    std::vector<VkImageMemoryBarrier> ibs;
+    for (const TexCopy& c : cs) {
+        const OsrVkImage& im = img(c);
+        const VkFormat f = VkFormat(im.format);
+        const VkImageLayout was = VkImageLayout(c.tex->state);
+        if (was == VK_IMAGE_LAYOUT_GENERAL || was == copy) continue;
+        const bool stencil = f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT;
+        VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ib.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.oldLayout = was, ib.newLayout = copy;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = reinterpret_cast<VkImage>(im.image);
+        ib.subresourceRange = {VkImageAspectFlags(has_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0) : VK_IMAGE_ASPECT_COLOR_BIT),
+                               im.mip, 1, im.layer, 1};
+        if (std::none_of(ibs.begin(), ibs.end(), [&](auto& o) { return o.image == ib.image && o.subresourceRange.baseMipLevel == im.mip && o.subresourceRange.baseArrayLayer == im.layer; }))
+            ibs.push_back(ib);
+    }
+    // what was written before (the game's images, our kernels' buffers) is done and visible to the copies
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, move ? 1 : 0, &ib);
-    VkBufferImageCopy r{};
-    r.bufferOffset = static_cast<VkBuf*>(b.res)->off;
-    r.bufferRowLength = pitch / texel, r.bufferImageHeight = h;
-    r.imageSubresource = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), im.mip, im.layer, 1};
-    r.imageOffset = {int32_t(x0), int32_t(y0), 0};
-    r.imageExtent = {w, h, 1};
-    const VkImageLayout at = move ? copy : was;
-    if (to_image) vkCmdCopyBufferToImage(x.cur, static_cast<VkBuf*>(b.res)->buf, ib.image, at, 1, &r);
-    else vkCmdCopyImageToBuffer(x.cur, ib.image, at, static_cast<VkBuf*>(b.res)->buf, 1, &r);
-    // the copy's writes visible to what comes next (our kernels, the game), the image back in its layout
-    std::swap(ib.oldLayout, ib.newLayout);
-    ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, uint32_t(ibs.size()), ibs.data());
+    for (const TexCopy& c : cs) {
+        const OsrVkImage& im = img(c);
+        const auto* b = static_cast<const VkBuf*>(c.buf->res);
+        VkBufferImageCopy r{};
+        r.bufferOffset = b->off;
+        r.bufferRowLength = c.pitch / c.texel, r.bufferImageHeight = c.h;
+        r.imageSubresource = {VkImageAspectFlags(has_depth(VkFormat(im.format)) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), im.mip, im.layer, 1};
+        r.imageOffset = {int32_t(c.tex->x), int32_t(c.tex->y), 0};
+        r.imageExtent = {c.w, c.h, 1};
+        const VkImageLayout at = VkImageLayout(c.tex->state) == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : copy;
+        if (to_image) vkCmdCopyBufferToImage(x.cur, b->buf, reinterpret_cast<VkImage>(im.image), at, 1, &r);
+        else vkCmdCopyImageToBuffer(x.cur, reinterpret_cast<VkImage>(im.image), at, b->buf, 1, &r);
+    }
+    // the copies' writes visible to what comes next (our kernels, the game), the images back in their layouts
+    for (auto& ib : ibs) {
+        std::swap(ib.oldLayout, ib.newLayout);
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, move ? 1 : 0, &ib);
+    vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, uint32_t(ibs.size()), ibs.data());
 }
 
 }  // namespace osr
