@@ -165,6 +165,7 @@ static_assert(sizeof(NVSDK_NGX_ParameterVtbl) == 17 * sizeof(void*), "eight sett
 namespace osr::ngx {
 
 inline bool get_uint(const NVSDK_NGX_Parameter* p, const char* key, unsigned int& v) {
+    if (!p || !p->vtbl) return false;
     unsigned int x = 0;
     if (p->Get(key, &x) != NVSDK_NGX_Result_Success) {
         int i = 0;   // some games set sizes as int
@@ -176,6 +177,7 @@ inline bool get_uint(const NVSDK_NGX_Parameter* p, const char* key, unsigned int
 }
 
 inline bool get_int(const NVSDK_NGX_Parameter* p, const char* key, int& v) {
+    if (!p || !p->vtbl) return false;
     int x = 0;
     if (p->Get(key, &x) != NVSDK_NGX_Result_Success) {
         unsigned int u = 0;
@@ -187,14 +189,23 @@ inline bool get_int(const NVSDK_NGX_Parameter* p, const char* key, int& v) {
 }
 
 inline bool get_float(const NVSDK_NGX_Parameter* p, const char* key, float& v) {
+    if (!p || !p->vtbl) return false;
     float x = 0;
-    if (p->Get(key, &x) != NVSDK_NGX_Result_Success) return false;
-    v = x;
-    return true;
+    if (p->Get(key, &x) == NVSDK_NGX_Result_Success) {
+        v = x;
+        return true;
+    }
+    double d = 0.0;
+    if (p->Get(key, &d) == NVSDK_NGX_Result_Success) {
+        v = static_cast<float>(d);
+        return true;
+    }
+    return false;
 }
 
 // void* or ID3D12Resource*, whichever the game set
 inline ID3D12Resource* get_d3d12(const NVSDK_NGX_Parameter* p, const char* key) {
+    if (!p || !p->vtbl) return nullptr;
     void* v = nullptr;
     if (p->Get(key, &v) == NVSDK_NGX_Result_Success && v) return static_cast<ID3D12Resource*>(v);
     ID3D12Resource* r = nullptr;

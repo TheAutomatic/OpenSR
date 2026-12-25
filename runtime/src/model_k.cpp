@@ -235,7 +235,7 @@ struct ModelK : Model {
             wbf8 = s.wbf8, wsf8 = s.wsf8, f8_off = s.f8_off;
             if (const char* sk = getenv("OSR_K_FP8_SKIP")) fp8_skip = sk;
             fp8 = !c.rdna3 && !c.rdna2 && wbf8.res && !getenv("OSR_NO_FP8") && !getenv("OSR_K_NO_FP8") &&
-                  (c.gpu->host() ? c.gpu->vk_family() == 4 : c.vkc ? c.vkc->fp8
+                  (c.gpu->vk() ? c.gpu->vk_family() == 4 : c.vkc ? c.vkc->fp8
                    : c.gpu->elf_cached(osr::u8::text(c.spv / "blk_enc2_f8.spv"), 32) || c.gpu->compiler().fp8);
             c.log("preset K inner blocks: %s%s", fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
         }

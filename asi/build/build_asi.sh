@@ -164,7 +164,7 @@ if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     mkdir -p -- "$stage/opensr-amd/shaders-gfx11/aco"
     cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"
 fi
-build_rdna2=${OPENSR_BUILD_RDNA2:-auto}
+build_rdna2=${OPENSR_BUILD_RDNA2:-0}
 spirv_opt=${OPENSR_SPIRV_OPT:-$(command -v spirv-opt || true)}
 if [[ "$build_rdna2" == "auto" ]]; then
     [[ -n "$spirv_opt" ]] && build_rdna2=1 || build_rdna2=0
