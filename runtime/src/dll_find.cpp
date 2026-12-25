@@ -5,8 +5,18 @@
 // occur; an item is placed where its SHA-256 matches. Items whose start is too common to tell (or under 16 bytes) take
 // the distance of their nearest placed neighbour in the mapped copy (a build keeps the order of its data), again
 // checked by their SHA-256. The loaders still check every preset's digest.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000004
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <bcrypt.h>
 

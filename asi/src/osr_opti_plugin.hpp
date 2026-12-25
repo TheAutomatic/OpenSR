@@ -12,6 +12,7 @@ struct Settings {
     std::string preset = "auto";        // "auto", "K", "L", "M"
     bool fast = true;                   // L / M fast profile
     bool history_filter = false;        // true = RTX measured filter, false = faster earlier filter
+    bool history_texture = true;        // L / M history in textures where the runtime allows it (RX 9000, fast filter)
     int auto_exposure = -1;             // -1 = auto (game/OptiScaler flag), 0 = off, 1 = on
     std::string dlss_path;              // optional explicit nvngx_dlss.dll override (UTF-8)
     std::string language = "auto";      // "auto" = Windows UI language, "en" = English, else <name>.txt

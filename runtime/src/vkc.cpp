@@ -3,6 +3,7 @@
 // (OpenNR-Denoiser gpu/src/vk.cpp Device::pipeline_elf, ours, commit 3d36ea5).
 #include "gpu.hpp"
 #include "path_u8.hpp"
+#include "vk_instance.hpp"
 
 #ifdef OPENSR_VK_LAZY
 extern "C" void osr_vk_load(void);
@@ -62,7 +63,7 @@ bool vk_compute_units(const uint8_t luid[8], uint32_t& n) {
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    if (create_instance(ici, &inst) != VK_SUCCESS) return false;
     uint32_t nd = 0;
     vkEnumeratePhysicalDevices(inst, &nd, nullptr);
     std::vector<VkPhysicalDevice> devs(nd);
@@ -103,25 +104,33 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         app.apiVersion = VK_API_VERSION_1_3;
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
-        check(vkCreateInstance(&ici, nullptr, &p_->inst), "vkCreateInstance");
+        check(create_instance(ici, &p_->inst), "vkCreateInstance");
         uint32_t n = 0;
         vkEnumeratePhysicalDevices(p_->inst, &n, nullptr);
         std::vector<VkPhysicalDevice> devs(n);
         vkEnumeratePhysicalDevices(p_->inst, &n, devs.data());
+        // Wine / Proton: RADV may come without a Win32 LUID; then the one AMD device without one is the adapter
+        VkPhysicalDevice lone = VK_NULL_HANDLE;
+        int no_luid = 0;
+        const auto take = [&](VkPhysicalDevice d) {
+            VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            vkGetPhysicalDeviceProperties2(d, &p2);
+            p_->phys = d;
+            name = p2.properties.deviceName;
+            driver_version = p2.properties.driverVersion;
+            driver_info = drv.driverInfo;
+        };
         for (auto d : devs) {
             VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-            VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &id};
-            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
             vkGetPhysicalDeviceProperties2(d, &p2);
             bool match = luid ? (id.deviceLUIDValid && !memcmp(id.deviceLUID, luid, VK_LUID_SIZE))
                               : (p2.properties.vendorID == 0x1002 && p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-            if (match && !p_->phys) {
-                p_->phys = d;
-                name = p2.properties.deviceName;
-                driver_version = p2.properties.driverVersion;
-                driver_info = drv.driverInfo;
-            }
+            if (match && !p_->phys) take(d);
+            if (p2.properties.vendorID == 0x1002 && !id.deviceLUIDValid) lone = d, ++no_luid;
         }
+        if (!p_->phys && luid && no_luid == 1) take(lone);
         if (!p_->phys) throw std::runtime_error(luid ? "no Vulkan device with the adapter's LUID" : "no AMD Vulkan device");
         cus = active_cus(p_->phys);
 

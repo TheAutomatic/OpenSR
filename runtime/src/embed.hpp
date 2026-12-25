@@ -9,8 +9,8 @@ namespace osr::embed {
 
 // Folder holding opensr\ (kernels) and the default opensr.log; empty: the runtime module's folder.
 extern std::filesystem::path root;
-// Optional explicit SPIR-V kernel directory (e.g. <host_dir>\opensr-amd\shaders). When empty, runtime checks
-// <root>\opensr-amd\shaders and <root>\opensr.
+// Kernel folder chosen by the host (opensr-amd.asi: <host>\opensr-amd\shaders); empty: <root>\opensr-amd\shaders when it
+// holds the kernels, else <root>\opensr.
 extern std::filesystem::path data_dir;
 
 // The adapter's identity without DXGI (OptiScaler reports another vendor through DXGI to the game's process). The
@@ -22,7 +22,8 @@ struct AdapterIds {
 };
 extern bool (*adapter_ids)(const void* luid, AdapterIds& out);
 
-// Attach/advance the real GPU retirement fence on an OsrContext's D3dGpu (internal to static ASI build).
+// The fence the host's queue signals after each submission that used this context (opensr-amd.asi hooks
+// ExecuteCommandLists). Accepted and ignored: the runtime retires its per-frame resources by its own bind count.
 void set_retirement_fence(void* context, void* d3d12_fence, uint64_t submitted_val);
 
 }  // namespace osr::embed

@@ -122,6 +122,16 @@ void main() {
     const vec2 Fjit = F.jitter, Fpj = F.prev_jitter, Fmg = F.motion_gain;
     const ivec2 Fdn = F.down;
     const int Ffi = F.frame_index;
+#if RRL_FEAT_HOIST
+    const vec2 s192 = RFX.s192, s184 = RFX.s184, inv = RFX.inv_r, dn = RFX.dn, inv_i = RFX.inv_i, hs_ = RFX.hs;
+#else
+    const vec2 s192 = vec2(div_rn(float(Wi), float(w)), div_rn(float(Hi), float(h)));
+    const vec2 s184 = vec2(div_rn(float(w), float(Wi)), div_rn(float(h), float(Hi)));
+    const vec2 inv = vec2(div_rn(1.0, float(w)), div_rn(1.0, float(h)));
+    const vec2 dn = vec2(div_rn(0.5, float(Fdn.x)), div_rn(0.5, float(Fdn.y)));
+    const vec2 inv_i = vec2(div_rn(1.0, float(Wi)), div_rn(1.0, float(Hi)));
+    const vec2 hs_ = vec2(div_rn(float(Wi), float(F.outsz.x)), div_rn(float(Hi), float(F.outsz.y))) * F.mv_scale;
+#endif
 #if defined(TEX_HIST) && TEX_HIST != 0
     const vec2 Finv_mr = RTX.inv_max_render;
 #endif
@@ -164,7 +174,7 @@ void main() {
         precise vec2 q = (vec2(x, y) + 0.5 - Fjit) * vec2(div_rn(float(O.x), float(w)), div_rn(float(O.y), float(h)));
         ivec2 qi = clamp(ivec2(floor(q)), ivec2(0), O - 1);
         vec2 vh = pz(MV_AT(qi.x, qi.y, O.x));
-        precise vec2 a = vec2(div_rn(float(Wi), float(O.x)), div_rn(float(Hi), float(O.y))) * F.mv_scale * vh;
+        precise vec2 a = hs_ * vh;
         m1 = a, m2 = a, m3 = a;
     } else {
         // MV dilation over the clamped 3x3 (nearest = largest inverted depth, eroded = farthest), seq.dilate order
@@ -173,12 +183,13 @@ void main() {
         ivec2 pb = ivec2(x, y), pw = pb;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
                 ivec2 q = clamp(ivec2(x + dx, y + dy), ivec2(0), ivec2(w - 1, h - 1));
                 float v = dsg * DEP_AT(q.x, q.y, w);
                 if (v > best) best = v, pb = q;
                 if (v < worst) worst = v, pw = q;
             }
-        const vec2 sc = vec2(div_rn(float(Wi), float(w)), div_rn(float(Hi), float(h))) * F.mv_scale;   // P+200 (MV scale)
+        const vec2 sc = s192 * F.mv_scale;   // P+200 (MV scale)
         {
             // PTX: scale * (bias + mv) with bias 0, so -0 becomes +0
             vec2 va = MV_AT(pb.x, pb.y, w);
@@ -203,10 +214,7 @@ void main() {
 #endif
     }
 
-    // positions: P+192 internal / render, P+184 render / internal, P+64 1 / render
-    const vec2 s192 = vec2(div_rn(float(Wi), float(w)), div_rn(float(Hi), float(h)));
-    const vec2 s184 = vec2(div_rn(float(w), float(Wi)), div_rn(float(h), float(Hi)));
-    const vec2 inv = vec2(div_rn(1.0, float(w)), div_rn(1.0, float(h)));
+    // positions: P+192 internal / render, P+184 render / internal, P+64 1 / render (hoisted in RFX)
     precise vec2 pc = vec2(x, y) + 0.5;
     precise vec2 uj = pc - Fjit;                  // f48, f49
     precise vec2 f68 = uj * s192;
@@ -242,7 +250,6 @@ void main() {
     }
 
     // history taps on DownsampledHistory (filtered, x 2.45, decoded with the last exposure); fallback: point colour
-    const vec2 dn = vec2(div_rn(0.5, float(Fdn.x)), div_rn(0.5, float(Fdn.y)));   // P+256
     vec2 taps[4];
     {
         precise vec2 t0 = m1 + f68;
@@ -336,8 +343,8 @@ void main() {
     vec4 hid = vec4(0.0);
     if (!oob1) {
         float jx = dapprox(Fpj.x, float(w)), jy = dapprox(Fpj.y, float(h));
-        precise float u0 = fma(taps[0].x, div_rn(1.0, float(Wi)), jx);
-        precise float v0 = fma(taps[0].y, div_rn(1.0, float(Hi)), jy);
+        precise float u0 = fma(taps[0].x, inv_i.x, jx);
+        precise float v0 = fma(taps[0].y, inv_i.y, jy);
         precise vec2 uv = (vec2(u0, v0) * vec2(w, h)) * inv;
 #if RRL_BL_MODEL
         RRL_BILINEAR_S8(hid, raw_hid, uv, PR, div_rn);
@@ -353,31 +360,33 @@ void main() {
 
     // clamp (NaN -> 0, > 1024 -> 1024; FAST: +-448), f16, dither with the noise LUT (row frame % 8, unmirrored coordinate)
     uint nz = ld_u16(Fnoise, (Ffi & 7) * 256 + (Y & 15) * 16 + (X & 15)) >> 9;
-    // two features at a time as packed f16 pairs (the same IEEE roundings per half)
+    // two features at a time as packed f16 pairs (the same IEEE roundings per half), packed directly without ob[10]
     const uint nz2 = nz | (nz << 16);
-    uint ob[10];
-    for (int j = 0; j < 10; ++j) {
-        const vec2 v = vec2(feat[2 * j], feat[2 * j + 1]);
-#ifdef FAST   // clamp +-448 (the E4M3 range; the blocks then convert without a clamp or a NaN pass): the dithered E4M3
-              // code is the same as with the clamp after the dither, as 448 has three mantissa bits
-        const f16vec2 xh = f16vec2(mix(clamp(v, vec2(-448.0), vec2(448.0)), vec2(0.0), isnan(v)));
-#else
-        const f16vec2 xh = f16vec2(mix(min(v, vec2(1024.0)), vec2(0.0), isnan(v)));
-#endif
-        const uint mb = packFloat2x16(xh) & 0xFC00FC00u;
-        precise f16vec2 t = xh + unpackFloat2x16(mb | nz2);
-        precise f16vec2 r = t - unpackFloat2x16(mb);
-        ob[j] = packFloat2x16(r) & 0xFF80FF80u;
+    const uint ix = uint(rowi(Y, Wn + 2, X));
+#define OSR_DITHER_PAIR(idx_) {                                                                                       \
+        const vec2 v_ = vec2(feat[2 * (idx_)], feat[2 * (idx_) + 1]);                                                 \
+        const f16vec2 xh_ = f16vec2(mix(OSR_FEAT_CLAMP(v_), vec2(0.0), isnan(v_)));                                   \
+        const uint mb_ = packFloat2x16(xh_) & 0xFC00FC00u;                                                            \
+        precise f16vec2 t_ = xh_ + unpackFloat2x16(mb_ | nz2);                                                        \
+        precise f16vec2 r_ = t_ - unpackFloat2x16(mb_);                                                               \
+        pair_ = packFloat2x16(r_) & 0xFF80FF80u;                                                                      \
     }
+#ifdef FAST
+#define OSR_FEAT_CLAMP(v_) clamp((v_), vec2(-448.0), vec2(448.0))
+#else
+#define OSR_FEAT_CLAMP(v_) min((v_), vec2(1024.0))
+#endif
 #ifdef FEAT_E8
     // The features as the E4M3 codes the first block makes of these f16 values (f32 -> E4M3 in pairs, rrl_block.comp stage_xf
     // MFUSE 2): the values are within +-448 and finite (clamped above), 20 codes + 4 zero bytes = 24 bytes per point (8-byte
     // aligned, 100% contiguous full cacheline stores — zero L2 read-for-ownership holes, 40% fewer bytes than f16)
-    const uint ix = uint(rowi(Y, Wn + 2, X));
     const uint64_t ob0 = Ffeat + uint64_t((ix << 4) + (ix << 3));   // x 24 by shifts (keeps saddr addressing)
     uint cw[5];
     for (int i = 0; i < 5; ++i) {
-        const fe4m3vec2 c0 = fe4m3vec2(unpackHalf2x16(ob[2 * i])), c1 = fe4m3vec2(unpackHalf2x16(ob[2 * i + 1]));
+        uint p0, p1;
+        { uint pair_; OSR_DITHER_PAIR(2 * i) p0 = pair_; }
+        { uint pair_; OSR_DITHER_PAIR(2 * i + 1) p1 = pair_; }
+        const fe4m3vec2 c0 = fe4m3vec2(unpackHalf2x16(p0)), c1 = fe4m3vec2(unpackHalf2x16(p1));
         cw[i] = pack32(u16vec2(pack16(floate4m3BitsToUintEXT(c0)), pack16(floate4m3BitsToUintEXT(c1))));
     }
     RU32x2(ob0).v[0] = uvec2(cw[0], cw[1]);
@@ -385,8 +394,14 @@ void main() {
     RU32x2(ob0 + 16ul).v[0] = uvec2(cw[4], 0u);
 #else
     // the 20 f16 of the point (40 bytes, 8-byte aligned) in five 8-byte stores
-    const uint ix = uint(rowi(Y, Wn + 2, X));
     const uint64_t ob0 = Ffeat + uint64_t(((ix << 2) + ix) << 3);   // x 40 by shifts (no v_mul_lo_u32)
-    for (int j = 0; j < 5; ++j) RU32x2(ob0 + uint64_t(8 * j)).v[0] = uvec2(ob[2 * j], ob[2 * j + 1]);
+    for (int i = 0; i < 5; ++i) {
+        uint p0, p1;
+        { uint pair_; OSR_DITHER_PAIR(2 * i) p0 = pair_; }
+        { uint pair_; OSR_DITHER_PAIR(2 * i + 1) p1 = pair_; }
+        RU32x2(ob0 + uint64_t(8 * i)).v[0] = uvec2(p0, p1);
+    }
 #endif
+#undef OSR_FEAT_CLAMP
+#undef OSR_DITHER_PAIR
 }

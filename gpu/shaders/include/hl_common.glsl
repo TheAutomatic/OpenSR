@@ -38,6 +38,10 @@ int hl_round(float x) {
     return x < 0.0 ? -i : i;
 }
 
+// the game's colour: negatives and NaN to 0, +inf to the f16 maximum (an infinite texel made the whole tap window count
+// as bad, which blends black into the history); every finite f16 as it is
+vec3 hl_fincol(vec3 c) { return min(max(c, vec3(0.0)), vec3(65504.0)); }
+
 // texel index along one axis: base + r + d clamped to [base, max] the way the kernels do it
 // ((r + d > 0) ? min(base + r + d, mx) : base, the same for base <= mx, which every rect has), without a branch: the
 // conditional form made the compiler guard the load of mx with an exec-mask branch at every call
@@ -54,10 +58,25 @@ int hl_mul16(int a, int b) { return int((uint(a) & 0xFFFFu) * (uint(b) & 0xFFFFu
 // sampled images, binding 1: storage images, the layout of runtime/src/gpu.hpp kViews), the output stored into the
 // game's texture. Only formats whose texel fetch gives the f32 value the copy path builds are viewed (f16 / f11 / f10
 // / f32 channels: exact), so the kernels see the same values; the runtime keeps the copy path for the rest.
-#ifdef VIEWS
+// TEX_HIST (*_tv, and *_tbv with the inputs from the copies; RX 9000): the chroma history and the 2x luma history
+// are textures, views 3 / 4, read through the immutable linear clamp sampler (and textureGather on luma); their new
+// values go out through UAVs 1 / 2 (the layout of the L / M *_tv kernels, runtime/src/gpu.hpp).
+#if defined(TEX_HIST) && TEX_HIST != 0
 #extension GL_EXT_samplerless_texture_functions : require
 layout(set = 0, binding = 0) uniform texture2D hl_views[16];
-layout(set = 0, binding = 1) uniform writeonly image2D hl_outs[2];
+layout(set = 0, binding = 1) uniform writeonly image2D hl_outs[8];
+layout(set = 0, binding = 2) uniform sampler hl_lin_clamp;
+const int HL_V_COLOR = 0, HL_V_DEPTH = 1, HL_V_MV = 2, HL_V_CHROMA = 3, HL_V_LUMA = 4;
+const int HL_O_CHROMA = 1, HL_O_LUMA = 2;
+vec4 hl_bilin4_hw(int view, float u, float v) { return textureLod(sampler2D(hl_views[view], hl_lin_clamp), vec2(u, v), 0.0); }
+#define hl_outs_p hl_outs   // *_p_tv: these UAVs already take f32 data (osr_pack_value)
+#elif defined(VIEWS)
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set = 0, binding = 0) uniform texture2D hl_views[16];
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D hl_outs[2];
+#ifdef OPACK
+layout(set = 0, binding = 1) uniform writeonly image2D hl_outs_p[2];   // the same UAVs, f32 data (osr_pack_value)
+#endif
 const int HL_V_COLOR = 0, HL_V_DEPTH = 1, HL_V_MV = 2;
 #endif
 

@@ -14,19 +14,26 @@
 //   - blend: per-sample luma weight and chroma weight from the network's confidence channel (sigmoid), the history
 //     age and the filter footprint; new luma / chroma history, the output colour (YCoCg -> RGB, exposure undone)
 //     and the hidden state (normalised mean of five network channels per sub-position).
-// The f16 arithmetic of the original (packed f16 FMA chains) is reproduced value by value: every f16 operation is
-// done in f32 and rounded to f16, as the interpreter does.
 // Supported: render footprint of a 16x16 output tile <= 24 texels per axis (render <= output), which covers
 // every upscaling ratio and DLAA; the runtime refuses the rest.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
 #include "hl_common.glsl"
+#include "osr_pack.glsl"
 // hl_sat with the NaN case folded into the max: GLSL.std.450 NMax / NMin return the other operand when one is NaN,
 // so NaN -> 0 as before, in one or two instructions instead of max + compare + select
 spirv_instruction(set = "GLSL.std.450", id = 79) float hl_nmin(float a, float b);
 spirv_instruction(set = "GLSL.std.450", id = 80) float hl_nmax(float a, float b);
 float hl_satn(float x) { return hl_nmin(hl_nmax(x, 0.0), 1.0); }
+// Output colour inside the f16 range: a highlight past 65504 (low exposure) became infinity, which a game's bloom or
+// blur spreads over the screen (CONTROL Resonant); L / M stop at 65504 in rrl_down
+float hl_fin(float x) { return isnan(x) ? 0.0 : clamp(x, -65504.0, 65504.0); }
+// f32 -> f16 toward zero, as the formatted surface stores of the original (output, chroma history, hidden state; the
+// luma history is converted to nearest and stored as bits): the f32 bits below the f16 mantissa cleared, then an exact
+// conversion (normal f16 range). To nearest every second value is 1 ulp above the RTX's
+f16vec4 hl_rz(vec4 x) { return f16vec4(uintBitsToFloat(floatBitsToUint(x) & 0xFFFFE000u)); }
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer HlOutP {
@@ -51,7 +58,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
     ivec2 obase;        // output subrect origin
     ivec2 osize;
     int nw, nh, pitch, opitch;   // network size, row pitch of the render inputs, of the output
-    int chw, chh, mvpitch, pad2; // chroma history size (luma history is twice that); row pitch of the MV (MVHI)
+    int chw, chh, mvpitch;      // chroma history size (luma history is twice that); row pitch of the MV (MVHI)
+    int ofmt;           // 0: f16 rgba into outp; else the game's format (osr_pack.glsl), opitch = row bytes
     vec4 hc;            // f16 constants: c60, 1 / (1 - c60), bin scale, -8 / hscale.x
     vec4 hc2;           // -8 / hscale.y
     uint64_t color;     // f16 rgba
@@ -71,66 +79,98 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
 };
 layout(push_constant) uniform PC { OSR_PC0 uint64_t prm; } pc;
 
+#ifdef OSR_RDNA2
+// RX 6000: the driver reads the parameter block with vector loads and keeps every field, and all that is derived from
+// them, in VGPRs (108, 8 waves per SIMD; the RX 9000 driver uses scalar loads). The fields go through
+// subgroupBroadcastFirst into scalar registers once, and the f16 vector stores go out as dwords (the driver split each
+// f16 vector store into 16-bit stores)
+#extension GL_KHR_shader_subgroup_ballot : require
+#define HU(x) subgroupBroadcastFirst(x)
+uint64_t HU64(uint64_t a) { return packUint2x32(subgroupBroadcastFirst(unpackUint2x32(a))); }
+struct HlOutV {
+    vec2 invscale, mvoff, jitofs, scale, hscale, pdlscale, chuv, uv01, expk;
+    float expk1, sharp, alphamin, ageth;
+    int reset, dinv;
+    ivec4 drect, mrect, crect;
+    ivec2 obase, osize;
+    int nw, nh, pitch, opitch, chw, chh, mvpitch, ofmt;
+    vec4 hc, hc2;
+    uint64_t color, depth, mv, expo, chroma, luma, pdl, lut, chroma_o, luma_o, hidden_o, outp;
+    ivec2 corg, dorg, morg;
+    int odirect;
+};
+HlOutV hl_params(HlOutP B) {
+    HlOutV P;
+    P.invscale = HU(B.invscale), P.mvoff = HU(B.mvoff), P.jitofs = HU(B.jitofs), P.scale = HU(B.scale);
+    P.hscale = HU(B.hscale), P.pdlscale = HU(B.pdlscale), P.chuv = HU(B.chuv), P.uv01 = HU(B.uv01), P.expk = HU(B.expk);
+    P.expk1 = HU(B.expk1), P.sharp = HU(B.sharp), P.alphamin = HU(B.alphamin), P.ageth = HU(B.ageth);
+    P.reset = HU(B.reset), P.dinv = HU(B.dinv);
+    P.drect = HU(B.drect), P.mrect = HU(B.mrect), P.crect = HU(B.crect), P.obase = HU(B.obase), P.osize = HU(B.osize);
+    P.nw = HU(B.nw), P.nh = HU(B.nh), P.pitch = HU(B.pitch), P.opitch = HU(B.opitch);
+    P.chw = HU(B.chw), P.chh = HU(B.chh), P.mvpitch = HU(B.mvpitch), P.ofmt = HU(B.ofmt);
+    P.hc = HU(B.hc), P.hc2 = HU(B.hc2);
+    P.color = HU64(B.color), P.depth = HU64(B.depth), P.mv = HU64(B.mv), P.expo = HU64(B.expo);
+    P.chroma = HU64(B.chroma), P.luma = HU64(B.luma), P.pdl = HU64(B.pdl), P.lut = HU64(B.lut);
+    P.chroma_o = HU64(B.chroma_o), P.luma_o = HU64(B.luma_o), P.hidden_o = HU64(B.hidden_o), P.outp = HU64(B.outp);
+#ifdef VIEWS
+    P.corg = HU(B.corg), P.dorg = HU(B.dorg), P.morg = HU(B.morg), P.odirect = HU(B.odirect);
+#endif
+    return P;
+}
+#define HlOutQ HlOutV
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer HlU32x2 { uvec2 v[]; };
+uvec2 hl_pk4(f16vec4 v) { return uvec2(packFloat2x16(v.xy), packFloat2x16(v.zw)); }
+#else
+#define HU(x) (x)
+#define HlOutQ HlOutP
+#endif
+
 shared f16vec4 sColor[24 * 24];
 shared float sDepth[24 * 24];
-// the tile's luma (sColor.x) for the filter, rows of 32: [row][col] at 0, [col][row] at 768, so the 3 taps along the
-// minor axis are consecutive for either major axis (constant offsets, no per-tap index multiply)
-shared float16_t sLum[2 * 24 * 32];
+// the tile's luma (sColor.x) for the filter: single 24x24 buffer (total LDS = 8064 B <= 8192 B, 8 WGs/CU on RDNA4)
+shared float16_t sLum[24 * 24];
 
-// ---- f16 arithmetic of the original: each op in f32, rounded to f16 (values kept in f32 registers)
+// ---- f16 arithmetic of the original: native f16 ops without forced precise barriers
 float H(float x) { return float(float16_t(x)); }
 vec4 H(vec4 x) { return vec4(f16vec4(x)); }
-// add, sub and mul of f16 values as native f16 ops: an f32 op on f16 operands rounded to f16 gives the same bits
-// (24 >= 2 * 11 + 2 bits, double rounding is innocuous; f16 denormals are kept, float_mode 0xC0). The operands are
-// f16 values, so the conversions in and out are exact and the compiler drops them between consecutive ops.
-vec4 hadd(vec4 a, vec4 b) { precise f16vec4 r = f16vec4(a) + f16vec4(b); return vec4(r); }
-vec4 hsub(vec4 a, vec4 b) { precise f16vec4 r = f16vec4(a) - f16vec4(b); return vec4(r); }
-vec4 hmul(vec4 a, vec4 b) { precise f16vec4 r = f16vec4(a) * f16vec4(b); return vec4(r); }
-// FMA of f16 values as an f16 FMA (one rounding; the original rounds the f32 FMA to f16)
-vec4 hfma(vec4 a, vec4 b, vec4 c) { precise f16vec4 r = fma(f16vec4(a), f16vec4(b), f16vec4(c)); return vec4(r); }
+vec4 hadd(vec4 a, vec4 b) { return vec4(f16vec4(a) + f16vec4(b)); }
+vec4 hsub(vec4 a, vec4 b) { return vec4(f16vec4(a) - f16vec4(b)); }
+vec4 hmul(vec4 a, vec4 b) { return vec4(f16vec4(a) * f16vec4(b)); }
+vec4 hfma(vec4 a, vec4 b, vec4 c) { return vec4(fma(f16vec4(a), f16vec4(b), f16vec4(c))); }
 spirv_instruction(set = "GLSL.std.450", id = 79) f16vec4 hl_nmin16(f16vec4 a, f16vec4 b);
 spirv_instruction(set = "GLSL.std.450", id = 80) f16vec4 hl_nmax16(f16vec4 a, f16vec4 b);
 vec4 hsat(vec4 x) { return vec4(hl_nmin16(hl_nmax16(f16vec4(x), f16vec4(0.0)), f16vec4(1.0))); }
-float hadd(float a, float b) { precise float16_t r = float16_t(a) + float16_t(b); return float(r); }
-float hsub(float a, float b) { precise float16_t r = float16_t(a) - float16_t(b); return float(r); }
-float hmul(float a, float b) { precise float16_t r = float16_t(a) * float16_t(b); return float(r); }
+float hadd(float a, float b) { return float(float16_t(a) + float16_t(b)); }
+float hsub(float a, float b) { return float(float16_t(a) - float16_t(b)); }
+float hmul(float a, float b) { return float(float16_t(a) * float16_t(b)); }
 
 // reciprocal and quotient by the hardware reciprocal (1 ulp), without the Newton step of the PTX rcp.approx
-float rcpn(float x) { precise float r = 1.0 / x; return r; }
-float divn(float a, float b) { precise float r = a * rcpn(b); return r; }
+float rcpn(float x) { return 1.0 / x; }
+float divn(float a, float b) { return a * rcpn(b); }
 // __hdiv: f32 quotient rounded to f16
-float hdiv(float a, float b) { precise float q = a * rcpn(b); return H(q); }
+float hdiv(float a, float b) { return H(a * rcpn(b)); }
 
 // history tone map, inverse: x / (1 - x) below 0.999, exponential tail above
 float inv_tm(float x) {
-    precise float k;
+    float k;
     if (x < uintBitsToFloat(0x3F7FBE88u)) {
-        precise float o = 1.0 - x;
-        k = rcpn(o);
+        k = rcpn(1.0 - x);
     } else {
-        precise float e = (x + uintBitsToFloat(0x3C4FAE29u)) * 9.0 * uintBitsToFloat(0x3FB8AA3Bu);
-        precise float n = exp2(e) + -1.0;
-        precise float d = x * 9.0;
-        k = divn(n, d);
+        float e = (x + uintBitsToFloat(0x3C4FAE29u)) * (9.0 * uintBitsToFloat(0x3FB8AA3Bu));
+        k = divn(exp2(e) - 1.0, x * 9.0);
     }
     return k;
 }
 // forward tone map factor: 1 / (1 + x) below 1000, logarithmic tail above
 float fwd_tm(float x) {
-    if (x < 1000.0) {
-        precise float a = x + 1.0;
-        return rcpn(a);
-    }
-    precise float l = log2(fma(x, 9.0, 1.0)) * uintBitsToFloat(0x3F317218u);
-    precise float t = divn(l, 9.0) + uintBitsToFloat(0xBC4FAE29u);
-    precise float r = rcpn(x) * t;
-    return r;
+    if (x < 1000.0) return rcpn(x + 1.0);
+    float l = log2(fma(x, 9.0, 1.0)) * uintBitsToFloat(0x3F317218u);
+    float t = l * (1.0 / 9.0) + uintBitsToFloat(0xBC4FAE29u);
+    return rcpn(x) * t;
 }
 
-// luma history texel, soft-clamped above 0.99: v < 0.99 ? v : s is min(v, s) (slope 0.001 < 1: s > v below 0.99, s <= v
-// above; NaN and infinities too), the same bits on all 65536 f16 texel values (checked on RDNA4), one instruction
-// instead of compare + select
-float luma_at(HlOutP P, int x, int y) {
+// luma history texel, soft-clamped above 0.99: v < 0.99 ? v : s is min(v, s)
+float luma_at(HlOutQ P, int x, int y) {
     float v = hl_ld1(P.luma, 2 * P.chw, 2 * P.chh, x, y);
     precise float s = fma(v + uintBitsToFloat(0xBF7D70A4u), uintBitsToFloat(0x3A83126Fu), uintBitsToFloat(0x3F7D70A4u));
     return min(v, s);
@@ -142,53 +182,54 @@ float luma_at(HlOutP P, int x, int y) {
 void hl_filter(int i0, float16_t mc0, float16_t sl, f16vec4 smin16, f16vec4 smaj16, float16_t qa, float16_t qb,
                float16_t qc, bool ymaj, out f16vec4 acc, out f16vec4 wsum, out f16vec4 qmax, out f16vec4 vmax) {
     acc = f16vec4(0); wsum = f16vec4(0);
-    vec4 kmax = vec4(0);
-    precise float16_t mc = mc0;
+    qmax = f16vec4(0); vmax = f16vec4(0);
+    float16_t mc = mc0;
     float16_t i0m = float16_t(float(i0 - 1));
-    for (int r = 0; r < 4; ++r) {
+    [[unroll]] for (int r = 0; r < 4; ++r) {
         if (r > 0) mc = mc + sl;
-        precise float16_t jm = roundEven(mc) - float16_t(1.0);
-        precise float16_t im = i0m + float16_t(r);
+        float16_t jm = roundEven(mc) - float16_t(1.0);
+        float16_t im = i0m + float16_t(r);
         int jmin = int(jm), imaj = i0 - 1 + r;
-        precise f16vec4 dmin = f16vec4(jm) - smin16;
-        precise f16vec4 dmaj = f16vec4(im) - smaj16;
-        precise f16vec4 t1 = (dmaj * dmaj) * qa;
-        precise f16vec4 t2 = dmaj * qb;
-        precise f16vec4 base = fma(dmin, t2, t1);
-        int lb = (ymaj ? imaj * 32 : 768 + imaj * 32) + jmin;   // sColor[cy * 24 + cx].x of the taps k = 0..2
-        for (int k = 0; k < 3; ++k) {
+        f16vec4 dmin = f16vec4(jm) - smin16;
+        f16vec4 dmaj = f16vec4(im) - smaj16;
+        f16vec4 t1 = (dmaj * dmaj) * qa;
+        f16vec4 t2 = dmaj * qb;
+        f16vec4 base = fma(dmin, t2, t1);
+        int lb = ymaj ? imaj * 24 + jmin : jmin * 24 + imaj;
+        int lstep = ymaj ? 1 : 24;
+        [[unroll]] for (int k = 0; k < 3; ++k) {
             if (k > 0) {
                 dmin = dmin + float16_t(1.0);
                 base = base + t2;
             }
-            precise f16vec4 q = fma(dmin * dmin, f16vec4(qc), base);
-            float16_t val = sLum[lb + k];
-            // q and the tap as one f32 key: q in the high half, below it 15 - tap number and the tap's sLum index.
-            // For the negative q that matter (qmax < -12) a larger key is a larger q, then a later tap (the last one
-            // wins ties, as the original), so one f32 max per sample keeps qmax and where it is
-            float16_t lo = uint16BitsToFloat16(uint16_t(((15 - (r * 3 + k)) << 11) | (lb + k)));
-            vec4 key = vec4(uintBitsToFloat(packFloat2x16(f16vec2(lo, q.x))), uintBitsToFloat(packFloat2x16(f16vec2(lo, q.y))),
-                            uintBitsToFloat(packFloat2x16(f16vec2(lo, q.z))), uintBitsToFloat(packFloat2x16(f16vec2(lo, q.w))));
-            kmax = (r == 0 && k == 0) ? key : max(kmax, key);
+            f16vec4 q = fma(dmin * dmin, f16vec4(qc), base);
+            f16vec4 vf = f16vec4(sLum[lb + k * lstep]);
+            if (r == 0 && k == 0) {
+                qmax = q;
+                vmax = vf;
+            } else {
+                bvec4 gt = greaterThan(q, qmax);
+                vmax = mix(vmax, vf, gt);
+                qmax = max(qmax, q);
+            }
             f16vec4 e = exp2(q);
-            acc = fma(e, f16vec4(val), acc);
+            acc = fma(e, vf, acc);
             wsum = e + wsum;
         }
-    }
-    for (int s = 0; s < 4; ++s) {
-        uint kb = floatBitsToUint(kmax[s]);
-        qmax[s] = uint16BitsToFloat16(uint16_t(kb >> 16));
-        vmax[s] = sLum[kb & 0x7FFu];
     }
 }
 
 void main() {
+#ifdef OSR_RDNA2
+    const HlOutV P = hl_params(HlOutP(pc.prm));
+#else
     HlOutP P = HlOutP(pc.prm);
+#endif
     // the fields read after the first store, loaded up front: a store through a buffer reference may alias P, so the
     // compiler turns every later read of P into a vector load waited on in place (a dozen round trips at the end)
     const uint64_t luma_o = P.luma_o, chroma_o = P.chroma_o, outp = P.outp, hidden_o = P.hidden_o, pdl = P.pdl;
     const ivec2 obase = P.obase, osize = P.osize;
-    const int opitch = P.opitch, nw = P.nw, nh = P.nh, chw = P.chw;
+    const int opitch = P.opitch, nw = P.nw, nh = P.nh, chw = P.chw, ofmt = P.ofmt;
 #ifdef VIEWS
     const int odirect = P.odirect;
 #endif
@@ -198,27 +239,25 @@ void main() {
     int ox = r1 + tx, oy = r2 + ty;
 
     // render footprint of the tile, 4 texels of margin
-    precise float a0 = fma(float(r1) + 0.5, P.scale.x, P.jitofs.x);
-    precise float b0 = fma(float(r2) + 0.5, P.scale.y, P.jitofs.y);
-    precise float a1 = fma(float(r1 | 15) + 0.5, P.scale.x, P.jitofs.x);
-    precise float b1 = fma(float(r2 | 15) + 0.5, P.scale.y, P.jitofs.y);
-    int t0x = hl_round(a0) - 4, t0y = hl_round(b0) - 4;
-    int tw = hl_round(a1) + 4 - t0x + 1, th = hl_round(b1) + 4 - t0y + 1;
+    float a0 = fma(float(r1) + 0.5, P.scale.x, P.jitofs.x);
+    float b0 = fma(float(r2) + 0.5, P.scale.y, P.jitofs.y);
+    float a1 = fma(float(r1 | 15) + 0.5, P.scale.x, P.jitofs.x);
+    float b1 = fma(float(r2 | 15) + 0.5, P.scale.y, P.jitofs.y);
+    int t0x = HU(hl_round(a0) - 4), t0y = HU(hl_round(b0) - 4);
+    int tw = HU(hl_round(a1) + 4 - t0x + 1), th = HU(hl_round(b1) + 4 - t0y + 1);
 
     // exposure
     HlF32 E = HlF32(P.expo);
-    float e0 = hl_expo(E.v[3]), e1 = hl_expo(E.v[4]);
-    precise float f497 = P.expk.x * e1;
-    precise float f503 = P.expk.x * e0;
-    precise float f505 = P.expk1 * f503;
-    float k1 = f505 == 0.0 ? 1.0 : f505;
-    float k2 = divn(f503, f497);
-    precise float k2m1 = k2 - 1.0;
+    float e0 = hl_expo(HU(E.v[3])), e1 = hl_expo(HU(E.v[4]));
+    float f497 = P.expk.x * e1;
+    float f503 = P.expk.x * e0;
+    float f505 = P.expk1 * f503;
+    float k1 = HU(f505 == 0.0 ? 1.0 : f505);
+    float k2 = HU(divn(f503, f497));
+    float k2m1 = k2 - 1.0;
 
-    // tile: tone-mapped YCoCg + alpha, depth. row = i / tw through the f32 reciprocal: (i + 0.5) / tw is at least
-    // 0.5 / 24 away from an integer (i < 576, tw <= 24) and the product is off by far less, so the truncation is exact
-    // (an integer division by a non-constant is a ~15-instruction sequence)
-    float rtw = 1.0 / float(tw);
+    // tile: tone-mapped YCoCg + alpha, depth.
+    float rtw = HU(1.0 / float(tw));
     for (int i = tid; i < tw * th; i += 256) {
         int row = int((float(i) + 0.5) * rtw), col = i - row * tw;
         int x = col + t0x, y = row + t0y;
@@ -228,27 +267,25 @@ void main() {
 #else
         vec4 c = vec4(HlF16x4(hl_el(P.color, hl_mul16(cy, P.pitch) + cx, 8u)).v[0]);
 #endif
-        vec3 m = max(c.xyz, vec3(0.0));
-        precise float r4 = m.x * 0.25;
-        precise float g2 = m.y * 0.5;
-        precise float b4 = m.z * 0.25;
-        precise float Y = (r4 + g2) + b4;
-        precise float g0 = m.y * 0.0;
-        precise float Co = fma(m.x, 0.5, g0) - m.z * 0.5;
-        precise float Cg = (g2 - r4) - b4;
+        vec3 m = hl_fincol(c.xyz);
+        float r4 = m.x * 0.25;
+        float g2 = m.y * 0.5;
+        float b4 = m.z * 0.25;
+        float Y = (r4 + g2) + b4;
+        float Co = (m.x - m.z) * 0.5;
+        float Cg = (g2 - r4) - b4;
 #ifdef LDR
         f16vec4 sc = f16vec4(Y, Co, Cg, c.w);     // LDR: no exposure, no tone map
 #else
-        precise float Ye = k1 * Y;
+        float Ye = k1 * Y;
         float k = fwd_tm(Ye);
-        precise float ty_ = Ye * k;
-        precise float tco = (k1 * Co) * k;
-        precise float tcg = (k1 * Cg) * k;
+        float ty_ = Ye * k;
+        float tco = (k1 * Co) * k;
+        float tcg = (k1 * Cg) * k;
         f16vec4 sc = f16vec4(ty_, tco, tcg, c.w);
 #endif
         sColor[row * 24 + col] = sc;
-        sLum[row * 32 + col] = sc.x;
-        sLum[768 + col * 32 + row] = sc.x;
+        sLum[row * 24 + col] = sc.x;
         int dx = hl_clampi(P.drect.x, x, 0, P.drect.z), dy = hl_clampi(P.drect.y, y, 0, P.drect.w);
 #if !defined(MVHI) && defined(VIEWS)
         sDepth[row * 24 + col] = texelFetch(hl_views[HL_V_DEPTH], ivec2(dx, dy) + P.dorg, 0).x;
@@ -258,28 +295,10 @@ void main() {
     }
     barrier();
 
-    // network outputs at this pixel: sub-position (pdl pixel = 2x2 output pixels, network pixel = 2x2 of those)
-    precise float pxf = P.pdlscale.x * float(ox);
-    precise float pyf = P.pdlscale.y * float(oy);
-    int qx = int(pxf), qy = int(pyf);
-    int pbase = (hl_mul16(qy / 2, P.nw) + qx / 2) * 40 + ((qy & 1) * 2 + (qx & 1)) * 10;
-    HlF16 PD = HlF16(P.pdl);
-    float conf;
-    {   // sigmoid of channel 9 through the tanh Pade approximant
-        precise float v = float(HlF16(hl_el(P.pdl, pbase, 2u)).v[9]) * 0.5;
-        precise float sq = v * v;
-        precise float num = v * (sq + 27.0);
-        precise float den = fma(sq, 9.0, 27.0);
-        float t = divn(num, den);
-        precise float s = fma(t, 0.5, 0.5);
-        conf = v < -3.0 ? 0.0 : (v > 3.0 ? 1.0 : s);
-    }
-    float confs = hl_satn(conf);
-
     // motion
     float pcx = float(ox) + 0.5, pcy = float(oy) + 0.5;
-    precise float rxf = fma(pcx, P.scale.x, P.jitofs.x);
-    precise float ryf = fma(pcy, P.scale.y, P.jitofs.y);
+    float rxf = fma(pcx, P.scale.x, P.jitofs.x);
+    float ryf = fma(pcy, P.scale.y, P.jitofs.y);
     int rx = hl_round(rxf), ry = hl_round(ryf);
     vec2 prev;
 #ifdef MVHI
@@ -290,11 +309,9 @@ void main() {
 #else
         vec2 v = HlF32x2(hl_el(P.mv, hl_mul16(iy, P.mvpitch) + ix, 8u)).v[0];
 #endif
-        precise float vx = v.x + P.mvoff.x;
-        precise float vy = v.y + P.mvoff.y;
-        precise float px = fma(P.invscale.x, vx, pcx);
-        precise float py = fma(P.invscale.y, vy, pcy);
-        prev = vec2(px, py);
+        float vx = v.x + P.mvoff.x;
+        float vy = v.y + P.mvoff.y;
+        prev = vec2(fma(P.invscale.x, vx, pcx), fma(P.invscale.y, vy, pcy));
     }
 #else
     {
@@ -306,56 +323,100 @@ void main() {
         int dxo = o.x, dyo = o.y;
         int mx0 = P.mrect.x, my0 = P.mrect.y;
         int qmx = mx0 + rx + dxo, qmy = my0 + ry + dyo;
-        int ix = hl_clampi(mx0, qmx, 0, P.mrect.z);   // qmx > 0 ? min(qmx + mx0, z) : mx0
+        int ix = hl_clampi(mx0, qmx, 0, P.mrect.z);
         int iy = hl_clampi(my0, qmy, 0, P.mrect.w);
 #ifdef VIEWS
         vec2 v = texelFetch(hl_views[HL_V_MV], ivec2(ix, iy) + P.morg, 0).xy;
 #else
         vec2 v = HlF32x2(hl_el(P.mv, hl_mul16(iy, P.pitch) + ix, 8u)).v[0];
 #endif
-        precise float vx = v.x + P.mvoff.x;
-        precise float vy = v.y + P.mvoff.y;
-        precise float px = fma(P.invscale.x, vx, pcx);
-        precise float py = fma(P.invscale.y, vy, pcy);
-        prev = vec2(px, py);
+        float vx = v.x + P.mvoff.x;
+        float vy = v.y + P.mvoff.y;
+        prev = vec2(fma(P.invscale.x, vx, pcx), fma(P.invscale.y, vy, pcy));
     }
 #endif
-    precise float u01 = prev.x * P.uv01.x;
-    precise float v01 = prev.y * P.uv01.y;
+    float u01 = prev.x * P.uv01.x;
+    float v01 = prev.y * P.uv01.y;
     bool invalid = P.reset != 0 || u01 < 0.0 || u01 > 1.0 || v01 > 1.0 || v01 < 0.0;
-    precise float chu = prev.x * P.chuv.x;
-    precise float chv = P.chuv.y * prev.y;
-    vec4 hch = hl_bilin4(P.chroma, P.chw, P.chh, chu, chv);
 
     // luma history: sharpened Catmull-Rom at the 2x2 luma samples (2x resolution), 5x5 texels
     vec4 lh;    // samples (0,0), (1,0), (0,1), (1,1)
     {
-        precise float lx = fma(prev.x + -0.5, 2.0, 0.5);
-        precise float ly = fma(prev.y + -0.5, 2.0, 0.5);
-        precise float flx = floor(lx + -0.5);
-        precise float fly = floor(ly + -0.5);
-        precise float cx = flx + 0.5;
-        precise float cy = fly + 0.5;
+        float lx = fma(prev.x - 0.5, 2.0, 0.5);
+        float ly = fma(prev.y - 0.5, 2.0, 0.5);
+        float flx = floor(lx - 0.5);
+        float fly = floor(ly - 0.5);
         int i0 = int(flx), j0 = int(fly);
-        vec2 t = vec2(hl_satn(lx - cx), hl_satn(ly - cy));
-        precise vec2 t2 = t * t;
-        precise vec2 t3 = t * t2;
-        precise vec2 w0 = t2 - (t + t3) * 0.5;
-        precise vec2 w1 = (t3 * 1.5 - t2 * 2.5) + 1.0;
-        precise vec2 w3 = (t3 - t2) * 0.5;
-        precise vec2 w2 = ((1.0 - w0) - w1) - w3;
+        vec2 t = vec2(hl_satn(lx - (flx + 0.5)), hl_satn(ly - (fly + 0.5)));
+        vec2 t2 = t * t;
+        vec2 t3 = t * t2;
+        vec2 w0 = t2 - (t + t3) * 0.5;
+        vec2 w1 = (t3 * 1.5 - t2 * 2.5) + 1.0;
+        vec2 w3 = (t3 - t2) * 0.5;
+        vec2 w2 = ((1.0 - w0) - w1) - w3;
         vec2 aa = vec2(divn(w1.x, w1.x + w2.x), divn(w1.y, w1.y + w2.y));
-        precise vec2 bb = 1.0 - aa;
-        precise vec2 c0 = P.sharp * w0;
-        precise vec2 c1 = P.sharp * (w1 - aa);
-        precise vec2 c2 = P.sharp * (w2 - bb);
-        precise vec2 c3 = P.sharp * w3;
-        // texels L[r][c], r, c = -1..3 relative to (i0, j0)
+        vec2 bb = 1.0 - aa;
+        vec2 c0 = P.sharp * w0;
+        vec2 c1 = P.sharp * (w1 - aa);
+        vec2 c2 = P.sharp * (w2 - bb);
+        vec2 c3 = P.sharp * w3;
+        float h0[5], h1[5];
+#if defined(TEX_HIST) && TEX_HIST != 0
+        // Branchless streaming rows: soft-clamp all texels, track 3x3 clamp bounds incrementally in hi4/lo4 (no C3[3][3] array)
+        vec4 hi4 = vec4(-65504.0), lo4 = vec4(65504.0);
+#define HL_SC_(v_) min(v_, fma((v_) + uintBitsToFloat(0xBF7D70A4u), uintBitsToFloat(0x3A83126Fu), uintBitsToFloat(0x3F7D70A4u)))
+#define OSR_HL_ROW_F16(r_, v0_, v1_, v2_, v3_, v4_) {                                                         \
+            float rf0 = HL_SC_(float(v0_)), rf1 = HL_SC_(float(v1_)), rf2 = HL_SC_(float(v2_)),               \
+                  rf3 = HL_SC_(float(v3_)), rf4 = HL_SC_(float(v4_));                                         \
+            if ((r_) == 1) {                                                                                  \
+                hi4.x = max(rf1, rf2); hi4.y = max(rf2, rf3);                                                 \
+                lo4.x = min(rf1, rf2); lo4.y = min(rf2, rf3);                                                 \
+            } else if ((r_) == 2) {                                                                           \
+                float mx01 = max(rf1, rf2), mx12 = max(rf2, rf3);                                             \
+                float mn01 = min(rf1, rf2), mn12 = min(rf2, rf3);                                             \
+                hi4 = vec4(max(hi4.x, mx01), max(hi4.y, mx12), mx01, mx12);                                   \
+                lo4 = vec4(min(lo4.x, mn01), min(lo4.y, mn12), mn01, mn12);                                   \
+            } else if ((r_) == 3) {                                                                           \
+                hi4.z = max(hi4.z, max(rf1, rf2)); hi4.w = max(hi4.w, max(rf2, rf3));                         \
+                lo4.z = min(lo4.z, min(rf1, rf2)); lo4.w = min(lo4.w, min(rf2, rf3));                         \
+            }                                                                                                 \
+            h0[r_] = fma(c3.x, hl_satn(rf3), fma(c2.x, hl_satn(rf2), fma(c1.x, hl_satn(rf1),                \
+                     fma(c0.x, hl_satn(rf0), fma(aa.x, rf1, bb.x * rf2)))));                                  \
+            h1[r_] = fma(c3.x, hl_satn(rf4), fma(c2.x, hl_satn(rf3), fma(c1.x, hl_satn(rf2),                \
+                     fma(c0.x, hl_satn(rf1), fma(aa.x, rf2, bb.x * rf3)))));                                  \
+        }
+        const vec2 inv_l = 0.5 * P.chuv;
+        const float ux0 = float(i0) * inv_l.x, ux1 = float(i0 + 2) * inv_l.x, ux2 = float(i0 + 4) * inv_l.x;
+        {
+            const float uvy = float(j0) * inv_l.y;
+            const vec4 g0 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux0, uvy), 0);
+            const vec4 g1 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux1, uvy), 0);
+            const vec4 g2 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux2, uvy), 0);
+            OSR_HL_ROW_F16(0, float16_t(g0.w), float16_t(g0.z), float16_t(g1.w), float16_t(g1.z), float16_t(g2.w))
+            OSR_HL_ROW_F16(1, float16_t(g0.x), float16_t(g0.y), float16_t(g1.x), float16_t(g1.y), float16_t(g2.x))
+        }
+        {
+            const float uvy = float(j0 + 2) * inv_l.y;
+            const vec4 g0 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux0, uvy), 0);
+            const vec4 g1 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux1, uvy), 0);
+            const vec4 g2 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux2, uvy), 0);
+            OSR_HL_ROW_F16(2, float16_t(g0.w), float16_t(g0.z), float16_t(g1.w), float16_t(g1.z), float16_t(g2.w))
+            OSR_HL_ROW_F16(3, float16_t(g0.x), float16_t(g0.y), float16_t(g1.x), float16_t(g1.y), float16_t(g2.x))
+        }
+        {
+            const float uvy = float(j0 + 4) * inv_l.y;
+            const vec4 g0 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux0, uvy), 0);
+            const vec4 g1 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux1, uvy), 0);
+            const vec4 g2 = textureGather(sampler2D(hl_views[HL_V_LUMA], hl_lin_clamp), vec2(ux2, uvy), 0);
+            OSR_HL_ROW_F16(4, float16_t(g0.w), float16_t(g0.z), float16_t(g1.w), float16_t(g1.z), float16_t(g2.w))
+        }
+#undef HL_SC_
+#undef OSR_HL_ROW_F16
+#else
         float L[5][5];
-        bool lin = false;   // every texel in [0, 0.99): hl_satn is the identity on them (-0 aside)
+        bool lin = false;
         int lw2 = 2 * P.chw, lh2 = 2 * P.chh;
         if (i0 >= 1 && i0 + 3 < lw2 && j0 >= 1 && j0 + 3 < lh2) {
-            // all 25 texels inside: no clamp, one address per row and the columns as constant offsets
             float16_t V[5][5];
             float16_t vm = float16_t(0.0), vn = float16_t(0.0);
             for (int r = 0; r < 5; ++r) {
@@ -366,8 +427,8 @@ void main() {
                 HlU32 R = HlU32(hl_el(P.luma, e >> 1, 4u));
                 uint w0 = R.v[0], w1 = R.v[1], w2 = R.v[2];
                 if ((e & 1) != 0) w0 = (w0 >> 16) | (w1 << 16), w1 = (w1 >> 16) | (w2 << 16), w2 >>= 16;
-                const f16vec2 h0 = unpackFloat2x16(w0), h1 = unpackFloat2x16(w1);
-                const float16_t Rv[5] = {h0.x, h0.y, h1.x, h1.y, unpackFloat2x16(w2).x};
+                const f16vec2 h0_ = unpackFloat2x16(w0), h1_ = unpackFloat2x16(w1);
+                const float16_t Rv[5] = {h0_.x, h0_.y, h1_.x, h1_.y, unpackFloat2x16(w2).x};
 #define RV(c) Rv[c]
 #else
                 HlF16 R = HlF16(hl_el(P.luma, hl_mul16(j0 - 1 + r, lw2) + i0 - 1, 2u));
@@ -378,9 +439,8 @@ void main() {
                     vm = max(vm, V[r][c]);
                     vn = min(vn, V[r][c]);
                 }
+#undef RV
             }
-            // the soft clamp leaves every f16 texel below 0.99 as it is (f16 0x3BEB = 0.98975 and below: v < s),
-            // so it is only computed when a texel of the window reaches 0x3BEC (NaN texels stay NaN either way)
             for (int r = 0; r < 5; ++r)
                 for (int c = 0; c < 5; ++c) L[r][c] = float(V[r][c]);
             lin = !(vm >= uint16BitsToFloat16(0x3BECus)) && vn >= float16_t(0.0);
@@ -388,9 +448,9 @@ void main() {
                 for (int r = 0; r < 5; ++r)
                     for (int c = 0; c < 5; ++c) {
                         float v = L[r][c];
-                        precise float t = fma(v + uintBitsToFloat(0xBF7D70A4u), uintBitsToFloat(0x3A83126Fu),
-                                              uintBitsToFloat(0x3F7D70A4u));
-                        L[r][c] = min(v, t);
+                        float t_ = fma(v + uintBitsToFloat(0xBF7D70A4u), uintBitsToFloat(0x3A83126Fu),
+                                       uintBitsToFloat(0x3F7D70A4u));
+                        L[r][c] = min(v, t_);
                     }
             }
         } else {
@@ -398,84 +458,102 @@ void main() {
                 for (int c = 0; c < 5; ++c)
                     L[r][c] = luma_at(P, i0 - 1 + c, j0 - 1 + r);
         }
-        // horizontal pass, two positions (texels -1..2 and 0..3) per row
-        float h0[5], h1[5];
         if (lin) {
-            // the whole window in [0, 0.99): the clamps drop out and the two taps of each side fold, 4 FMAs per
-            // position instead of 6 and 4 clamps
-            precise vec2 d1 = c1 + aa;
-            precise vec2 d2 = c2 + bb;
+            vec2 d1 = c1 + aa;
+            vec2 d2 = c2 + bb;
             for (int r = 0; r < 5; ++r) {
-                precise float s0 = fma(c3.x, L[r][3], fma(d2.x, L[r][2], fma(d1.x, L[r][1], c0.x * L[r][0])));
-                precise float s1 = fma(c3.x, L[r][4], fma(d2.x, L[r][3], fma(d1.x, L[r][2], c0.x * L[r][1])));
-                h0[r] = s0;
-                h1[r] = s1;
+                h0[r] = fma(c3.x, L[r][3], fma(d2.x, L[r][2], fma(d1.x, L[r][1], c0.x * L[r][0])));
+                h1[r] = fma(c3.x, L[r][4], fma(d2.x, L[r][3], fma(d1.x, L[r][2], c0.x * L[r][1])));
             }
         } else
         for (int r = 0; r < 5; ++r) {
-            precise float s0 = fma(c3.x, hl_satn(L[r][3]), fma(c2.x, hl_satn(L[r][2]), fma(c1.x, hl_satn(L[r][1]),
-                               fma(c0.x, hl_satn(L[r][0]), fma(aa.x, L[r][1], bb.x * L[r][2])))));
-            precise float s1 = fma(c3.x, hl_satn(L[r][4]), fma(c2.x, hl_satn(L[r][3]), fma(c1.x, hl_satn(L[r][2]),
-                               fma(c0.x, hl_satn(L[r][1]), fma(aa.x, L[r][2], bb.x * L[r][3])))));
-            h0[r] = s0;
-            h1[r] = s1;
+            h0[r] = fma(c3.x, hl_satn(L[r][3]), fma(c2.x, hl_satn(L[r][2]), fma(c1.x, hl_satn(L[r][1]),
+                    fma(c0.x, hl_satn(L[r][0]), fma(aa.x, L[r][1], bb.x * L[r][2])))));
+            h1[r] = fma(c3.x, hl_satn(L[r][4]), fma(c2.x, hl_satn(L[r][3]), fma(c1.x, hl_satn(L[r][2]),
+                    fma(c0.x, hl_satn(L[r][1]), fma(aa.x, L[r][2], bb.x * L[r][3])))));
         }
+#endif
         vec4 lx4;
         for (int s = 0; s < 4; ++s) {
             int sx = s & 1, sy = s >> 1;
             float hr0 = sx == 0 ? h0[sy] : h1[sy], hr1 = sx == 0 ? h0[sy + 1] : h1[sy + 1];
             float hr2 = sx == 0 ? h0[sy + 2] : h1[sy + 2], hr3 = sx == 0 ? h0[sy + 3] : h1[sy + 3];
-            precise float v = fma(c3.y, hl_satn(hr3), fma(c2.y, hl_satn(hr2), fma(c1.y, hl_satn(hr1),
-                              fma(c0.y, hl_satn(hr0), fma(aa.y, hr1, bb.y * hr2)))));
+            float v = fma(c3.y, hl_satn(hr3), fma(c2.y, hl_satn(hr2), fma(c1.y, hl_satn(hr1),
+                      fma(c0.y, hl_satn(hr0), fma(aa.y, hr1, bb.y * hr2)))));
+#if defined(TEX_HIST) && TEX_HIST != 0
+            lx4[s] = max(min(v, hi4[s]), lo4[s]);
+#else
             float p00 = L[sy + 1][sx + 1], p10 = L[sy + 1][sx + 2], p01 = L[sy + 2][sx + 1], p11 = L[sy + 2][sx + 2];
             float hi = max(max(p00, p10), max(p01, p11)), lo = min(min(p00, p10), min(p01, p11));
             lx4[s] = max(min(v, hi), lo);
+#endif
         }
 #ifdef LDR
         lh = lx4;
 #else
-        // re-exposure: on the rational branches of both tone maps (x < 0.999, k2 x / (1 - x) < 1000) the two
-        // reciprocals fold into one, k2 x / (1 + (k2 - 1) x); the general form only for lanes with a sample outside
-        bool tails = false;
-        for (int s = 0; s < 4; ++s) {
-            float x = lx4[s];
-            precise float kx = k2 * x;
-            precise float om = 1.0 - x;
-            tails = tails || !(x < uintBitsToFloat(0x3F7FBE88u) && kx < om * 1000.0);
-            precise float xt = kx * rcpn(fma(k2m1, x, 1.0));
-            lh[s] = xt;
-        }
-        if (tails) {
+        // re-exposure: when previous and current exposure are identical (k2 == 1.0), tone map is unchanged
+        if (k2 == 1.0) {
+            lh = lx4;
+        } else {
+            bool tails = false;
             for (int s = 0; s < 4; ++s) {
                 float x = lx4[s];
-                precise float kx = k2 * x;
-                precise float om = 1.0 - x;
-                if (!(x < uintBitsToFloat(0x3F7FBE88u) && kx < om * 1000.0)) {
-                    precise float xe = k2 * (x * inv_tm(x));
-                    precise float xt = xe * fwd_tm(xe);
-                    lh[s] = xt;
+                float kx = k2 * x;
+                float om = 1.0 - x;
+                tails = tails || !(x < uintBitsToFloat(0x3F7FBE88u) && kx < om * 1000.0);
+                lh[s] = kx * rcpn(fma(k2m1, x, 1.0));
+            }
+            if (tails) {
+                for (int s = 0; s < 4; ++s) {
+                    float x = lx4[s];
+                    float kx = k2 * x;
+                    float om = 1.0 - x;
+                    if (!(x < uintBitsToFloat(0x3F7FBE88u) && kx < om * 1000.0)) {
+                        float xe = k2 * (x * inv_tm(x));
+                        lh[s] = xe * fwd_tm(xe);
+                    }
                 }
             }
         }
 #endif
     }
+
+    // chroma history + network outputs deferred past Catmull-Rom to cut live VGPRs across 9 textureGathers
+    float chu = prev.x * P.chuv.x;
+    float chv = P.chuv.y * prev.y;
+#if defined(TEX_HIST) && TEX_HIST != 0
+    vec4 hch = hl_bilin4_hw(HL_V_CHROMA, chu, chv);
+#else
+    vec4 hch = hl_bilin4(P.chroma, P.chw, P.chh, chu, chv);
+#endif
+
+    int qx = int(P.pdlscale.x * float(ox)), qy = int(P.pdlscale.y * float(oy));
+    int pbase = (hl_mul16(qy / 2, nw) + qx / 2) * 40 + ((qy & 1) * 2 + (qx & 1)) * 10;
+    float conf;
+    {   // sigmoid of channel 9 through the tanh Pade approximant
+        float v = float(HlF16(hl_el(pdl, pbase, 2u)).v[9]) * 0.5;
+        float sq = v * v;
+        float t = divn(v * (sq + 27.0), fma(sq, 9.0, 27.0));
+        float s = fma(t, 0.5, 0.5);
+        conf = v < -3.0 ? 0.0 : (v > 3.0 ? 1.0 : s);
+    }
+    float confs = hl_satn(conf);
+
     {
-        precise float chk = fma(confs, hch.z, fma(hch.x, hch.y, fma(lh.x, lh.y, lh.z * lh.w)));
+        float chk = fma(confs, hch.z, fma(hch.x, hch.y, fma(lh.x, lh.y, lh.z * lh.w)));
         invalid = invalid || !(abs(chk) < uintBitsToFloat(0x7F800000u));
     }
     bool nanfail = invalid;    // p7
     float cf = nanfail ? 1.0 : confs, age = nanfail ? 1.0 : hch.w;
-    precise float omage = 1.0 - age;
-    precise float blendc = fma(cf, omage, age);         // f343
-    precise float cf2 = cf * cf;
-    precise float omcf2 = 1.0 - cf2;
-    precise float agen = fma(age, omcf2, cf2);          // f344
-    precise float agen1 = agen + 1.0;
-    float agenew = max(divn(agen, agen1), P.alphamin);
+    float omage = 1.0 - age;
+    float blendc = fma(cf, omage, age);         // f343
+    float cf2 = cf * cf;
+    float agen = fma(age, 1.0 - cf2, cf2);      // f344
+    float agenew = max(divn(agen, agen + 1.0), P.alphamin);
 
     // current colour: bilinear of the tile at the pixel centre (f16 arithmetic)
-    precise float tcx = fma(pcx, P.scale.x, P.jitofs.x) - float(t0x);
-    precise float tcy = fma(pcy, P.scale.y, P.jitofs.y) - float(t0y);
+    float tcx = fma(pcx, P.scale.x, P.jitofs.x) - float(t0x);
+    float tcy = fma(pcy, P.scale.y, P.jitofs.y) - float(t0y);
     float hx = H(tcx), hy = H(tcy);
     int bx = int(floor(hx)), by = int(floor(hy));
     float fx = hl_satn(hsub(hx, float(bx))), fy = hl_satn(hsub(hy, float(by)));
@@ -489,7 +567,7 @@ void main() {
     }
 
     // filter table entry: two softsign channels binned 16x16, bright quad, low confidence, young history
-    HlF16 PB = HlF16(hl_el(P.pdl, pbase, 2u));
+    HlF16 PB = HlF16(hl_el(pdl, pbase, 2u));
     float p0 = float(PB.v[0]), p1 = float(PB.v[1]);
     float s0 = hdiv(p0, hadd(1.0, abs(p0))), s1 = hdiv(p1, hadd(1.0, abs(p1)));
     int bright = cb.x > uintBitsToFloat(0x3F4CCCCDu) ? 1 : 0;
@@ -504,15 +582,15 @@ void main() {
     f16vec4 e1h = LT.v[1];
     f16vec4 e0h = LT.v[0];
     vec4 e0v = vec4(e0h), e1v = vec4(e1h);
-    float qa = e0v.x, qc = e0v.y, qb = e0v.z, slope = e0v.w;
+    float slope = e0v.w;
     bool ymaj = float16BitsToUint16(e1h.x) == 0us;      // major axis = y (bit test, as the original)
     float gw = e1v.y, gb = e1v.z;
 
     // the 4 luma sample positions in tile coordinates (f16)
-    precise float sx0 = fma(float(2 * ox) + 0.5, P.hscale.x, P.jitofs.x) - float(t0x);
-    precise float sx1 = fma(float(2 * ox + 1) + 0.5, P.hscale.x, P.jitofs.x) - float(t0x);
-    precise float sy0 = fma(float(2 * oy) + 0.5, P.hscale.y, P.jitofs.y) - float(t0y);
-    precise float sy1 = fma(float(2 * oy + 1) + 0.5, P.hscale.y, P.jitofs.y) - float(t0y);
+    float sx0 = fma(float(2 * ox) + 0.5, P.hscale.x, P.jitofs.x) - float(t0x);
+    float sx1 = fma(float(2 * ox + 1) + 0.5, P.hscale.x, P.jitofs.x) - float(t0x);
+    float sy0 = fma(float(2 * oy) + 0.5, P.hscale.y, P.jitofs.y) - float(t0y);
+    float sy1 = fma(float(2 * oy + 1) + 0.5, P.hscale.y, P.jitofs.y) - float(t0y);
     // selected as f16 (two 32-bit selects per vector instead of four per vector and the conversions around them)
     f16vec4 lsx16 = f16vec4(sx0, sx1, sx0, sx1), lsy16 = f16vec4(sy0, sy0, sy1, sy1);
     f16vec4 smaj16 = ymaj ? lsy16 : lsx16, smin16 = ymaj ? lsx16 : lsy16;
@@ -521,7 +599,7 @@ void main() {
     float u = ymaj ? hy : hx, v = ymaj ? hx : hy;
     int i0 = int(floor(u));
     float16_t sl = float16_t(slope);
-    precise float16_t mc0 = float16_t(v) + (float16_t(float(i0 - 1)) - float16_t(u)) * sl;
+    float16_t mc0 = float16_t(v) + (float16_t(float(i0 - 1)) - float16_t(u)) * sl;
     f16vec4 acc, wsum, qmax, vmax;
     hl_filter(i0, mc0, sl, smin16, smaj16, e0h.x, e0h.z, e0h.y, ymaj, acc, wsum, qmax, vmax);
     vec4 ycur;
@@ -531,8 +609,6 @@ void main() {
     }
 
     // blend weights
-    // the two scales read into registers first: a select of the two loads becomes one vector load of the selected
-    // address per lane (64-bit address, waited on in place)
     float hcw = P.hc.w, hc2x = P.hc2.x;
     float majsc = ymaj ? hc2x : hcw, minsc = ymaj ? hcw : hc2x;
     vec4 rmaj = roundEven(smaj);
@@ -552,33 +628,44 @@ void main() {
     vec4 aluma = hsat(hfma(wfoot, vec4(hsub(bh, lo)), vec4(lo)));
 
     // new luma history
-    precise float prodc = ((cb.x * ycur.x) * ycur.y) * ycur.z * ycur.w;
+    float prodc = ((cb.x * ycur.x) * ycur.y) * ycur.z * ycur.w;
     bool bad = !(abs(prodc) < uintBitsToFloat(0x7F800000u));
     vec4 yc = bad ? vec4(0) : ycur;
     vec3 cbb = bad ? vec3(0) : cb.xyz;
     vec4 lprev = nanfail ? vec4(0) : lh;
     vec3 hprev = nanfail ? vec3(0) : hch.xyz;
-    precise vec4 lnew = fma(aluma, yc - lprev, lprev);
+    vec4 lnew = fma(aluma, yc - lprev, lprev);
     vec4 lst;
     for (int s = 0; s < 4; ++s) {
-        precise float t = fma(lnew[s] + uintBitsToFloat(0xBF7D70A4u), 1000.0, uintBitsToFloat(0x3F7D70A4u));
+        float t = fma(lnew[s] + uintBitsToFloat(0xBF7D70A4u), 1000.0, uintBitsToFloat(0x3F7D70A4u));
         lst[s] = lnew[s] < uintBitsToFloat(0x3F7D70A4u) ? lnew[s] : t;
     }
+#if defined(TEX_HIST) && TEX_HIST != 0
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox, 2 * oy), vec4(float(float16_t(lst.x)), 0.0, 0.0, 0.0));
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox + 1, 2 * oy), vec4(float(float16_t(lst.y)), 0.0, 0.0, 0.0));
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox, 2 * oy + 1), vec4(float(float16_t(lst.z)), 0.0, 0.0, 0.0));
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox + 1, 2 * oy + 1), vec4(float(float16_t(lst.w)), 0.0, 0.0, 0.0));
+#elif defined(OSR_RDNA2)
+    int lw = 2 * chw;
+    HlU32(hl_el(luma_o, (hl_mul16(2 * oy, lw) + 2 * ox) >> 1, 4u)).v[0] = packFloat2x16(f16vec2(lst.xy));
+    HlU32(hl_el(luma_o, (hl_mul16(2 * oy + 1, lw) + 2 * ox) >> 1, 4u)).v[0] = packFloat2x16(f16vec2(lst.zw));
+#else
     int lw = 2 * chw;
     HlF16x2(hl_el(luma_o, (hl_mul16(2 * oy, lw) + 2 * ox) >> 1, 4u)).v[0] = f16vec2(lst.xy);
     HlF16x2(hl_el(luma_o, (hl_mul16(2 * oy + 1, lw) + 2 * ox) >> 1, 4u)).v[0] = f16vec2(lst.zw);
+#endif
 
     // new chroma (as a ratio to luma), output colour
-    precise float omac = 1.0 - achroma;
-    precise float cy_ = fma(hprev.x, omac, achroma * cbb.x);
-    precise float cco = fma(hprev.y, omac, achroma * cbb.y);
-    precise float ccg = fma(hprev.z, omac, achroma * cbb.z);
+    float omac = 1.0 - achroma;
+    float cy_ = fma(hprev.x, omac, achroma * cbb.x);
+    float cco = fma(hprev.y, omac, achroma * cbb.y);
+    float ccg = fma(hprev.z, omac, achroma * cbb.z);
     float ri = rcpn(max(cy_, uintBitsToFloat(0x3727C5ACu)));
-    precise float rco = cco * ri;
-    precise float rcg = ccg * ri;
-    precise float ymean = (lnew.w + (lnew.z + (lnew.x + lnew.y))) * 0.25;
-    precise float oco = rco * ymean;
-    precise float ocg = rcg * ymean;
+    float rco = cco * ri;
+    float rcg = ccg * ri;
+    float ymean = ((lnew.x + lnew.y) + (lnew.z + lnew.w)) * 0.25;
+    float oco = rco * ymean;
+    float ocg = rcg * ymean;
 
     // output: inverse tone map, exposure undone, YCoCg -> RGB
     {
@@ -587,20 +674,30 @@ void main() {
 #else
         float k = inv_tm(ymean);
         float ie = rcpn(k1);
-        precise float Yo = ie * (ymean * k);
-        precise float Coo = ie * (oco * k);
-        precise float Cgo = ie * (ocg * k);
+        float Yo = ie * (ymean * k);
+        float Coo = ie * (oco * k);
+        float Cgo = ie * (ocg * k);
 #endif
-        precise float R = (Yo + Coo) - Cgo;
-        precise float G = Cgo + fma(Coo, 0.0, Yo);
-        precise float B = (Yo - Coo) - Cgo;
+        float R = (Yo + Coo) - Cgo;
+        float G = Yo + Cgo;
+        float B = (Yo - Coo) - Cgo;
         if (ox < osize.x && oy < osize.y) {
+            const f16vec4 px = hl_rz(vec4(hl_fin(R), hl_fin(G), hl_fin(B), cb.w));
+#ifdef OPACK   // *_p_v / *_p_tv: the game's RGBA8 / BGRA8 / RGB10A2 / R11G11B10F texture, the bits osr_pack would write
+            imageStore(hl_outs_p[0], obase + ivec2(ox, oy), osr_pack_value(ofmt, vec4(px)));
+#else
 #ifdef VIEWS
             // the f16 value stored as is (rgba16f UAV: the store conversion of an f16 value is exact)
-            if (odirect != 0) imageStore(hl_outs[0], obase + ivec2(ox, oy), vec4(f16vec4(R, G, B, cb.w)));
+            if (odirect != 0) imageStore(hl_outs[0], obase + ivec2(ox, oy), vec4(px));
             else
 #endif
-            HlF16x4(hl_el(outp, hl_mul16(obase.y + oy, opitch) + obase.x + ox, 8u)).v[0] = f16vec4(R, G, B, cb.w);
+            if (ofmt != 0) osr_pack_store(outp + uint64_t(uint(oy) * uint(opitch)), uint(ox), ofmt, vec4(px));
+#ifdef OSR_RDNA2
+            else HlU32x2(hl_el(outp, hl_mul16(obase.y + oy, opitch) + obase.x + ox, 8u)).v[0] = hl_pk4(px);
+#else
+            else HlF16x4(hl_el(outp, hl_mul16(obase.y + oy, opitch) + obase.x + ox, 8u)).v[0] = px;
+#endif
+#endif
         }
     }
 
@@ -608,18 +705,24 @@ void main() {
     {
         float l = max(ymean, 0.0);
         float e = uintBitsToFloat(0x3727C5ACu);
-        precise float t0 = ocg + -e;
+        float t0 = ocg - e;
         float m = t0 < -l ? (e - ocg) : l;
-        precise float t1 = (oco - ocg) + -e;
-        precise float m1v = (ocg - oco) + e;
+        float t1 = (oco - ocg) - e;
+        float m1v = (ocg - oco) + e;
         m = t1 < -m ? m1v : m;
-        precise float t2 = (-oco - ocg) + -e;
-        precise float m2v = (oco + ocg) + e;
+        float t2 = (-oco - ocg) - e;
+        float m2v = (oco + ocg) + e;
         m = t2 < -m ? m2v : m;
         float s = m > l ? divn(l, m) : 1.0;
-        precise float a = oco * s;
-        precise float b = ocg * s;
-        HlF16x4(hl_el(chroma_o, hl_mul16(oy, chw) + ox, 8u)).v[0] = f16vec4(l, a, b, hl_satn(agenew));
+        float a = oco * s;
+        float b = ocg * s;
+#if defined(TEX_HIST) && TEX_HIST != 0
+        imageStore(hl_outs[HL_O_CHROMA], ivec2(ox, oy), vec4(hl_rz(vec4(l, a, b, hl_satn(agenew)))));
+#elif defined(OSR_RDNA2)
+        HlU32x2(hl_el(chroma_o, hl_mul16(oy, chw) + ox, 8u)).v[0] = hl_pk4(hl_rz(vec4(l, a, b, hl_satn(agenew))));
+#else
+        HlF16x4(hl_el(chroma_o, hl_mul16(oy, chw) + ox, 8u)).v[0] = hl_rz(vec4(l, a, b, hl_satn(agenew)));
+#endif
     }
 
     // hidden state: per sub-position, mean of channels 3..7, normalised with 1
@@ -628,14 +731,17 @@ void main() {
         vec4 hm;
         for (int s = 0; s < 4; ++s) {
             int o = 10 * s + 3;
-            precise float t = (((float(HB.v[o]) + float(HB.v[o + 1])) + float(HB.v[o + 2])) + float(HB.v[o + 3])) +
-                              float(HB.v[o + 4]);
-            precise float m = t * uintBitsToFloat(0x3E4CCCCDu);
-            hm[s] = m;
+            float t = (((float(HB.v[o]) + float(HB.v[o + 1])) + float(HB.v[o + 2])) + float(HB.v[o + 3])) +
+                      float(HB.v[o + 4]);
+            hm[s] = t * uintBitsToFloat(0x3E4CCCCDu);
         }
-        precise float n2 = fma(hm.w, hm.w, fma(hm.z, hm.z, fma(hm.x, hm.x, hm.y * hm.y))) + 1.0;
+        float n2 = fma(hm.w, hm.w, fma(hm.z, hm.z, fma(hm.x, hm.x, hm.y * hm.y))) + 1.0;
         float rs = inversesqrt(n2);
-        precise vec4 o = hm * rs;
-        HlF16x4(hl_el(hidden_o, hl_mul16(oy, nw) + ox, 8u)).v[0] = f16vec4(o);
+        vec4 o = hm * rs;
+#ifdef OSR_RDNA2
+        HlU32x2(hl_el(hidden_o, hl_mul16(oy, nw) + ox, 8u)).v[0] = hl_pk4(hl_rz(o));
+#else
+        HlF16x4(hl_el(hidden_o, hl_mul16(oy, nw) + ox, 8u)).v[0] = hl_rz(o);
+#endif
     }
 }

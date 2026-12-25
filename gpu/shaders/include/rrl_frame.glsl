@@ -75,7 +75,10 @@ layout(set = 0, binding = 0) uniform texture2D rrl_views[16];
 layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[8];
 layout(set = 0, binding = 2) uniform sampler rrl_lin_clamp;
 #else
-layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[2];
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D rrl_outs[2];
+#ifdef OPACK
+layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs_p[2];   // the same UAVs, f32 data (osr_pack_value)
+#endif
 #endif
 #endif
 
@@ -89,5 +92,19 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlTexX {
     vec2 inv_internal;     // 384: 1 / internal size (5-tap hardware Catmull-Rom)
 };
 #define RTX RrlTexX(rrl_push.frame + 376ul)
+#endif
+#ifndef RRL_FEAT_HOIST
+#define RRL_FEAT_HOIST 1
+#endif
+#if RRL_FEAT_HOIST
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlFeatX {
+    vec2 s192;    // 392: internal / render
+    vec2 s184;    // 400: render / internal
+    vec2 inv_r;   // 408: 1 / render
+    vec2 dn;      // 416: 0.5 / down
+    vec2 inv_i;   // 424: 1 / internal
+    vec2 hs;      // 432: (internal / output) * mv_scale
+};
+#define RFX RrlFeatX(rrl_push.frame + 392ul)
 #endif
 #endif

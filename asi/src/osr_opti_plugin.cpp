@@ -451,6 +451,7 @@ void load_settings_from_host(const OptiPluginApi* api, OptiPlugin* plugin) {
         s.enabled = api->GetBool(plugin, "Enabled", true);
         s.fast = api->GetBool(plugin, "Fast", true);
         s.history_filter = api->GetBool(plugin, "HistoryFilter", false);
+        s.history_texture = api->GetBool(plugin, "HistoryTexture", true);
     }
     if (OPTI_API_HAS(api, GetString)) {
         char buf[1024]{};

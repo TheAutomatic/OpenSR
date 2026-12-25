@@ -15,6 +15,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Fa { float v
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer Ha { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4a { uvec4 v[]; };
 
+#include "osr_aco.glsl"
+
 // 8 floats as 8 f16 (float16_t() rounding) in one uvec4
 #define PK8(a0, a1, a2, a3, a4, a5, a6, a7) uvec4(packFloat2x16(f16vec2(a0, a1)), packFloat2x16(f16vec2(a2, a3)), packFloat2x16(f16vec2(a4, a5)), packFloat2x16(f16vec2(a6, a7)))
 

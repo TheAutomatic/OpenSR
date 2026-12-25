@@ -59,10 +59,11 @@ jobs:
       - name: Configure git safe.directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Build OpenSR ASI, RDNA4 & RDNA3 shaders, and release zip
+      - name: Build OpenSR ASI, RDNA4/RDNA3/RDNA2 shaders, and release zip
         env:
           OPENSR_CLEAN_STAGE: '1'
           OPENSR_BUILD_GFX11: '1'
+          OPENSR_BUILD_RDNA2: '1'
           OPENSR_SIGN: '1'
           OPENSR_PACKAGE_ZIP: '1'
           OPENSR_PACKAGE_NAME: ${{ inputs.package_name }}
@@ -74,7 +75,11 @@ jobs:
           set -euo pipefail
           printf '%s\0' \
             build/asi/stage/opensr-amd/shaders/*.spv \
-            build/asi/stage/opensr-amd/shaders-gfx11/*.spv | \
+            build/asi/stage/opensr-amd/shaders/radv/*.spv \
+            build/asi/stage/opensr-amd/shaders-gfx11/*.spv \
+            build/asi/stage/opensr-amd/shaders-gfx11/radv/*.spv \
+            build/asi/stage/opensr-amd/shaders-gfx103/*.spv \
+            build/asi/stage/opensr-amd/shaders-gfx103/radv/*.spv | \
             xargs -0 -n 1 -P "${OPENSR_BUILD_JOBS:-4}" \
               spirv-val --target-env vulkan1.3 --scalar-block-layout
           (cd dist && sha256sum -c *.sha256)

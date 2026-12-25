@@ -286,7 +286,6 @@ struct Screen {
 }  // namespace
 
 int main(int argc, char** argv) {
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // a missing DLL fails the run, no dialog
     if (argc < 10) {
         fprintf(stderr, "usage: osr_asi_smoke ngx|direct <kit> <rw> <rh> <ow> <oh> <frames> <jitter file> <out dir> [options]\n");
         return 2;
@@ -396,7 +395,7 @@ int main(int argc, char** argv) {
             shutdown1 = reinterpret_cast<ngx::PfnShutdown1>(GetProcAddress(host, "NVSDK_NGX_D3D12_Shutdown1"));
             wchar_t cwd[MAX_PATH];
             GetCurrentDirectoryW(MAX_PATH, cwd);
-            const ngx::Result ir = init(0x5e5e, cwd, g.dev, 0x15);
+            const ngx::Result ir = init(0x5e5e, cwd, g.dev, nullptr, 0x15);
             if (ngx::failed(ir)) throw std::runtime_error("NGX Init failed");
             if (ngx::failed(alloc(&p)) || !p) throw std::runtime_error("AllocateParameters failed");
             p->Set("Width", rw), p->Set("Height", rh), p->Set("OutWidth", ow), p->Set("OutHeight", oh);
@@ -559,8 +558,7 @@ int main(int argc, char** argv) {
 
         if (mode == "ngx") {
             if (ngx::failed(release(handle))) throw std::runtime_error("ReleaseFeature failed");
-            unsigned int remaining = 0;
-            if (shutdown1) shutdown1(g.dev, &remaining);
+            if (shutdown1) shutdown1(g.dev);
         } else {
             api.Destroy(ctx);
         }

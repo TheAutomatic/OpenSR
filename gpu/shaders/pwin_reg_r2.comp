@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RX 6000 (gfx103x) enc0 / dec0 (preset K, C = 32, H = 2): pwin_reg.comp's block with one token per lane in the
+// linears. gfx103x has no matrix instructions, and pwin_reg.comp's 16x16 fragments become v_dot2 sums with the A rows
+// read back through LDS (osr_frag.glsl: a store and 16 reads of 16 bytes per product). Here lane l of wave s holds
+// token 32 s + l with its 32 channels, so a weight is the same for the whole wave: the weights are in SGPRs and
+// every v_dot2 takes its pair from an SGPR, with no LDS and no shuffles (enc0 embedding, U_h = xn M_h^T, W1, W2, pdl
+// head). The positional attention x1[q] += sum_k P_h[q][k] U_h[k] runs with one channel per lane (P_h scalar, the lane's
+// U_h column through LDS) and its sum goes back to the token's lane through LDS. The decoder's up projection and the
+// encoder's merge keep pwin_reg.comp's fragment products (they mix the four tokens of a 2x2 block).
+// The same products and roundings as pwin_reg.comp, the sums in another order.
+// Defines: MODE (1 enc0 embedding, 2 decoder up + skip, CIN, IN32), FUSE_MERGE + NOUT, FUSE_PDL.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#include "osr_common.glsl"
+#if C != 32 || H != 2 || !defined(OSR_RDNA2)
+#error RX 6000 set, C = 32, H = 2
+#endif
+#if MODE == 2 && !defined(IN32)
+#error the decoder assumes IN32
+#endif
+// the decoder's staging and up projection on four waves; past them two go on, the others meet the barriers
+#if MODE == 2
+#define UPW 4
+#else
+#define UPW 2
+#endif
+layout(local_size_x = 32 * UPW) in;
+#define NTH (32 * UPW)
+#define FRAG_NSUB UPW
+#define FRAG_R2LDS 1
+#include "osr_frag.glsl"
+
+layout(push_constant) uniform PC {
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+} p;
+
+// A operands of the fragment products (pwin_block.comp layout, f16 units)
+#define AM(m, k, ld) ((((k) >> 4) * 256) + (m) * 16 + ((k) & 15))
+// one array of words: U_h as f16 pairs of tokens (2 kp, 2 kp + 1) by channel, [h][kp][c] at h 1024 + kp 32 + c; then
+// over it each wave's attention sums (f32, [q][c], 16-byte groups of channels xor q & 7) at s 1024; then the encoder's
+// merge tile (f16, AM layout over 4 C) at 0. The decoder's staging before them: the up tile's low resolution pixels
+// at UPIN and the tokens (f16 pairs, rows of RS words) at 0
+#define RS 20
+#define UPIN 1280
+shared uint S[2048];
+#define TW(q, c) ((q) * 32 + ((((c) >> 2) ^ ((q) & 7)) << 2) + ((c) & 3))
+
+#include "osr_lane.glsl"
+
+#if MODE == 2
+// osr_mma (osr_frag.glsl, FRAG_R2LDS) without its fences: the up projection's A rows through osr_as, one wave's own
+// slots, written and read back in program order (a wave's LDS operations run in order)
+float[8] upmma(f16vec2 a[4], float16_t b[8], float c[8]) {
+    uint bo[4], bx[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) bo[q] = packFloat2x16(f16vec2(b[2 * q], b[2 * q + 1])), bx[q] = subgroupShuffleXor(bo[q], 16u);
+    const bool hi = FH_ != 0u;
+    f16vec2 k0[4], k1[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) k0[q] = unpackFloat2x16(hi ? bx[q] : bo[q]), k1[q] = unpackFloat2x16(hi ? bo[q] : bx[q]);
+    const uint sb = 32u * gl_SubgroupID;
+    osr_as[sb + gl_SubgroupInvocationID] = uvec4(packFloat2x16(a[0]), packFloat2x16(a[1]), packFloat2x16(a[2]), packFloat2x16(a[3]));
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uint r = 8u * FH_ + uint(j);
+        const uvec4 l4 = osr_as[sb + r], u4 = osr_as[sb + r + 16u];
+        c[j] = osr_dot8(uint[4](u4.x, u4.y, u4.z, u4.w), k1, osr_dot8(uint[4](l4.x, l4.y, l4.z, l4.w), k0, c[j]));
+    }
+    return c;
+}
+#endif
+
+void main() {
+    const uint s = subgroupBroadcastFirst(gl_SubgroupID), lane = gl_SubgroupInvocationID;
+    const int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+    const int q = 32 * int(s) + int(lane);
+    const int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+    float acc[32];   // x1 of the lane's token, then the block's output
+    uint xn[16];     // the normalised token, f16 pairs
+#if MODE == 2
+    {   // decoder up projection + skip (pwin_reg.comp, the same products, order and roundings)
+        const uint tid = gl_LocalInvocationIndex;
+        const int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        U4a LO8 = U4a(p.in_), SK8 = U4a(p.skip);
+        [[unroll]] for (int it = 0; it < (2 * CIN + NTH - 1) / NTH; ++it) {
+            const uint i = (tid + uint(it * NTH)) % uint(2 * CIN);
+            const int m = int(i) / (CIN / 8), k8 = int(i) % (CIN / 8);
+            const int lx = reflect_i(bx + (m & 3), p.w / 2), ly = reflect_i(by + (m >> 2), p.h / 2);
+            const uvec4 d = LO8.v[(ly * (p.w / 2) + lx) * (CIN / 8) + k8];
+            const int o = UPIN + AM(m, 8 * k8, CIN) / 2;
+            S[o] = d.x, S[o + 1] = d.y, S[o + 2] = d.z, S[o + 3] = d.w;
+        }
+        [[unroll]] for (int it = 0; it < 8 * C / NTH; ++it) {
+            const uint i = tid + uint(it * NTH);
+            const int t = int(i) / (C / 8), c8 = int(i) % (C / 8);
+            const int X = 8 * wx + (t & 7) - p.sx, Y = 8 * wy + (t >> 3) - p.sy;
+            const uvec4 d = SK8.v[(reflect_i(Y, p.h) * p.w + reflect_i(X, p.w)) * (C / 8) + c8];
+            const int o = t * RS + 4 * c8;
+            S[o] = d.x, S[o + 1] = d.y, S[o + 2] = d.z, S[o + 3] = d.w;
+        }
+        barrier();
+        Fa UB = Fa(p.wb + p.o_bf);
+        for (int n0 = 16 * int(s); n0 < 4 * C; n0 += 16 * UPW) {
+            const float ub = UB.v[n0 + int(lane & 15u)];
+            float r[8] = CF(0.0);
+            // the fragments loaded here, not with coopMatLoad (a fence each, see upmma)
+            [[unroll]] for (int k = 0; k < CIN; k += 16) {
+                f16vec2 a[4];   // row l & 15, columns 8 (l >> 4) .. + 7
+                const int ra = UPIN + AM(0, k, CIN) / 2 + 8 * int(lane & 15u) + 4 * int(lane >> 4);
+                [[unroll]] for (int i = 0; i < 4; ++i) a[i] = unpackFloat2x16(S[ra + i]);
+                // column l & 15 (output n0 + (l & 15)), rows 8 (l >> 4) .. + 7: 8 f16 in a row of Wu
+                const uvec4 d = U4a(p.wb + uint64_t(p.o_wf + 2 * ((n0 + int(lane & 15u)) * CIN + k + 8 * int(lane >> 4)))).v[0];
+                float16_t b[8];
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    const f16vec2 v = unpackFloat2x16(d[i]);
+                    b[2 * i] = v.x, b[2 * i + 1] = v.y;
+                }
+                r = upmma(a, b, r);
+            }
+            // lane l: outputs n0 + (l & 15) of pixels 8 (l >> 4) .. + 7; lanes l, l ^ 1 hold channels c, c ^ 1 of the
+            // same tokens: each adds the skip to a pair (word) of its own, the even lane elements 0..3, the odd 4..7
+            const int n = n0 + int(lane & 15u), pos = n / C, c = n % C;
+            const int q0 = 32 * int(lane >> 4) + 8 * (pos >> 1) + (pos & 1);
+            const bool od = (lane & 1u) != 0u;
+            [[unroll]] for (int i = 0; i < 4; ++i) {
+                const float o = subgroupShuffleXor(od ? r[i] + ub : r[i + 4] + ub, 1u);
+                const int e = od ? i + 4 : i;
+                const float lo = od ? o : r[i] + ub, hi = od ? r[i + 4] + ub : o;
+                const int x = (q0 + 16 * (e >> 2) + 2 * (e & 3)) * RS + (c >> 1);
+                const vec2 sk = vec2(unpackFloat2x16(S[x]));
+                S[x] = packFloat2x16(f16vec2(lo + sk.x, hi + sk.y));
+            }
+        }
+        barrier();
+    }
+    if (s >= 2u) {   // the compute waves' barriers: tokens read, U written, U read
+        barrier();
+        barrier();
+        barrier();
+        return;
+    }
+    {   // the token from the staging, + bo; RMSNorm
+        float ss = 0.0;
+        uint t[16];
+        [[unroll]] for (int j = 0; j < 16; ++j) t[j] = S[q * RS + j];
+        [[unroll]] for (int j = 0; j < 16; ++j) {
+            const vec2 v = vec2(unpackFloat2x16(t[j]));
+            acc[2 * j] = v.x + wf32(p.o_bo, 2 * j), acc[2 * j + 1] = v.y + wf32(p.o_bo, 2 * j + 1);
+            ss += v.x * v.x, ss += v.y * v.y;
+        }
+        const float rs = inversesqrt(ss / float(C));
+        [[unroll]] for (int j = 0; j < 16; ++j) { const vec2 v = vec2(unpackFloat2x16(t[j])) * rs; xn[j] = PKO(v.x, v.y); }
+    }
+    barrier();   // every token read: U goes over the staging
+#else
+    {   // enc0 embedding: e = relu(We x + be) rounded to f16, x1 = e + bo; RMSNorm
+        const uvec4 d0 = U4a(p.in_).v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * 2];
+        const uvec4 d1 = U4a(p.in_).v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * 2 + 1];
+        const uint x[8] = uint[8](d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w);
+        float ss = 0.0, v[32];
+        uint e[16];
+        [[unroll]] for (int c = 0; c < 32; ++c) v[c] = wf32(p.o_be, c);
+        ROWS(v, 32, p.o_g1 / 16, 2, x, 8)
+        [[unroll]] for (int c = 0; c < 32; ++c) {
+            v[c] = float(float16_t(max(v[c], 0.0)));
+            acc[c] = v[c] + wf32(p.o_bo, c);
+            ss += v[c] * v[c];
+        }
+        [[unroll]] for (int j = 0; j < 16; ++j) e[j] = packFloat2x16(f16vec2(v[2 * j], v[2 * j + 1]));
+        const float rs = inversesqrt(ss / float(C));
+        [[unroll]] for (int j = 0; j < 16; ++j) { const vec2 v = vec2(unpackFloat2x16(e[j])) * rs; xn[j] = PKO(v.x, v.y); }
+    }
+#endif
+    // U_h = xn M_h^T (f16), stored as pairs of tokens: the even lane of a pair writes channels 0..15, the odd 16..31
+    {
+        const bool od = (lane & 1u) != 0u;
+        [[dont_unroll]] for (int hh = 0; hh < H; ++hh) {
+            float u[32];
+            [[unroll]] for (int c = 0; c < 32; ++c) u[c] = 0.0;
+            [[unroll]] for (int j = 0; j < 16; ++j) xn[j] += ZERO;
+            ROWS(u, 32, p.o_wo / 16 + 32 * hh * 4, 4, xn, 16)
+            uint wv[16];
+            [[unroll]] for (int j = 0; j < 16; ++j) {
+                const float o = subgroupShuffleXor(od ? u[j] : u[j + 16], 1u);
+                wv[j] = od ? packFloat2x16(f16vec2(o, u[j + 16])) : packFloat2x16(f16vec2(u[j], o));
+            }
+            const int b = hh * 1024 + (q >> 1) * 32 + (od ? 16 : 0);
+            [[unroll]] for (int j = 0; j < 16; ++j) S[b + j] = wv[j];
+        }
+    }
+    barrier();
+    {   // attention, lane = channel c: o[i] = sum_h sum_k P_h[32 s + i][k] U_h[k][c], P_h scalar
+        float o[32];
+        [[unroll]] for (int i = 0; i < 32; ++i) o[i] = 0.0;
+        [[dont_unroll]] for (int hh = 0; hh < H; ++hh) {
+            ROWS_SS(o, 32, p.o_tab / 16 + (64 * hh + 32 * int(s)) * 8, 8, hh * 1024 + int(lane), 32, 32)
+        }
+        barrier();   // every U read: the sums go over it
+        [[unroll]] for (int i = 0; i < 32; ++i) S[int(s) * 1024 + TW(i, int(lane))] = floatBitsToUint(o[i]);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (int g = 0; g < 8; ++g) {
+            const int b = int(s) * 1024 + int(lane) * 32 + ((g ^ int(lane & 7u)) << 2);
+            [[unroll]] for (int k = 0; k < 4; ++k) acc[4 * g + k] += uintBitsToFloat(S[b + k]);
+        }
+    }
+    // MLP: x1 (f16) once, acc += b2, then per chunk of 32 neurons h = gelu(W1 x1 + b1) (f16) and acc += W2 h; x1 and h in
+    // the wave's own part of S (its sums are read), so that the products are small loops
+    const int so = int(s) * 1024 + int(lane) * 32;
+    {
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (int j = 0; j < 16; ++j) S[so + j] = packFloat2x16(f16vec2(acc[2 * j], acc[2 * j + 1]));
+        [[unroll]] for (int c = 0; c < 32; ++c) acc[c] += wf32(p.o_b2, c);
+        [[dont_unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+            float h[32];
+            [[unroll]] for (int c = 0; c < 32; ++c) h[c] = 0.0;
+            ROWS_S(h, 32, p.o_w1 / 16 + n0 * 4, 4, so, 16)
+            [[unroll]] for (int j = 0; j < 16; ++j)
+                S[so + 16 + j] = packFloat2x16(f16vec2(gelu_poly(h[2 * j] + wf32(p.o_b1, n0 + 2 * j)), gelu_poly(h[2 * j + 1] + wf32(p.o_b1, n0 + 2 * j + 1))));
+            ROWS_S(acc, 32, p.o_w2 / 16 + n0 / 8, 16, so + 16, 16)
+        }
+    }
+    const bool inside = Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h;
+#ifdef FUSE_PDL
+    {   // pdl head on x rounded to f16: 40 outputs of the lane's token
+        [[unroll]] for (int j = 0; j < 16; ++j) S[so + j] = packFloat2x16(f16vec2(acc[2 * j], acc[2 * j + 1]));
+        float a[40];
+        [[unroll]] for (int c = 0; c < 40; ++c) a[c] = wf32(p.o_bp, c);
+        ROWS_S(a, 40, p.o_wp / 16, 4, so, 16)
+        uint ov[20];
+        [[unroll]] for (int j = 0; j < 20; ++j) ov[j] = packFloat2x16(f16vec2(a[2 * j], a[2 * j + 1]));
+        if (inside) {
+            U4a O = U4a(p.out2 + uint64_t(uint(Yi * p.w + Xi) * 80u));
+            [[unroll]] for (int j = 0; j < 5; ++j) O.v[j] = uvec4(ov[4 * j], ov[4 * j + 1], ov[4 * j + 2], ov[4 * j + 3]);
+        }
+    }
+#else
+    {   // the output, and the merge tile (pixel 4 (q >> 4) + (q & 7) / 2, position 2 ((q >> 3) & 1) + (q & 1))
+        uvec4 d[4];
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            d[j] = PK8(acc[8 * j], acc[8 * j + 1], acc[8 * j + 2], acc[8 * j + 3], acc[8 * j + 4], acc[8 * j + 5], acc[8 * j + 6], acc[8 * j + 7]);
+        if (inside) {
+            U4a O = U4a(p.out_ + uint64_t(uint(Yi * p.w + Xi) * 64u));
+            [[unroll]] for (int j = 0; j < 4; ++j) O.v[j] = d[j];
+        }
+#ifdef FUSE_MERGE
+        barrier();   // every wave's sums read: the merge tile goes over them
+        const int m = ((q >> 4) << 2) + ((q & 7) >> 1), ps = ((q >> 3) & 1) * 2 + (q & 1);
+        [[unroll]] for (int j = 0; j < 4; ++j) {
+            const int o = AM(m, ps * C + 8 * j, 4 * C) / 2;
+            S[o] = d[j].x, S[o + 1] = d[j].y, S[o + 2] = d[j].z, S[o + 3] = d[j].w;
+        }
+#endif
+    }
+#endif
+#ifdef FUSE_MERGE
+    // merge 2x2 (pwin_reg.comp, the same products and order): out^T = Wm A^T, lane l outputs n0 + 8 (l >> 4) .. + 7 of
+    // low resolution pixel l & 15
+    barrier();
+    {
+        Ha WF = Ha(p.wb);
+        Fa MBIAS = Fa(p.wb + p.o_bf);
+        const int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        for (int n0 = 16 * int(s); n0 < NOUT; n0 += 16 * UPW) {
+            float r[8] = CF(0.0);
+            [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
+                f16vec2 a[4];
+                float16_t b[8];
+                coopMatLoad(a, WF.v, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, RM);
+                coopMatLoad(b, S, AM(0, k, 4 * C) / 2, 8, CM);
+                r = coopMatMulAdd(a, b, r);
+            }
+            const int m = int(lane & 15u), n = n0 + 8 * int(lane >> 4);
+            const int px = bx + (m & 3), py = by + (m >> 2);
+            if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(r[0] + MBIAS.v[n], r[1] + MBIAS.v[n + 1],
+                    r[2] + MBIAS.v[n + 2], r[3] + MBIAS.v[n + 3], r[4] + MBIAS.v[n + 4], r[5] + MBIAS.v[n + 5], r[6] + MBIAS.v[n + 6], r[7] + MBIAS.v[n + 7]);
+        }
+    }
+#endif
+}

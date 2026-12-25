@@ -8,6 +8,8 @@
 //   OptiPluginApi v3 host, verifies RegisterProvider("OpenSR", OptiProvider_Dlss) returns true,
 //   drives GetProc -> Init_Ext -> CreateFeature -> EvaluateFeature (with real GPU queue submit!) ->
 //   ReleaseFeature (proving GPU fence retirement!) -> Shutdown1 (2-arg) -> FreeLibrary clean unload.
+// Mode 3 ("retire"): as direct-asi, then contexts released while their list was thrown away, destroyed, wrapped by another
+//   layer or still queued: what is freed and when, by the adapter's video memory.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -60,6 +62,7 @@ float h2f(uint16_t x) {
 
 struct Gpu {
     ID3D12Device* dev = nullptr;
+    IDXGIAdapter3* mem = nullptr;
     ID3D12CommandQueue* q = nullptr;
     ID3D12CommandAllocator* ca = nullptr;
     ID3D12GraphicsCommandList* cl = nullptr;
@@ -85,6 +88,7 @@ struct Gpu {
         f->Release();
         if (!ad) throw std::runtime_error("no hardware adapter");
         check_hr(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "D3D12CreateDevice");
+        check_hr(ad->QueryInterface(IID_PPV_ARGS(&mem)), "IDXGIAdapter3");
         ad->Release();
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -160,6 +164,7 @@ struct Gpu {
         if (ca) ca->Release();
         if (fence) fence->Release();
         if (q) q->Release();
+        if (mem) mem->Release();
         if (dev) dev->Release();
     }
 };
@@ -177,7 +182,11 @@ struct MockOptiHost {
 };
 static MockOptiHost g_mock_host;
 
-static bool host_reg_tab(OptiPlugin*, const char* name, const char*, OptiDrawTabFn, void*) {
+static OptiDrawTabFn g_draw = nullptr;
+static bool g_click_fast = false;   // the next draw toggles the fast profile: every context is remade
+
+static bool host_reg_tab(OptiPlugin*, const char* name, const char*, OptiDrawTabFn draw, void*) {
+    g_draw = draw;
     g_mock_host.tab_registered = true;
     std::printf("[mock-host] RegisterTab(\"%s\") -> true\n", name ? name : "");
     return true;
@@ -188,7 +197,12 @@ static void host_nop_b(bool) {}
 static bool host_ret_false(void) { return false; }
 static void host_nop_col(float, float, float, float, const char*) {}
 static bool host_btn(const char*) { return false; }
-static bool host_chk(const char*, bool*) { return false; }
+static bool host_chk(const char* label, bool* v) {
+    if (!g_click_fast || !std::strstr(label, "##osr_fast")) return false;
+    g_click_fast = false;
+    *v = !*v;
+    return true;
+}
 static bool host_combo(const char*, int32_t*, const char* const*, int32_t, const bool*) { return false; }
 static bool host_get_b(OptiPlugin*, const char* k, bool def) {
     auto it = g_mock_host.bools.find(k ? k : "");
@@ -382,7 +396,194 @@ FrameSummary evaluate_and_verify(Gpu& g, uint32_t rw, uint32_t rh, uint32_t ow, 
     return last;
 }
 
-int run_direct_asi(const char* asi_path, const char* preset_str, int frames) {
+// A layer's command list: every method goes on to the real one. With `closed` it takes no private data.
+struct WrappedList {
+    void** vtbl;
+    ID3D12GraphicsCommandList* real;
+    WrappedList(ID3D12GraphicsCommandList* l, bool closed) : real(l) {
+        constexpr int kSlots = 86;
+        auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096 + kSlots * 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        vtbl = reinterpret_cast<void**>(code);
+        for (int i = 0; i < kSlots; ++i) {
+            uint8_t* c = code + 4096 + i * 16;
+            vtbl[i] = c;
+            const uint32_t off = i * 8;
+            const uint8_t go[] = {0x48, 0x8b, 0x49, 0x08, 0x48, 0x8b, 0x01, 0xff, 0xa0};   // rcx = real; jmp [vtable + off]
+            const uint8_t no[] = {0xb8, 0x05, 0x40, 0x00, 0x80, 0xc3};                     // return E_FAIL
+            if (closed && i >= 3 && i <= 5) std::memcpy(c, no, sizeof no);
+            else std::memcpy(c, go, sizeof go), std::memcpy(c + sizeof go, &off, 4);
+        }
+    }
+    ID3D12GraphicsCommandList* get() { return reinterpret_cast<ID3D12GraphicsCommandList*>(this); }
+};
+
+void retire_cases(Gpu& g, NVSDK_NGX_Parameter* p,
+                  NVSDK_NGX_Result (OSR_NGX_MSABI* create)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**),
+                  NVSDK_NGX_Result (OSR_NGX_MSABI* eval)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*),
+                  NVSDK_NGX_Result (OSR_NGX_MSABI* release)(NVSDK_NGX_Handle*)) {
+    const auto SRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const uint32_t rw = 640, rh = 360, ow = 1280, oh = 720;
+    p->Set("Color", g.tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, SRV));
+    p->Set("Depth", g.tex(rw, rh, DXGI_FORMAT_R32_FLOAT, SRV));
+    p->Set("MotionVectors", g.tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, SRV));
+    p->Set("ExposureTexture", g.tex(1, 1, DXGI_FORMAT_R32_FLOAT, SRV));
+    p->Set("Output", g.tex(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+
+    const auto mb = [&] {
+        DXGI_QUERY_VIDEO_MEMORY_INFO i{};
+        check_hr(g.mem->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &i), "QueryVideoMemoryInfo");
+        return double(i.CurrentUsage) / 1048576.0;
+    };
+    const auto idle = [&] { for (int i = 0; i < 4; ++i) g.submit_and_wait(); };   // the frames that go on
+    const auto feature = [&] {
+        NVSDK_NGX_Handle* h = nullptr;
+        if (NVSDK_NGX_FAILED(create(g.cl, NVSDK_NGX_Feature_SuperSampling, p, &h))) throw std::runtime_error("CreateFeature failed");
+        return h;
+    };
+    const auto record = [&](ID3D12GraphicsCommandList* l, NVSDK_NGX_Handle* h) {
+        if (NVSDK_NGX_FAILED(eval(l, h, p, nullptr))) throw std::runtime_error("EvaluateFeature failed");
+    };
+    const auto live = [&] {   // a context that has run
+        NVSDK_NGX_Handle* h = feature();
+        record(g.cl, h);
+        g.submit_and_wait();
+        return h;
+    };
+    struct List {
+        ID3D12CommandAllocator* ca = nullptr;
+        ID3D12GraphicsCommandList* cl = nullptr;
+        void gone() { cl->Release(), ca->Release(); }
+    };
+    const auto list = [&] {
+        List l;
+        check_hr(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&l.ca)), "allocator");
+        check_hr(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, l.ca, nullptr, IID_PPV_ARGS(&l.cl)), "list");
+        return l;
+    };
+    const auto run = [&](ID3D12GraphicsCommandList* l) {
+        ID3D12CommandList* x = l;
+        g.q->ExecuteCommandLists(1, &x);
+    };
+
+    for (auto t : {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE}) {
+        D3D12_COMMAND_QUEUE_DESC qd{t};
+        ID3D12CommandQueue* q = nullptr;
+        check_hr(g.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q)), "queue");
+        std::printf("queue type %d: ExecuteCommandLists at %p\n", int(t), (*reinterpret_cast<void***>(q))[10]);
+        q->Release();
+    }
+    release(live());   // what stays for good (weights, pipelines) is there from now on
+    idle();
+    const double base = mb();
+    NVSDK_NGX_Handle* h = live();
+    const double one = mb() - base;
+    release(h);
+    idle();
+    std::printf("one context: %.1f MB; released after running: %+.1f MB left\n", one, mb() - base);
+    int bad = 0;
+    // contexts still in video memory beyond `others`
+    const auto expect = [&](const char* what, int want, int others = 0) {
+        const double left = mb() - base;
+        const int n = int(std::lround(left / one)) - others;
+        std::printf("%-78s %7.1f MB left, %d held, expected %d  %s\n", what, left, n, want, n == want ? "ok" : "WRONG");
+        bad += n != want;
+    };
+
+    h = live();
+    List l = list();
+    record(l.cl, h);
+    l.cl->Close();
+    check_hr(l.cl->Reset(l.ca, nullptr), "Reset");
+    release(h);
+    idle();
+    expect("A1 list reset unexecuted and kept, context released", 1);
+    l.cl->Close();
+    run(l.cl);
+    idle();
+    expect("A2 the same list used again and executed", 0);
+    l.gone();
+
+    h = live();
+    l = list();
+    record(l.cl, h);
+    l.cl->Close();
+    check_hr(l.cl->Reset(l.ca, nullptr), "Reset");
+    l.cl->Close();
+    l.gone();
+    release(h);
+    idle();
+    expect("B  list reset unexecuted and destroyed, context released", 0);
+    int held = int(std::lround((mb() - base) / one));
+
+    h = live();
+    l = list();
+    WrappedList w(l.cl, false);
+    record(w.get(), h);
+    l.cl->Close();
+    run(l.cl);
+    idle();
+    release(h);
+    idle();
+    expect("C  list wrapped by another layer, executed, context released", 0, held);
+    held = int(std::lround((mb() - base) / one));
+
+    h = live();
+    List d = list();
+    WrappedList wc(d.cl, true);
+    record(wc.get(), h);
+    d.cl->Close();
+    run(d.cl);
+    idle();
+    release(h);
+    idle();
+    expect("D  the same, the layer takes no private data: nothing proves it ran", 1, held);
+    d.gone();
+    idle();
+    expect("D2 and that list destroyed", 1, held);
+    held = int(std::lround((mb() - base) / one));
+
+    h = live();
+    ID3D12Fence* gate = nullptr;
+    check_hr(g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)), "gate");
+    List e = list(), empty = list();
+    record(e.cl, h);
+    e.cl->Close(), empty.cl->Close();
+    check_hr(g.q->Wait(gate, 1), "Wait");
+    run(e.cl);
+    e.cl->Release();   // the allocator stays until the GPU is done
+    release(h);
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    ID3D12CommandQueue* other = nullptr;
+    check_hr(g.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&other)), "queue");
+    ID3D12CommandList* el = empty.cl;
+    for (int i = 0; i < 4; ++i) other->ExecuteCommandLists(1, &el), Sleep(20);
+    expect("E1 list queued behind a fence and destroyed, context released", 1, held);
+    check_hr(gate->Signal(1), "Signal");
+    idle();
+    expect("E2 the GPU got through it", 0, held);
+    e.ca->Release();
+    empty.gone();
+    other->Release();
+    gate->Release();
+
+    h = live();
+    l = list();
+    record(l.cl, h);
+    l.cl->Close();
+    l.gone();
+    g_click_fast = true;
+    g_draw(nullptr);
+    record(g.cl, h);
+    g.submit_and_wait();
+    idle();
+    expect("F  list destroyed unexecuted, settings changed (the new context counts)", 1, held);
+    release(h);
+    idle();
+    if (bad) throw std::runtime_error(std::to_string(bad) + " cases wrong");
+    std::printf("[PASS] retire\n");
+}
+
+int run_direct_asi(const char* asi_path, const char* preset_str, int frames, bool retire = false) {
     std::printf("=== Mode: direct-asi (%s, preset=%s, frames=%d) ===\n", asi_path, preset_str, frames);
     g_mock_host = {};
     g_mock_host.strings["Preset"] = preset_str;
@@ -478,6 +679,13 @@ int run_direct_asi(const char* asi_path, const char* preset_str, int frames) {
     p->Set("OutHeight", oh);
     p->Set("PerfQualityValue", int(NVSDK_NGX_PerfQuality_Value_MaxQuality));
     p->Set("DLSS.Feature.Create.Flags", int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+
+    if (retire) {
+        retire_cases(g, p, p_create, p_eval, p_rel);
+        unsigned int left = 999;
+        p_shut1(g.dev, &left);
+        return 0;
+    }
 
     NVSDK_NGX_Handle* handle = nullptr;
     const NVSDK_NGX_Result cr = p_create(g.cl, NVSDK_NGX_Feature_SuperSampling, p, &handle);
@@ -579,11 +787,12 @@ int main(int argc, char** argv) {
             const int frames = argc >= 5 ? std::atoi(argv[4]) : 4;
             return run_direct_asi(asi, preset, frames);
         }
+        if (argc >= 3 && std::strcmp(argv[1], "retire") == 0) return run_direct_asi(argv[2], argc >= 4 ? argv[3] : "K", 0, true);
         if (argc >= 2 && std::strcmp(argv[1], "optiscaler") == 0) {
             const int frames = argc >= 3 ? std::atoi(argv[2]) : 4;
             return run_optiscaler_host(frames);
         }
-        std::fprintf(stderr, "usage: test_optiscaler_harness direct-asi <asi_path> [K|L|M] [frames] | optiscaler [frames]\n");
+        std::fprintf(stderr, "usage: test_optiscaler_harness direct-asi <asi_path> [K|L|M] [frames] | retire <asi_path> [K|L|M] | optiscaler [frames]\n");
         return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
