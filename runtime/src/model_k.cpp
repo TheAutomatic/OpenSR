@@ -144,7 +144,7 @@ struct ModelK : Model {
             const bool tex_off = getenv("OSR_K_NO_TEX") != nullptr || (GetEnvironmentVariableA("OSR_K_TEX", v, sizeof v) && v[0] == '0');
             tex = c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk() && !tex_off;
         }
-        wave32 = c.rdna3 || c.rdna2 || getenv("OSR_K_WAVE32") != nullptr;
+        wave32 = c.rdna3 || c.rdna2 || c.gpu->vk() || getenv("OSR_K_WAVE32") != nullptr;
         if (tex) {
             for (int i = 0; i < 2; ++i) {
                 chroma[i] = c.gpu->create_tex(ow16, oh16, DXGI_FORMAT_R16G16B16A16_FLOAT);
