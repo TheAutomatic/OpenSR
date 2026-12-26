@@ -472,6 +472,14 @@ struct RetiringOsr {
     void* osr = nullptr;
 };
 
+struct HotfixBarriers {
+    D3D12_RESOURCE_STATES color = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_STATES motion = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_STATES depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_STATES exposure = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_STATES output = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+};
+
 struct FeatureCtx {
     uint64_t uid = 0;
     unsigned int handle_id = 0;
@@ -487,6 +495,7 @@ struct FeatureCtx {
     bool unreal = false;
     bool warn_ldr = false;
     bool no_grow = false;
+    HotfixBarriers barriers{};
     uint64_t frames = 0;
     uint64_t last_submitted_val = 0;
     uint32_t pending_unsubmitted = 0;
@@ -786,6 +795,18 @@ D3D12_RESOURCE_STATES hotfix_barrier(const char* key, D3D12_RESOURCE_STATES fall
     return (n >= 0 && end && *end == '\0') ? D3D12_RESOURCE_STATES(n) : fallback;
 }
 
+HotfixBarriers load_hotfix_barriers(bool unreal) {
+    const auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const auto kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    return {
+        hotfix_barrier("ColorResourceBarrier", unreal ? D3D12_RESOURCE_STATE_RENDER_TARGET : kRead),
+        hotfix_barrier("MotionVectorResourceBarrier", unreal ? kUav : kRead),
+        hotfix_barrier("DepthResourceBarrier", kRead),
+        hotfix_barrier("ExposureResourceBarrier", kRead),
+        hotfix_barrier("OutputResourceBarrier", kUav),
+    };
+}
+
 const char* preset_name(uint32_t p) {
     return p == OSR_PRESET_M ? "M" : p == OSR_PRESET_L ? "L" : "K";
 }
@@ -1024,6 +1045,7 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_create(ID3D12GraphicsCommandList* 
         ctx->auto_exposure = s.auto_exposure >= 0 ? (s.auto_exposure == 1)
                                                   : ((flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0);
         ctx->unreal = is_unreal_engine();
+        ctx->barriers = load_hotfix_barriers(ctx->unreal);
         ctx->gen = osr::plugin::settings_generation();
         ctx->warn_ldr = !(flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
 
@@ -1096,6 +1118,7 @@ bool remake_live_context(FeatureCtx& c, const NVSDK_NGX_Parameter* params) {
         c.pending_unsubmitted = 0;
         g_uid_to_feature[c.uid] = &c;
     }
+    c.barriers = load_hotfix_barriers(c.unreal);
     retire_osr_instance(old_uid, c.dev, c.fence, old_fv, old_pend, old_osr);
     log_msg("[opensr] live remake applied: preset=%s (old uid=%llu queued for GPU fence retirement val=%llu)",
             preset_name(new_preset), (unsigned long long)old_uid, (unsigned long long)old_fv);
@@ -1171,11 +1194,11 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             D3D12_RESOURCE_STATES from, to;
         };
         const Move moves[] = {
-            {color, hotfix_barrier("ColorResourceBarrier", c->unreal ? D3D12_RESOURCE_STATE_RENDER_TARGET : kRead), kRead},
-            {motion, hotfix_barrier("MotionVectorResourceBarrier", c->unreal ? kUav : kRead), kRead},
-            {depth, hotfix_barrier("DepthResourceBarrier", kRead), kRead},
-            {exposure, hotfix_barrier("ExposureResourceBarrier", kRead), kRead},
-            {output, hotfix_barrier("OutputResourceBarrier", kUav), kUav},
+            {color, c->barriers.color, kRead},
+            {motion, c->barriers.motion, kRead},
+            {depth, c->barriers.depth, kRead},
+            {exposure, c->barriers.exposure, kRead},
+            {output, c->barriers.output, kUav},
         };
 
         OsrFrame f{};
@@ -1226,27 +1249,30 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
         fill_tex(f.output, output, kUav, "DLSS.Output.Subrect.Base.X", "DLSS.Output.Subrect.Base.Y");
 
         // Record forward barriers & guarantee symmetric restore on scope exit
-        std::vector<D3D12_RESOURCE_BARRIER> fwd, rev;
+        D3D12_RESOURCE_BARRIER fwd[5], rev[5];
+        UINT n_bar = 0;
         for (const auto& m : moves) {
             if (!m.r || m.from == m.to) continue;
             bool dup = false;
-            for (const auto& b : fwd) if (b.Transition.pResource == m.r) { dup = true; break; }
+            for (UINT i = 0; i < n_bar; ++i) if (fwd[i].Transition.pResource == m.r) { dup = true; break; }
             if (dup) continue;
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition = {m.r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, m.from, m.to};
-            fwd.push_back(b);
+            fwd[n_bar] = b;
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-            rev.push_back(b);
+            rev[n_bar] = b;
+            ++n_bar;
         }
-        if (!fwd.empty()) list->ResourceBarrier(UINT(fwd.size()), fwd.data());
+        if (n_bar) list->ResourceBarrier(n_bar, fwd);
         struct BarrierRestore {
             ID3D12GraphicsCommandList* cl;
-            const std::vector<D3D12_RESOURCE_BARRIER>& rev;
+            const D3D12_RESOURCE_BARRIER* rev;
+            UINT n;
             ~BarrierRestore() {
-                if (!rev.empty()) cl->ResourceBarrier(UINT(rev.size()), rev.data());
+                if (n) cl->ResourceBarrier(n, rev);
             }
-        } restore_guard{list, rev};
+        } restore_guard{list, rev, n_bar};
 
         // Bind recorded command list to this context UID before ExecuteCommandLists runs
         {
