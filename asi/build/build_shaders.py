@@ -50,6 +50,7 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, build_radv: bool):
         spv("blk_dec0", gpu_sh / "pwin_reg.comp", "C=32", "H=2", "MODE=2", "IN32=1", "CIN=64", "FUSE_PDL=1", "TM=1")
     else:
         spv("blk_dec0", gpu_sh / "pwin_win_dec0.comp")
+        spv("blk_dec0_pdl16", gpu_sh / "pwin_win_dec0.comp", "PDL16=1")
     # RDNA4 native E4M3 WMMA twins of inner PaddedWindow blocks (enc1..4, dec4..1)
     spv("blk_enc1_f8", gpu_sh / "pwin_block_f8.comp", "C=64", "H=2", "LIN=1", "MODE=0", "FUSE_MERGE=1", "NOUT=64")
     spv("blk_enc2_f8", gpu_sh / "pwin_block_f8.comp", "C=64", "H=2", "LIN=0", "MODE=0", "FUSE_MERGE=1", "NOUT=96")
@@ -97,6 +98,20 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, build_radv: bool):
             spv(f"hl_output{v}_p_tv", gpu_sh / "hl_output.comp", "VIEWS=1", *defs, "OPACK=1")
             spv(f"hl_input{v}_tbv", gpu_sh / "hl_input.comp", *defs)
             spv(f"hl_output{v}_tbv", gpu_sh / "hl_output.comp", *defs)
+        # Experimental RDNA 4 fast-mode output variants (PDL16; plus HL_RLIN on TEX_HIST).
+        # _exp precedes _v / _p_v / _tv / _p_tv / _tbv so layout classification stays automatic.
+        for v in ("", "_mvhi", "_ldr", "_mvhi_ldr"):
+            mdefs = []
+            if "mvhi" in v:
+                mdefs.append("MVHI=1")
+            if "ldr" in v:
+                mdefs.append("LDR=1")
+            spv(f"hl_output_exp{v}", gpu_sh / "hl_output.comp", *mdefs, "PDL16=1")
+            spv(f"hl_output_exp{v}_v", gpu_sh / "hl_output.comp", "VIEWS=1", *mdefs, "PDL16=1")
+            spv(f"hl_output_exp{v}_p_v", gpu_sh / "hl_output.comp", "VIEWS=1", "OPACK=1", *mdefs, "PDL16=1")
+            spv(f"hl_output_exp{v}_tv", gpu_sh / "hl_output.comp", "VIEWS=1", "TEX_HIST=1", *mdefs, "PDL16=1", "HL_RLIN=1")
+            spv(f"hl_output_exp{v}_p_tv", gpu_sh / "hl_output.comp", "VIEWS=1", "TEX_HIST=1", "OPACK=1", *mdefs, "PDL16=1", "HL_RLIN=1")
+            spv(f"hl_output_exp{v}_tbv", gpu_sh / "hl_output.comp", "TEX_HIST=1", *mdefs, "PDL16=1", "HL_RLIN=1")
 
     spv("osr_vcheck_v", rt_sh / "osr_vcheck_v.comp")
     spv("k_expo", gpu_sh / "k_expo.comp")

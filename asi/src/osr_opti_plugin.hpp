@@ -13,6 +13,7 @@ struct Settings {
     bool fast = true;                   // L / M fast profile
     bool history_filter = false;        // true = RTX measured filter, false = faster earlier filter
     bool history_texture = true;        // L / M history in textures where the runtime allows it (RX 9000, fast filter)
+    bool k_experimental = false;        // Preset K RDNA 4 experimental fast mode (PDL16 + HL_RLIN + FP8 WMMA), default OFF
     int auto_exposure = -1;             // -1 = auto (game/OptiScaler flag), 0 = off, 1 = on
     std::string dlss_path;              // optional explicit nvngx_dlss.dll override (UTF-8)
     std::string language = "auto";      // "auto" = Windows UI language, "en" = English, else <name>.txt
@@ -27,6 +28,7 @@ struct Status {
     uint32_t net_w = 0, net_h = 0;
     bool hdr = true;
     bool fast = true;
+    bool k_experimental = false;
     uint32_t frames = 0;
     float gpu_ms_last = 0.0f;
     float gpu_ms_avg = 0.0f;

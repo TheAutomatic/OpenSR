@@ -29,6 +29,7 @@ const int kShiftT[8][2] = {{0, 2}, {5, 6}, {4, 0}, {1, 4}, {7, 5}, {2, 1}, {3, 7
 struct SharedWeights {
     Buffer wblob, lut, wbt, wq, wbf8, wsf8;
     std::map<std::string, std::pair<uint32_t, uint32_t>> f8_off;
+    uint32_t bp16_off = 0, wp16_off = 0;
     int refs = 0;
 };
 std::mutex g_sw_m;
@@ -61,6 +62,9 @@ struct ModelK : Model {
     Blob blob;
     Buffer wblob, lut, wbt, wq, wbf8, wsf8;   // g_sw's, while shared
     std::map<std::string, std::pair<uint32_t, uint32_t>> f8_off;
+    uint32_t bp16_off = 0, wp16_off = 0;
+    bool exp = false;
+    bool pdl16 = false;
     bool fp8 = false;
     std::string fp8_skip;
     bool i8 = false;              // RX 6000 int8 kernels (default c64, OSR_RDNA2_INT8): blk_<layer>_i8 where built, wq their weights
@@ -137,8 +141,13 @@ struct ModelK : Model {
             else c.log("OSR_RDNA2_INT8=%s: int8 kernels for %s", v.c_str(), i8 ? l.c_str() : "none (f16)");
             i8 = !l.empty();
         }
+        const char* env_exp = getenv("OSR_K_EXP");
+        const bool exp_req = env_exp ? (env_exp[0] != '0')
+                           : ((c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_K_EXP) != 0 : false);
+        exp = exp_req && !c.rdna3 && !c.rdna2;
+        pdl16 = exp;
         const uint64_t N = uint64_t(c.nw) * c.nh;
-        c.mk("x16", N * 32), c.mk("pdl", N * 80), c.mk("hidden", N * 8);
+        c.mk("x16", N * 32), c.mk("pdl", N * (pdl16 ? 32 : 80)), c.mk("hidden", N * 8);
         {
             char v[8] = {};
             const bool tex_off = getenv("OSR_K_NO_TEX") != nullptr || (GetEnvironmentVariableA("OSR_K_TEX", v, sizeof v) && v[0] == '0');
@@ -161,13 +170,78 @@ struct ModelK : Model {
             SharedWeights& s = g_sw[c.gpu->key()];
             if (!s.refs) {
                 try {
-                    s.wblob = c.gpu->create(c.rdna2 && c.gpu->vk() ? std::max<uint64_t>(blob.bytes.size(), kWeightsUbo) : blob.bytes.size());
-                    c.gpu->upload(s.wblob, blob.bytes.data(), blob.bytes.size());
+                    std::vector<uint8_t> wb_up = blob.bytes;
+                    if (!c.rdna3 && !c.rdna2) {
+                        // Append folded dec0.bp (48 -> 16 floats: 4*(v0,v1,v9) + 4*mean(v3..7)) at 256B alignment
+                        // so original dec0.bp stays untouched when contexts toggle exp ON/OFF on the same device.
+                        while (wb_up.size() & 255u) wb_up.push_back(0);
+                        s.bp16_off = uint32_t(wb_up.size());
+                        const size_t bp_off = blob.at("dec0.bp");
+                        float bp16[16];
+                        auto rbf = [&](int r) { float v; memcpy(&v, &blob.bytes[bp_off + size_t(r) * 4], 4); return v; };
+                        for (int s_ = 0; s_ < 4; ++s_) {
+                            bp16[3 * s_ + 0] = rbf(10 * s_ + 0);
+                            bp16[3 * s_ + 1] = rbf(10 * s_ + 1);
+                            bp16[3 * s_ + 2] = rbf(10 * s_ + 9);
+                            double sum = 0.0;
+                            for (int k = 3; k <= 7; ++k) sum += double(rbf(10 * s_ + k));
+                            bp16[12 + s_] = float(sum * 0.2);
+                        }
+                        wb_up.resize(s.bp16_off + sizeof(bp16));
+                        memcpy(&wb_up[s.bp16_off], bp16, sizeof(bp16));
+                    }
+                    s.wblob = c.gpu->create(c.rdna2 && c.gpu->vk() ? std::max<uint64_t>(wb_up.size(), kWeightsUbo) : wb_up.size());
+                    c.gpu->upload(s.wblob, wb_up.data(), wb_up.size());
                     if (c.rdna2 && c.gpu->vk()) c.gpu->weights(s.wblob);   // the _l kernels' uniform buffer
                     s.lut = c.gpu->create(table.size() * 2);
                     c.gpu->upload(s.lut, table.data(), table.size() * 2);
                     if (!c.rdna3 && !c.rdna2) {   // the RX 9000 kernels (pwin_reg.comp TM) read the matrices from a tile-major copy
-                        const std::vector<uint8_t> t = tile_major();
+                        std::vector<uint8_t> t = tile_major();
+                        // Append folded tile-major dec0.wp (48x32 -> 16x32) at 256B alignment; original dec0.wp stays intact.
+                        while (t.size() & 255u) t.push_back(0);
+                        s.wp16_off = uint32_t(t.size());
+                        {
+                            const size_t m = blob.at("dec0.wp");
+                            auto rh = [&](int r, int k) {
+                                uint16_t h;
+                                memcpy(&h, &blob.bytes[m + 2 * (size_t(r) * 32 + k)], 2);
+                                return half_to_float(h);
+                            };
+                            auto f2h = [](float f) -> uint16_t {
+                                uint32_t u;
+                                memcpy(&u, &f, 4);
+                                uint32_t sg = (u >> 16) & 0x8000u, ex = (u >> 23) & 0xffu, mn = u & 0x7fffffu;
+                                if (ex == 255) return uint16_t(sg | 0x7c00u | (mn ? 1u : 0u));
+                                int ne = int(ex) - 127 + 15;
+                                if (ne >= 31) return uint16_t(sg | 0x7c00u);
+                                if (ne <= 0) {
+                                    if (ne < -10) return uint16_t(sg);
+                                    mn |= 0x800000u;
+                                    uint32_t sh = uint32_t(14 - ne);
+                                    uint32_t r = mn + ((1u << (sh - 1)) - 1u) + ((mn >> sh) & 1u);
+                                    return uint16_t(sg | (r >> sh));
+                                }
+                                uint32_t r = mn + 0xfffu + ((mn >> 13) & 1u);
+                                if (r & 0x800000u) { r = 0; ++ne; if (ne >= 31) return uint16_t(sg | 0x7c00u); }
+                                return uint16_t(sg | (uint32_t(ne) << 10) | (r >> 13));
+                            };
+                            uint16_t wp16[16 * 32];
+                            for (int s_ = 0; s_ < 4; ++s_) {
+                                for (int k = 0; k < 32; ++k) {
+                                    memcpy(&wp16[(3 * s_ + 0) * 32 + k], &blob.bytes[m + 2 * (size_t(10 * s_ + 0) * 32 + k)], 2);
+                                    memcpy(&wp16[(3 * s_ + 1) * 32 + k], &blob.bytes[m + 2 * (size_t(10 * s_ + 1) * 32 + k)], 2);
+                                    memcpy(&wp16[(3 * s_ + 2) * 32 + k], &blob.bytes[m + 2 * (size_t(10 * s_ + 9) * 32 + k)], 2);
+                                    double sum = 0.0;
+                                    for (int ch = 3; ch <= 7; ++ch) sum += double(rh(10 * s_ + ch, k));
+                                    wp16[(12 + s_) * 32 + k] = f2h(float(sum * 0.2));
+                                }
+                            }
+                            t.resize(s.wp16_off + sizeof(wp16));
+                            for (int r = 0; r < 16; ++r)
+                                for (int k = 0; k < 32; ++k)
+                                    memcpy(&t[s.wp16_off + 2 * (size_t(k / 16) * 256 + size_t(r) * 16 + (k % 16))],
+                                           &wp16[r * 32 + k], 2);
+                        }
                         s.wbt = c.gpu->create(t.size());
                         c.gpu->upload(s.wbt, t.data(), t.size());
                         std::vector<uint8_t> wb8;
@@ -237,11 +311,16 @@ struct ModelK : Model {
             }
             ++s.refs, wdev = c.gpu->key(), wblob = s.wblob, lut = s.lut, wbt = s.wbt, wq = s.wq;
             wbf8 = s.wbf8, wsf8 = s.wsf8, f8_off = s.f8_off;
+            bp16_off = s.bp16_off, wp16_off = s.wp16_off;
             if (const char* sk = getenv("OSR_K_FP8_SKIP")) fp8_skip = sk;
-            fp8 = !c.rdna3 && !c.rdna2 && wbf8.res && !getenv("OSR_NO_FP8") && !getenv("OSR_K_NO_FP8") &&
+            const char* env_fp8 = getenv("OSR_K_FP8");
+            const bool fp8_want = env_fp8 ? (env_fp8[0] != '0') : exp;
+            const bool fp8_avail = !c.rdna3 && !c.rdna2 && wbf8.res &&
                   (c.gpu->vk() ? c.gpu->vk_family() == 4 : c.vkc ? c.vkc->fp8
                    : c.gpu->elf_cached(osr::u8::text(c.spv / "blk_enc2_f8.spv"), 32) || c.gpu->compiler().fp8);
-            c.log("preset K inner blocks: %s%s", fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
+            fp8 = fp8_avail && fp8_want && !getenv("OSR_NO_FP8") && !getenv("OSR_K_NO_FP8");
+            c.log("preset K mode: %s | inner blocks: %s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
+                  fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
         }
         if (const char* dd = getenv("OSR_DEBUG_DUMP")) {   // development only: blob and table for tools/sr_rt_check.py
             FILE* f = _wfopen((std::filesystem::path(dd) / "blob.bin").c_str(), L"wb");
@@ -268,7 +347,7 @@ struct ModelK : Model {
             return fp8 && n != "enc0" && n != "dec5" && n != "dec0" && fp8_skip.find(n) == std::string::npos;
         };
         for (const auto& L : kLayers) {
-            if (!lanes(c, L.name, "_la")) c.K(kname(c, L.name));
+            if (!lanes(c, L.name, "_la")) c.K(strcmp(L.name, "dec0") == 0 && pdl16 ? "blk_dec0_pdl16" : kname(c, L.name));
             if (use_f8(L.name)) c.K(std::string("blk_") + L.name + "_f8");
         }
         if (!c.rdna2)   // never run there (build_network)
@@ -384,10 +463,10 @@ struct ModelK : Model {
     // v: the variant reading the game's textures through views (OsrContext::direct_in)
     std::string hl_sfx(bool v) const { return std::string(mvhi ? "_mvhi" : "") + (ldr ? "_ldr" : "") + (tex ? (v ? "_tv" : "_tbv") : v ? "_v" : ""); }
     std::string hl_in(bool v) const { return "hl_input" + hl_sfx(v); }
-    std::string hl_out(bool v) const { return "hl_output" + hl_sfx(v); }
+    std::string hl_out(bool v) const { return (pdl16 ? "hl_output_exp" : "hl_output") + hl_sfx(v); }
     // the output stored into a game texture of another format than rgba16f (OsrContext::plan_views; the K stores in
     // place only with its inputs through views)
-    std::string hl_out_p() const { return std::string("hl_output") + (mvhi ? "_mvhi" : "") + (ldr ? "_ldr" : "") + (tex ? "_p_tv" : "_p_v"); }
+    std::string hl_out_p() const { return std::string(pdl16 ? "hl_output_exp" : "hl_output") + (mvhi ? "_mvhi" : "") + (ldr ? "_ldr" : "") + (tex ? "_p_tv" : "_p_v"); }
 
     // exposure slots as the DLL's host wires them (gpu/shaders/k_expo.comp): HDR: the game texture or the auto
     // exposure (every 2nd call, as ProcessAutoExposure); LDR: none. Returns their address; none in this frame nor in the
@@ -446,7 +525,7 @@ struct ModelK : Model {
             pc.i(int(blob.at("enc0.we"))).i(int(blob.at("enc0.be")));
             pc.i(int(blob.at(n == "enc0" ? "enc0.weh" : n + ".g1"))).i(int(blob.at(n + ".g2")));
             pc.a(out2).i(wf ? int(blob.at(n + wf)) : 0).i(bf ? int(blob.at(n + bf)) : 0);
-            pc.i(last ? int(blob.at("dec0.wp")) : 0).i(last ? int(blob.at("dec0.bp")) : 0);
+            pc.i(last ? int(pdl16 ? wp16_off : blob.at("dec0.wp")) : 0).i(last ? int(pdl16 ? bp16_off : blob.at("dec0.bp")) : 0);
             // dec5 always, and the other low resolution layers while 4 workgroups per window fit in one round of the
             // GPU, one per CU (measured on 64 CUs: enc4/dec4 gain with 48-60 workgroups at 1080p and lose with 72-96 at
             // 1440p, enc3/dec3 lose with 160+): pwin_tok.comp, one workgroup per window and block of 16 tokens. Same
@@ -472,7 +551,7 @@ struct ModelK : Model {
                 return;
             }
             pc.a(0).a(0).a(wbt.res ? wbt.addr : wq.res ? wq.addr : 0);   // the tile-major (or int8) copy after the head buffers' place
-            out.push_back({&c.K(tok && n != "dec5" ? "blk_" + n + "_t" : kname(c, n)), pc, gx, gy, tok ? 4u : 1u});
+            out.push_back({&c.K(last && pdl16 ? "blk_dec0_pdl16" : (tok && n != "dec5" ? "blk_" + n + "_t" : kname(c, n))), pc, gx, gy, tok ? 4u : 1u});
         };
         const Buffer* src = &c.B("x16");
         for (int i = 0; i < 5; ++i) {

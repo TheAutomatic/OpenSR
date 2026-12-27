@@ -451,7 +451,43 @@ void main() {
 #if defined(TEX_HIST) && TEX_HIST != 0
         // Branchless streaming rows: soft-clamp all texels, track 3x3 clamp bounds incrementally in hi4/lo4 (no C3[3][3] array)
         vec4 hi4 = vec4(-65504.0), lo4 = vec4(65504.0);
+#ifdef HL_RLIN
+        const vec2 d1 = c1 + aa, d2 = c2 + bb;
+        const float lim_lin = float(uint16BitsToFloat16(0x3BECus));
+#endif
 #define HL_SC_(v_) min(v_, fma((v_) + uintBitsToFloat(0xBF7D70A4u), uintBitsToFloat(0x3A83126Fu), uintBitsToFloat(0x3F7D70A4u)))
+#ifdef HL_RLIN
+#define OSR_HL_ROW_F16(r_, v0_, v1_, v2_, v3_, v4_) {                                                         \
+            float rf0 = float(v0_), rf1 = float(v1_), rf2 = float(v2_), rf3 = float(v3_), rf4 = float(v4_);   \
+            float rmin = min(min(min(rf0, rf1), min(rf2, rf3)), rf4);                                         \
+            float rmax = max(max(max(rf0, rf1), max(rf2, rf3)), rf4);                                         \
+            bool rlin = (rmin >= 0.0) && (rmax < lim_lin);                                                    \
+            if (!rlin) {                                                                                      \
+                rf0 = HL_SC_(rf0); rf1 = HL_SC_(rf1); rf2 = HL_SC_(rf2); rf3 = HL_SC_(rf3); rf4 = HL_SC_(rf4);\
+            }                                                                                                 \
+            if ((r_) == 1) {                                                                                  \
+                hi4.x = max(rf1, rf2); hi4.y = max(rf2, rf3);                                                 \
+                lo4.x = min(rf1, rf2); lo4.y = min(rf2, rf3);                                                 \
+            } else if ((r_) == 2) {                                                                           \
+                float mx01 = max(rf1, rf2), mx12 = max(rf2, rf3);                                             \
+                float mn01 = min(rf1, rf2), mn12 = min(rf2, rf3);                                             \
+                hi4 = vec4(max(hi4.x, mx01), max(hi4.y, mx12), mx01, mx12);                                   \
+                lo4 = vec4(min(lo4.x, mn01), min(lo4.y, mn12), mn01, mn12);                                   \
+            } else if ((r_) == 3) {                                                                           \
+                hi4.z = max(hi4.z, max(rf1, rf2)); hi4.w = max(hi4.w, max(rf2, rf3));                         \
+                lo4.z = min(lo4.z, min(rf1, rf2)); lo4.w = min(lo4.w, min(rf2, rf3));                         \
+            }                                                                                                 \
+            if (rlin) {                                                                                       \
+                h0[r_] = fma(c3.x, rf3, fma(d2.x, rf2, fma(d1.x, rf1, c0.x * rf0)));                          \
+                h1[r_] = fma(c3.x, rf4, fma(d2.x, rf3, fma(d1.x, rf2, c0.x * rf1)));                          \
+            } else {                                                                                          \
+                h0[r_] = fma(c3.x, hl_satn(rf3), fma(c2.x, hl_satn(rf2), fma(c1.x, hl_satn(rf1),              \
+                         fma(c0.x, hl_satn(rf0), fma(aa.x, rf1, bb.x * rf2)))));                              \
+                h1[r_] = fma(c3.x, hl_satn(rf4), fma(c2.x, hl_satn(rf3), fma(c1.x, hl_satn(rf2),              \
+                         fma(c0.x, hl_satn(rf1), fma(aa.x, rf2, bb.x * rf3)))));                              \
+            }                                                                                                 \
+        }
+#else
 #define OSR_HL_ROW_F16(r_, v0_, v1_, v2_, v3_, v4_) {                                                         \
             float rf0 = HL_SC_(float(v0_)), rf1 = HL_SC_(float(v1_)), rf2 = HL_SC_(float(v2_)),               \
                   rf3 = HL_SC_(float(v3_)), rf4 = HL_SC_(float(v4_));                                         \
@@ -472,6 +508,7 @@ void main() {
             h1[r_] = fma(c3.x, hl_satn(rf4), fma(c2.x, hl_satn(rf3), fma(c1.x, hl_satn(rf2),                \
                      fma(c0.x, hl_satn(rf1), fma(aa.x, rf2, bb.x * rf3)))));                                  \
         }
+#endif
         const vec2 inv_l = 0.5 * P.chuv;
         const float ux0 = float(i0) * inv_l.x, ux1 = float(i0 + 2) * inv_l.x, ux2 = float(i0 + 4) * inv_l.x;
         {
@@ -629,10 +666,17 @@ void main() {
     vec4 hch = hl_bilin4(P.chroma, P.chw, P.chh, chu, chv);
 #endif
 
+#ifdef PDL16
+    int pbase = ((hl_mul16(oy >> 2, nw) + (ox >> 2)) << 4) + (((oy & 2) + ((ox >> 1) & 1)) * 3);
+    float conf;
+    {   // sigmoid of channel 9 (packed at index 2) through the tanh Pade approximant
+        float v = float(HlF16(hl_el(pdl, pbase, 2u)).v[2]) * 0.5;
+#else
     int pbase = hl_mul24(hl_mul16(oy >> 2, nw) + (ox >> 2), 40) + ((oy & 2) + ((ox >> 1) & 1)) * 10;
     float conf;
     {   // sigmoid of channel 9 through the tanh Pade approximant
         float v = float(HlF16(hl_el(pdl, pbase, 2u)).v[9]) * 0.5;
+#endif
         float sq = v * v;
         float t = divn(v * (sq + 27.0), fma(sq, 9.0, 27.0));
         float s = fma(t, 0.5, 0.5);
@@ -875,6 +919,9 @@ void main() {
 
     // hidden state: per sub-position, mean of channels 3..7, normalised with 1
     if (ox < nw && oy < nh) {
+#ifdef PDL16
+        vec4 hm = vec4(HlF16x4(hl_el(pdl, ((hl_mul16(oy, nw) + ox) << 4) + 12, 2u)).v[0]);
+#else
         HlF16 HB = HlF16(hl_el(pdl, hl_mul24(hl_mul16(oy, nw) + ox, 40), 2u));
         vec4 hm;
         for (int s = 0; s < 4; ++s) {
@@ -883,6 +930,7 @@ void main() {
                       float(HB.v[o + 4]);
             hm[s] = t * uintBitsToFloat(0x3E4CCCCDu);
         }
+#endif
         float n2 = fma(hm.w, hm.w, fma(hm.z, hm.z, fma(hm.x, hm.x, hm.y * hm.y))) + 1.0;
         float rs = inversesqrt(n2);
         vec4 o = hm * rs;

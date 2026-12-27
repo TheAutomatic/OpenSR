@@ -202,6 +202,11 @@ class PolicyAndIngestTests(unittest.TestCase):
         self.assertEqual(records.kernel_layout("rrl_post4_b0xp_ot_tbv"), "tex")
         self.assertEqual(records.kernel_layout("rrl_feat_f8_b0x_tbv"), "tex")
         self.assertEqual(records.kernel_layout("hl_output_p_tv"), "tex")
+        self.assertEqual(records.kernel_layout("hl_output_exp"), "bda")
+        self.assertEqual(records.kernel_layout("hl_output_exp_v"), "views")
+        self.assertEqual(records.kernel_layout("hl_output_exp_tv"), "tex")
+        self.assertEqual(records.kernel_layout("hl_output_exp_p_tv"), "tex")
+        self.assertEqual(records.kernel_layout("hl_output_exp_mvhi_ldr_tbv"), "tex")
 
     def test_preset_m_overrides_preserved(self):
         self.assertEqual(records.default_policy("rrl_blk128_0mf8txf")["b128"], True)
@@ -230,7 +235,7 @@ class PolicyAndIngestTests(unittest.TestCase):
 
     def test_preset_k_overrides_preserved(self):
         for s in (
-            "blk_enc0", "blk_dec0", "blk_enc1_f8", "blk_enc4_f8", "blk_dec4_f8",
+            "blk_enc0", "blk_dec0", "blk_dec0_pdl16", "blk_enc1_f8", "blk_enc4_f8", "blk_dec4_f8",
             "blk_dec1_f8", "blk_enc1", "blk_dec4",
         ):
             p = records.default_policy(s)
@@ -244,7 +249,10 @@ class PolicyAndIngestTests(unittest.TestCase):
         for s in ("hl_input_v", "k_expo", "k_expo_v"):
             p = records.default_policy(s)
             self.assertEqual((p["wave"], p["mode"], p["b128"]), (32, "cu", False), s)
-        for s in ("hl_input_tv", "hl_input_ldr_tbv", "hl_output_tv", "hl_output_p_tv", "hl_output_mvhi_ldr_p_v"):
+        for s in (
+            "hl_input_tv", "hl_input_ldr_tbv", "hl_output_tv", "hl_output_p_tv", "hl_output_mvhi_ldr_p_v",
+            "hl_output_exp", "hl_output_exp_v", "hl_output_exp_tv", "hl_output_exp_p_tv", "hl_output_exp_mvhi_ldr_tbv",
+        ):
             p = records.default_policy(s)
             self.assertEqual((p["wave"], p["mode"], p["b128"]), (64, "cu", False), s)
 

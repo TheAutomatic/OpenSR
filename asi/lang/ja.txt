@@ -56,6 +56,9 @@ msgstr "高速"
 msgid "exact"
 msgstr "精細"
 
+msgid "experimental"
+msgstr "実験"
+
 msgid "Preset: %s  |  %ux%u -> %ux%u (%s)"
 msgstr "プリセット：%s  |  %ux%u -> %ux%u（%s）"
 
@@ -100,6 +103,12 @@ msgstr "RTX 履歴フィルター（プリセット L / M）"
 
 msgid "Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."
 msgstr "RTX 実測のソフトウェア履歴フィルターを実行します（低速）。オフでは高速なハードウェア / 標準履歴フィルターを使用します。"
+
+msgid "Experimental Fast Mode (Preset K)"
+msgstr "実験的高速モード（プリセット K）"
+
+msgid "RDNA 4 only. Enables FP8 WMMA, folded 16-channel PDL head (PDL16), and linear Catmull-Rom fast path for extra speed and lower VRAM (~24 MiB at 4K). Off (default) uses lossless pure FP16."
+msgstr "RDNA 4 専用。FP8 WMMA・16 チャンネル PDL 畳み込み（PDL16）・線形域 Catmull-Rom 高速パスを有効化し、速度向上と VRAM 削減（4K で約 24 MiB）を図ります。デフォルト（オフ）は無劣化の純 FP16 です。"
 
 msgid "Auto (game / InitFlags)"
 msgstr "自動（ゲーム / InitFlags）"

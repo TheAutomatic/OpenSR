@@ -452,6 +452,7 @@ void load_settings_from_host(const OptiPluginApi* api, OptiPlugin* plugin) {
         s.fast = api->GetBool(plugin, "Fast", true);
         s.history_filter = api->GetBool(plugin, "HistoryFilter", false);
         s.history_texture = api->GetBool(plugin, "HistoryTexture", true);
+        s.k_experimental = api->GetBool(plugin, "PresetKExperimental", false);
     }
     if (OPTI_API_HAS(api, GetString)) {
         char buf[1024]{};
@@ -485,6 +486,7 @@ void persist_settings_to_host(const Settings& s, bool trigger_reinit) {
             g_api->SetBool(g_plugin, "Enabled", s.enabled);
             g_api->SetBool(g_plugin, "Fast", s.fast);
             g_api->SetBool(g_plugin, "HistoryFilter", s.history_filter);
+            g_api->SetBool(g_plugin, "PresetKExperimental", s.k_experimental);
         }
         if (OPTI_API_HAS(g_api, SetString)) {
             g_api->SetString(g_plugin, "Preset", s.preset.c_str());
@@ -579,7 +581,7 @@ struct TabState {
 
             const char* pname = st.preset == OSR_PRESET_M ? "M" : st.preset == OSR_PRESET_L ? "L" : "K";
             const std::string preset_str = st.preset == OSR_PRESET_K
-                ? std::string(pname)
+                ? (st.k_experimental ? fmt(tr("%s (%s)"), pname, tr("experimental")) : std::string(pname))
                 : fmt(tr("%s (%s)"), pname, st.fast ? tr("fast") : tr("exact"));
             g_api->Text(fmt(tr("Preset: %s  |  %ux%u -> %ux%u (%s)"),
                             preset_str.c_str(), st.render_w, st.render_h, st.output_w, st.output_h,
@@ -632,6 +634,13 @@ struct TabState {
             persist_settings_to_host(s, true);
         }
         g_api->ItemTooltip(tr("Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."));
+
+        bool k_exp = s.k_experimental;
+        if (g_api->Checkbox(tr_id(tr("Experimental Fast Mode (Preset K)"), "##osr_k_exp"), &k_exp)) {
+            s.k_experimental = k_exp;
+            persist_settings_to_host(s, true);
+        }
+        g_api->ItemTooltip(tr("RDNA 4 only. Enables FP8 WMMA, folded 16-channel PDL head (PDL16), and linear Catmull-Rom fast path for extra speed and lower VRAM (~24 MiB at 4K). Off (default) uses lossless pure FP16."));
 
         int32_t ae_idx = s.auto_exposure == 1 ? 1 : s.auto_exposure == 0 ? 2 : 0;
         const char* ae_items[] = {tr("Auto (game / InitFlags)"), tr("Always On"), tr("Always Off")};
@@ -827,9 +836,10 @@ bool init(const OptiPluginApi* api, OptiPlugin* plugin, OptiGetProcFn provider_g
 
         const bool reg_ok = api->RegisterProvider(plugin, "OpenSR", OptiProvider_Dlss, provider_get_proc, nullptr);
         g_provider_registered.store(reg_ok, std::memory_order_release);
-        log_line("[opensr] OptiPluginInit: API v%u, tab=ok, RegisterProvider(\"OpenSR\", OptiProvider_Dlss)=%s, preset=%s, fast=%s, filter=%s",
+        log_line("[opensr] OptiPluginInit: API v%u, tab=ok, RegisterProvider(\"OpenSR\", OptiProvider_Dlss)=%s, preset=%s, fast=%s, filter=%s, k_exp=%s",
                  unsigned(api->version), reg_ok ? "true" : "false", s.preset.c_str(),
-                 s.fast ? "true" : "false", s.history_filter ? "rtx" : "fast");
+                 s.fast ? "true" : "false", s.history_filter ? "rtx" : "fast",
+                 s.k_experimental ? "true" : "false");
         host_log(reg_ok ? OptiLog_Info : OptiLog_Error,
                  reg_ok ? "Registered OpenSR tab and DLSS provider" : "Failed to register OpenSR DLSS provider");
         return reg_ok;

@@ -49,6 +49,9 @@ msgstr "rápido"
 msgid "exact"
 msgstr "exato"
 
+msgid "experimental"
+msgstr "experimental"
+
 msgid "Preset: %s  |  %ux%u -> %ux%u (%s)"
 msgstr "Preset: %s  |  %ux%u -> %ux%u (%s)"
 
@@ -93,6 +96,12 @@ msgstr "Filtro de histórico RTX (Presets L / M)"
 
 msgid "Runs the measured RTX software history filter (slower). Off uses the faster hardware/fast history filter."
 msgstr "Executa o filtro de histórico em software medido da RTX (mais lento). Desligado usa o filtro de histórico rápido/por hardware."
+
+msgid "Experimental Fast Mode (Preset K)"
+msgstr "Modo rápido experimental (Preset K)"
+
+msgid "RDNA 4 only. Enables FP8 WMMA, folded 16-channel PDL head (PDL16), and linear Catmull-Rom fast path for extra speed and lower VRAM (~24 MiB at 4K). Off (default) uses lossless pure FP16."
+msgstr "Apenas RDNA 4. Ativa FP8 WMMA, cabeça PDL dobrada de 16 canais (PDL16) e caminho rápido Catmull-Rom linear para maior velocidade e menor uso de VRAM (~24 MiB em 4K). Desligado (padrão) usa FP16 puro sem perdas."
 
 msgid "Auto (game / InitFlags)"
 msgstr "Automático (jogo / InitFlags)"

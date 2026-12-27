@@ -858,7 +858,7 @@ bool create_runtime_ctx(const FeatureCtx& c, ID3D12Device* dev, const NVSDK_NGX_
                ((f & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? OSR_CREATE_MV_JITTERED : 0) |
                (c.auto_exposure ? OSR_CREATE_AUTO_EXPOSURE : 0);
     ci.options = OSR_OPTION_GIVEN | (s.fast ? OSR_OPTION_FAST : 0) | (s.history_filter ? 0 : OSR_OPTION_FILTER_FAST) |
-                 (s.history_texture ? OSR_OPTION_HISTORY_TEX : 0);
+                 (s.history_texture ? OSR_OPTION_HISTORY_TEX : 0) | (s.k_experimental ? OSR_OPTION_K_EXP : 0);
 
     out_osr = nullptr;
     int32_t rc = g_api.Create(&ci, &out_osr);
@@ -885,6 +885,7 @@ void update_status_from_ctx(const FeatureCtx& c, const OsrInfo* info, bool activ
     g_status.output_h = c.oh;
     g_status.hdr = (c.flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0;
     g_status.fast = s.fast;
+    g_status.k_experimental = s.k_experimental;
     g_status.weights_source = g_dlss_shown;
     if (info) {
         g_status.state = info->state;

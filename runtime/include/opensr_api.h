@@ -61,6 +61,10 @@ enum OsrCreateOptions {
     OSR_OPTION_HISTORY_TEX = 1u << 3,   // with FILTER_FAST on RX 9000: the history in textures read through the hardware
                                         // linear sampler; faster, not the same bits. Without OSR_OPTION_GIVEN it is on;
                                         // OSR_RRL_TEX=0 in the environment turns it off in every case
+    OSR_OPTION_K_EXP = 1u << 4,         // Preset K experimental fast mode on RDNA 4 (default OFF for lossless pure-FP16
+                                        // quality): enables inner-block FP8 WMMA, folded 16-channel PDL head (PDL16),
+                                        // and linear-domain Catmull-Rom fast path (HL_RLIN). Overridable via
+                                        // OSR_K_EXP=1/0, OSR_K_FP8=1/0, OSR_K_NO_FP8, and OSR_K_FP8_SKIP
 };
 
 enum OsrFrameFlags {

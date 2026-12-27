@@ -72,6 +72,7 @@ KERNEL_OVERRIDES: dict[str, dict] = {
     # 18 PaddedWindow blocks: wave32, CU mode, b128=1
     "blk_enc0":             {"wave": 32, "mode": "cu",      "b128": True},
     "blk_dec0":             {"wave": 32, "mode": "cu",      "b128": True},
+    "blk_dec0_pdl16":       {"wave": 32, "mode": "cu",      "b128": True},
     "blk_enc1_f8":          {"wave": 32, "mode": "cu",      "b128": True},
     "blk_enc2_f8":          {"wave": 32, "mode": "cu",      "b128": True},
     "blk_enc3_f8":          {"wave": 32, "mode": "cu",      "b128": True},
