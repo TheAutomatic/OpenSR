@@ -772,7 +772,10 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
         gpu->unbind();
         throw;
     }
-    if (!back.empty()) cl->ResourceBarrier(UINT(back.size()), back.data());
+    if (!back.empty()) {
+        cl->ResourceBarrier(UINT(back.size()), back.data());
+        if (direct_out && !gpu->vk()) gpu->clear_tracked();
+    }
     gpu->stamp();
     gpu->unbind();
     if (reset) last_reset = frames, reset_owed = false;

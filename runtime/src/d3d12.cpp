@@ -1376,7 +1376,7 @@ void D3dGpu::copy_to_buffers(const std::vector<TexCopy>& cs) {
             bar.push_back(transition(t, D3D12_RESOURCE_STATES(c.tex->state), D3D12_RESOURCE_STATE_COPY_SOURCE));
     }
     if (bar.empty()) return;
-    if (dirty_) barrier();
+    if (dirty_ || ntracked_ > 0 || !moves_.empty()) barrier();
     cl_->ResourceBarrier(UINT(bar.size()), bar.data());
     for (const TexCopy& c : cs) {
         auto* t = static_cast<ID3D12Resource*>(c.tex->resource);
@@ -1398,7 +1398,7 @@ void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, ID3D12Res
                                     uint32_t x0, uint32_t y0) {
     auto* s = vx_ ? VkExec::d3d(src) : static_cast<ID3D12Resource*>(src.res);
     if (!s) throw std::runtime_error("texture copy from a buffer the list cannot reach");
-    if (dirty_) barrier();
+    if (dirty_ || ntracked_ > 0 || !moves_.empty()) barrier();
     D3D12_RESOURCE_BARRIER bar[2] = {transition(s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                      transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_DEST)};
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2;
@@ -1654,7 +1654,7 @@ void D3dGpu::destroy(Kernel& k) {
 void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (vx_) return vx_->dispatch(k, push, push_size, gx, gy, gz);
     if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
-    if (dirty_ || !moves_.empty()) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
+    if (dirty_ || ntracked_ > 0 || !moves_.empty()) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
     if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
     uint32_t rc[kRootDwords];
     root_constants(push, push_size, rc, k.aco, k.pad);

@@ -265,6 +265,8 @@ public:
     void dispatch_sync(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz,
                        std::initializer_list<ID3D12Resource*> reads, std::initializer_list<ID3D12Resource*> writes);
     void barrier();   // UAV barrier (all buffers)
+    // Mark tracked/dirty UAV state as flushed after an external global UAV(nullptr) barrier.
+    void clear_tracked() { dirty_ = false; ntracked_ = 0; }
     void independent();   // no barrier before the next dispatch (it does not touch the previous ones' output)
     void stamp();
     uint32_t queries() const { return nquery_; }
