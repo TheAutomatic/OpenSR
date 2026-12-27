@@ -1237,6 +1237,7 @@ void D3dGpu::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) {
     desc_lo_ = heap_ ? uint32_t(heap_gpu_ + uint64_t(slot_) * kViews * 32) : 0;
     bound_ = nullptr;
     dirty_ = false;
+    ntracked_ = 0;
     cl_->SetComputeRootSignature(rs_);
 }
 
@@ -1249,7 +1250,7 @@ void D3dGpu::bind_host(void* cmd, uint32_t slot) {
 
 void D3dGpu::unbind() {
     if (host_ && vx_) vx_->end_host();
-    if (cl_ && !moves_.empty()) barrier();   // a frame that failed before the dispatch they were for
+    if (cl_ && (!moves_.empty() || (!vx_ && (dirty_ || ntracked_ > 0)))) barrier();
     if (prof_ && cl_) prof_stamp(3), cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, 4, qrb_, uint64_t(slot_) * kSlotQueries * 8);
     if (cl_ && nquery_ && !vx_) cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, nquery_, qrb_, uint64_t(slot_) * kSlotQueries * 8);
     cl_ = nullptr;
@@ -1285,7 +1286,9 @@ Buffer D3dGpu::create_tex(uint32_t w, uint32_t h, uint32_t fmt) {
 
 void D3dGpu::move(const Buffer& t, uint32_t& state, uint32_t want) {
     if (state == want) return;
-    moves_.push_back(transition(static_cast<ID3D12Resource*>(t.res), D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATES(want)));
+    auto* r = static_cast<ID3D12Resource*>(t.res);
+    moves_.push_back(transition(r, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATES(want)));
+    track_clear_res(r);
     state = want;
 }
 
@@ -1661,6 +1664,73 @@ void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uin
     dirty_ = true;
 }
 
+void D3dGpu::track_clear_res(ID3D12Resource* r) {
+    for (uint32_t i = 0; i < ntracked_; ++i) {
+        if (tracked_[i].res == r) {
+            tracked_[i].flags = 0;
+            return;
+        }
+    }
+}
+
+void D3dGpu::dispatch_sync(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz,
+                           std::initializer_list<ID3D12Resource*> reads, std::initializer_list<ID3D12Resource*> writes) {
+    if (vx_) return vx_->dispatch(k, push, push_size, gx, gy, gz);
+    if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
+    if (dirty_ || !moves_.empty()) {
+        barrier();
+    } else {
+        D3D12_RESOURCE_BARRIER bars[32];
+        uint32_t nbar = 0;
+        bool need_global = false;
+        auto push_bar = [&](ID3D12Resource* r) {
+            for (uint32_t j = 0; j < nbar; ++j)
+                if (bars[j].UAV.pResource == r) return;
+            if (nbar >= 32) { need_global = true; return; }
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            b.UAV.pResource = r;
+            bars[nbar++] = b;
+        };
+        for (ID3D12Resource* r : reads) {
+            if (!r) continue;
+            for (uint32_t i = 0; i < ntracked_; ++i) {
+                if (tracked_[i].res == r && (tracked_[i].flags & 2u)) { push_bar(r); break; }
+            }
+        }
+        for (ID3D12Resource* w : writes) {
+            if (!w) continue;
+            for (uint32_t i = 0; i < ntracked_; ++i) {
+                if (tracked_[i].res == w && tracked_[i].flags != 0u) { push_bar(w); break; }
+            }
+        }
+        if (need_global) {
+            barrier();
+        } else if (nbar > 0) {
+            cl_->ResourceBarrier(nbar, bars);
+            for (uint32_t j = 0; j < nbar; ++j) track_clear_res(bars[j].UAV.pResource);
+        }
+    }
+    if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
+    uint32_t rc[kRootDwords];
+    root_constants(push, push_size, rc, k.aco, k.pad);
+    if (k.views) rc[61] = desc_lo_;
+    cl_->SetComputeRoot32BitConstants(0, kRootDwords, rc, 0);
+    if (gx && gy && gz) cl_->Dispatch(gx, gy, gz);
+    auto record = [&](ID3D12Resource* r, uint8_t bit) {
+        if (!r) return;
+        for (uint32_t i = 0; i < ntracked_; ++i) {
+            if (tracked_[i].res == r) { tracked_[i].flags |= bit; return; }
+        }
+        if (ntracked_ >= kMaxTracked) {
+            barrier();
+        }
+        tracked_[ntracked_++] = {r, bit};
+    };
+    for (ID3D12Resource* r : reads) record(r, 1u);
+    for (ID3D12Resource* w : writes) record(w, 2u);
+}
+
 void D3dGpu::barrier() {
     if (vx_) return vx_->barrier();
     if (!cl_) return;
@@ -1670,6 +1740,7 @@ void D3dGpu::barrier() {
     cl_->ResourceBarrier(UINT(moves_.size()), moves_.data());
     moves_.clear();
     dirty_ = false;
+    ntracked_ = 0;
 }
 
 void D3dGpu::independent() {

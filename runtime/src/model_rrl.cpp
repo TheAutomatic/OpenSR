@@ -124,6 +124,7 @@ struct ModelRrl : Model {
     struct CachedBlock {
         const Kernel* k = nullptr;
         uint64_t addr_src = 0, addr_skip = 0, addr_dst = 0, addr_wb = 0, addr_aux = 0, addr_bf = 0, addr_wb32 = 0, addr_wbp = 0;
+        ID3D12Resource *r_src = nullptr, *r_skip = nullptr, *r_dst = nullptr;
         int o_st = 0, o_emb = 0, fstride = 0;
         uint32_t wpg = 1, nw = 1;
         int extra = 0;
@@ -132,6 +133,7 @@ struct ModelRrl : Model {
     struct CachedFc {
         const Kernel* k = nullptr;
         uint64_t addr_src = 0, addr_dst = 0, addr_bias = 0, addr_w = 0;
+        ID3D12Resource *r_src = nullptr, *r_dst = nullptr;
         int o_w = 0, o_b = 0;
         bool b32 = false;
     } fs_[FC_COUNT];
@@ -147,6 +149,17 @@ struct ModelRrl : Model {
     uint64_t a_color_ = 0, a_depth_ = 0, a_mv_ = 0, a_noise_ = 0, a_expo2_ = 0, a_lum_ = 0;
     uint64_t a_mvd_[2]{}, a_mve_ = 0, a_mvn_ = 0, a_dsh_ = 0, a_hid_[2]{}, a_feat_ = 0, a_hidp_ = 0, a_u0_ = 0;
     uint64_t a_aniso_ = 0, a_ajab_ = 0, a_mvec_ = 0, a_ih_[2]{}, a_ohr_ = 0, a_out_ = 0;
+    ID3D12Resource *r_color_ = nullptr, *r_depth_ = nullptr, *r_mv_ = nullptr, *r_expo2_ = nullptr, *r_lum_ = nullptr;
+    ID3D12Resource *r_mvd_[2]{}, *r_mve_ = nullptr, *r_mvn_ = nullptr, *r_dsh_ = nullptr, *r_hid_[2]{}, *r_feat_ = nullptr, *r_hidp_ = nullptr;
+    ID3D12Resource *r_u0_ = nullptr, *r_d1_ = nullptr, *r_aniso_ = nullptr, *r_ajab_ = nullptr, *r_mvec_ = nullptr, *r_ih_[2]{}, *r_ohr_ = nullptr, *r_out_ = nullptr;
+    static ID3D12Resource* res_of(OsrContext& c, const char* n) {
+        if (!n) return nullptr;
+        auto it = c.b.find(n);
+        if (it == c.b.end()) return nullptr;
+        if (it->second.res) return static_cast<ID3D12Resource*>(it->second.res);
+        auto ar = c.b.find("arena");
+        return ar != c.b.end() ? static_cast<ID3D12Resource*>(ar->second.res) : nullptr;
+    }
 
     explicit ModelRrl(uint32_t p) : P(p) {}
     uint32_t preset() const override { return P == 1 ? OSR_PRESET_L : OSR_PRESET_M; }
@@ -495,6 +508,17 @@ struct ModelRrl : Model {
         a_aniso_ = c.B("aniso").addr, a_ajab_ = c.B("ajab").addr, a_mvec_ = c.B("mvec").addr;
         a_ih_[0] = c.B("ih0").addr, a_ih_[1] = c.B("ih1").addr;
         a_ohr_ = c.B("ohr").addr, a_out_ = c.B("out").addr;
+        r_color_ = res_of(c, "color"), r_depth_ = res_of(c, "depth"), r_mv_ = res_of(c, "mv");
+        r_expo2_ = res_of(c, "expo2"), r_lum_ = res_of(c, "lum");
+        r_mvd_[0] = res_of(c, "mvd0"), r_mvd_[1] = res_of(c, "mvd1");
+        r_mve_ = res_of(c, "mve"), r_mvn_ = res_of(c, "mvn"), r_dsh_ = res_of(c, "dsh");
+        r_hid_[0] = res_of(c, "hid0"), r_hid_[1] = res_of(c, "hid1");
+        r_feat_ = res_of(c, "feat"), r_hidp_ = res_of(c, "hidp");
+        r_u0_ = (P == 1 || fp8) ? nullptr : res_of(c, "u0");
+        r_d1_ = (P == 1 || !hm) ? res_of(c, "d1") : nullptr;
+        r_aniso_ = res_of(c, "aniso"), r_ajab_ = res_of(c, "ajab"), r_mvec_ = res_of(c, "mvec");
+        r_ih_[0] = res_of(c, "ih0"), r_ih_[1] = res_of(c, "ih1");
+        r_ohr_ = res_of(c, "ohr"), r_out_ = res_of(c, "out");
 
         if (ldr.empty()) {
             k_expo_[0] = &c.K("rrl_expo");
@@ -699,6 +723,9 @@ struct ModelRrl : Model {
         b.addr_src = c.B(src).addr;
         b.addr_skip = skip_buf ? c.B(skip_buf).addr : 0;
         b.addr_dst = dst ? c.B(dst).addr : 0;
+        b.r_src = res_of(c, src);
+        b.r_skip = res_of(c, skip_buf);
+        b.r_dst = res_of(c, dst);
         b.addr_wb = c.B("wb").addr;
         b.o_st = int(blob.at(st + ".g1"));
         b.o_emb = st == "enc0" ? int(blob.at("enc0.we1")) : up ? int(blob.at("dec0.wu")) : mst ? int(blob.at(std::string(mst) + (k80 ? ".wm80" : ".wm"))) : 0;
@@ -730,6 +757,8 @@ struct ModelRrl : Model {
         f.k = &c.K(kn);
         f.addr_src = c.B(src).addr;
         f.addr_dst = c.B(dst).addr;
+        f.r_src = res_of(c, src);
+        f.r_dst = res_of(c, dst);
         f.addr_bias = c.B(f.b32 ? "bu32" : "wb").addr;
         f.o_w = int(blob.at(wk));
         f.o_b = f.b32 ? bu_off.at(bk) : int(blob.at(bk));
@@ -753,7 +782,12 @@ struct ModelRrl : Model {
         else if (b.extra == 3) pc.a(b.addr_wb32).a(b.addr_wbp);
         const uint32_t gx = b.ks2 ? gdiv(nwx, 2) : (b.wpg == 4 ? gdiv(nwx, 2 * b.nw) : gdiv(nwx, b.wpg * b.nw));
         const uint32_t gy = b.ks2 ? nwy : (b.wpg == 4 ? gdiv(nwy, 2) : nwy);
-        c.gpu->dispatch(*b.k, pc.b, pc.n, gx, gy, 1);
+        if (dst_addr) {
+            // Fused head epilogue (L dec0 or M dec1 with HEADM)
+            c.gpu->dispatch_sync(*b.k, pc.b, pc.n, gx, gy, 1, {b.r_src, b.r_skip, r_hidp_}, {b.r_dst, r_aniso_, r_ajab_, r_mvec_, r_hid_[c.frames & 1]});
+        } else {
+            c.gpu->dispatch_sync(*b.k, pc.b, pc.n, gx, gy, 1, {b.r_src, b.r_skip}, {b.r_dst});
+        }
     }
     void run_fc(OsrContext& c, FcId id, int kind, uint32_t iw, uint32_t ih, uint32_t ow_, uint32_t oh_) const {
         const CachedFc& f = fs_[id];
@@ -761,7 +795,7 @@ struct ModelRrl : Model {
         const uint32_t nx = kind == 3 ? iw : ow_, ny = kind == 3 ? (fp8 || h8 ? need(ih, false) : ih) : oh_;
         PC pc;
         pc.a(f.addr_src).a(f.addr_dst).a(f.addr_bias).i(int(iw)).i(int(ih)).i(int(ow_)).i(int(oh_)).i(f.o_w).i(f.o_b).i(20).a(f.addr_w);
-        c.gpu->dispatch(*f.k, pc.b, pc.n, gdiv(nx, f.b32 ? 32 : 16), gdiv(ny, 2), 1);
+        c.gpu->dispatch_sync(*f.k, pc.b, pc.n, gdiv(nx, f.b32 ? 32 : 16), gdiv(ny, 2), 1, {f.r_src}, {f.r_dst});
     }
 
     void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) override {
@@ -824,8 +858,8 @@ struct ModelRrl : Model {
         // input stage: exposure, enc0 front
         if (const Kernel* ke = k_expo_[c.direct_in ? 1 : 0]) {
             const uint32_t G = gdiv(960 * 540, 512);
-            c.gpu->dispatch(*ke, fb.b, fb.n, G, 1, 1);
-            c.gpu->dispatch(*ke, fb.b, fb.n, 1, 2, 1);
+            c.gpu->dispatch_sync(*ke, fb.b, fb.n, G, 1, 1, {c.direct_in ? nullptr : r_color_}, {r_lum_});
+            c.gpu->dispatch_sync(*ke, fb.b, fb.n, 1, 2, 1, {r_lum_}, {r_lum_, r_expo2_});
         }
         if (tex) {
             const uint32_t S = DXGI_FORMAT_R16G16B16A16_FLOAT, D = DXGI_FORMAT_R10G10B10A2_UNORM, V = DXGI_FORMAT_R16G16_FLOAT;
@@ -834,7 +868,16 @@ struct ModelRrl : Model {
             c.gpu->uav(r(ih[cur]), kViewSrvs + 1, S), c.gpu->uav(r("dsh"), kViewSrvs + 2, D), c.gpu->uav(r(mvd[cur]), kViewSrvs + 3, V), c.gpu->uav(r("mvn"), kViewSrvs + 4, V);
             tex_move(c, false);
         }
-        if (const Kernel* kf = k_feat_[c.direct_in ? 1 : 0]) c.gpu->dispatch(*kf, fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1);
+        if (const Kernel* kf = k_feat_[c.direct_in ? 1 : 0]) {
+            if (tex) {
+                c.gpu->dispatch_sync(*kf, fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1,
+                                     {r_expo2_, r_hid_[prv]}, {r_feat_, r_hidp_, r_mve_});
+            } else {
+                c.gpu->dispatch_sync(*kf, fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1,
+                                     {r_expo2_, r_dsh_, r_hid_[prv], r_mvd_[prv]},
+                                     {r_feat_, r_hidp_, r_mve_, r_mvd_[cur], r_mvn_});
+            }
+        }
         c.gpu->stamp();
 
         // network
@@ -864,11 +907,14 @@ struct ModelRrl : Model {
             if (k_head_) {
                 PC pc;
                 pc.a(c.slot_addr(slot)).a(head_d1_).a(head_bias_buf_).a(head_wb8_).i(head_wu_).i(head_bu_);
-                c.gpu->dispatch(*k_head_, pc.b, pc.n, gdiv(rw, 16), gdiv(rh, 16), 1);
+                c.gpu->dispatch_sync(*k_head_, pc.b, pc.n, gdiv(rw, 16), gdiv(rh, 16), 1,
+                                     {r_d1_, r_hidp_}, {r_aniso_, r_ajab_, r_mvec_, r_hid_[cur]});
             }
         } else {
             run_fc(c, FC_DEC0, 3, Wn / 2, Hn / 2, Wn, Hn);
-            if (k_head_) c.gpu->dispatch(*k_head_, fb.b, fb.n, gdiv(rw, 16), gdiv(rh, 16), 1);
+            if (k_head_)
+                c.gpu->dispatch_sync(*k_head_, fb.b, fb.n, gdiv(rw, 16), gdiv(rh, 16), 1,
+                                     {r_u0_, r_hidp_}, {r_aniso_, r_ajab_, r_mvec_, r_hid_[cur]});
         }
         c.gpu->stamp();
 
@@ -878,15 +924,27 @@ struct ModelRrl : Model {
             c.gpu->uav(static_cast<ID3D12Resource*>(c.B("ohr").res), kViewSrvs + 5, DXGI_FORMAT_R32_UINT);
             c.gpu->move(c.B("ohr"), ohr_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        if (const Kernel* kp = k_post_[c.direct_in ? 1 : 0]) c.gpu->dispatch(*kp, fb.b, fb.n, gdiv(Wi, 16), gdiv(Hi, 32), 1);
+        if (const Kernel* kp = k_post_[c.direct_in ? 1 : 0]) {
+            if (tex) {
+                c.gpu->dispatch_sync(*kp, fb.b, fb.n, gdiv(Wi, 16), gdiv(Hi, 32), 1,
+                                     {r_expo2_, r_aniso_, r_ajab_, r_mvec_, r_mve_}, {r_ohr_});
+            } else {
+                c.gpu->dispatch_sync(*kp, fb.b, fb.n, gdiv(Wi, 16), gdiv(Hi, 32), 1,
+                                     {r_expo2_, r_aniso_, r_ajab_, r_mvec_, r_mvd_[cur], r_mve_, r_mvn_, r_ih_[prv]},
+                                     {r_ohr_, r_ih_[cur], r_dsh_});
+            }
+        }
         if (ohr_tex) {
             c.gpu->srv(static_cast<ID3D12Resource*>(c.B("ohr").res), 8, DXGI_FORMAT_R32_UINT);
             c.gpu->move(c.B("ohr"), ohr_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         const bool pk_out = c.direct_out && c.ofmt != F_RGBA16F && k_down_[4] != nullptr;
         const int di = pk_out ? (c.direct_in ? 5 : 4) : ((c.direct_in ? 2 : 0) | (c.direct_out ? 1 : 0));
-        if (const Kernel* kd = k_down_[di])
-            c.gpu->dispatch(*kd, fb.b, fb.n, gdiv(c.ow, 16), gdiv(c.oh, 16), 1);
+        if (const Kernel* kd = k_down_[di]) {
+            ID3D12Resource* r_dst = c.direct_out ? static_cast<ID3D12Resource*>(fr.output.resource)
+                                                 : ((c.ofmt != F_RGBA16F) ? static_cast<ID3D12Resource*>(c.B("raw_out").res) : r_out_);
+            c.gpu->dispatch_sync(*kd, fb.b, fb.n, gdiv(c.ow, 16), gdiv(c.oh, 16), 1, {r_ohr_, r_expo2_}, {r_dst});
+        }
         pjx = jx, pjy = jy;
     }
 
