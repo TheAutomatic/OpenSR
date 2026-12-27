@@ -1,6 +1,7 @@
 name: Package OpenSR OptiScaler Release
 
 on:
+  pull_request:
   push:
     tags:
       - 'v*'
@@ -23,7 +24,7 @@ permissions:
 jobs:
   build-and-package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     container:
       image: ubuntu:26.04
     defaults:
@@ -33,7 +34,7 @@ jobs:
       OPENSR_BUILD_JOBS: '4'
 
     steps:
-      - name: Install build & SPIR-V validation toolchain
+      - name: Install core build & SPIR-V validation toolchain
         timeout-minutes: 6
         run: |
           export DEBIAN_FRONTEND=noninteractive
@@ -53,10 +54,9 @@ jobs:
           done
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates git python3 \
+            ca-certificates git xz-utils python3 g++ ninja-build \
             g++-mingw-w64-x86-64-win32 gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 \
-            glslang-tools spirv-tools openssl osslsigncode
-          rm -rf /var/lib/apt/lists/*
+            glslang-tools spirv-tools libvulkan-dev libexpat1 openssl osslsigncode
 
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -64,17 +64,59 @@ jobs:
       - name: Configure git safe.directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Build OpenSR ASI, RDNA4 & RDNA3 shaders, and release zip
+      - name: Cache Mesa 26.3.3 & libdrm build artifacts
+        id: mesa-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/opensr-ci
+            ~/src/mesa-deps
+            ~/work/mesa-26.3.3
+          key: ubuntu2604-opensr-mesa2633-v1-${{ hashFiles('asi/build/mesa/capture.patch', 'asi/build/mesa/global-address.patch', 'asi/build/mesa/prepare_capture.py', 'asi/build/mesa/prepare_global_address.py', 'asi/build/mesa/build_capture_263.sh', 'asi/build/ci/prepare_ci_deps.sh') }}-${{ vars.OPENSR_CJK_FONT_SHA256 || 'no-cjk-font' }}
+          restore-keys: |
+            ubuntu2604-opensr-mesa2633-v1-
+
+      - name: Install cold-build dependencies (on cache miss)
+        env:
+          OPENSR_CJK_FONT_URL: ${{ vars.OPENSR_CJK_FONT_URL }}
+        run: |
+          extra_pkgs=()
+          if [ -n "${OPENSR_CJK_FONT_URL:-}" ]; then
+            extra_pkgs+=(curl)
+          fi
+          mesa_work="$HOME/work/mesa-26.3.3"
+          if [ "${{ steps.mesa-cache.outputs.cache-hit }}" != "true" ] || \
+             [ ! -f "$HOME/src/mesa-deps/lib/x86_64-linux-gnu/pkgconfig/libdrm_amdgpu.pc" ] || \
+             [ ! -f "$mesa_work/build/src/amd/vulkan/libvulkan_radeon.so" ] || \
+             [ ! -f "$mesa_work/build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so" ] || \
+             [ ! -f "$mesa_work/.opensr-patched.sha256" ]; then
+            extra_pkgs+=(curl pkg-config meson bison flex python3-mako python3-yaml python3-packaging zlib1g-dev libzstd-dev libexpat1-dev)
+          fi
+          if [ "${#extra_pkgs[@]}" -gt 0 ]; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get install -y --no-install-recommends "${extra_pkgs[@]}"
+          fi
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Prepare CI dependencies (Mesa 26.3.3, libdrm)
+        env:
+          OPENSR_CJK_FONT_URL: ${{ vars.OPENSR_CJK_FONT_URL }}
+          OPENSR_CJK_FONT_SHA256: ${{ vars.OPENSR_CJK_FONT_SHA256 }}
+        run: bash asi/build/ci/prepare_ci_deps.sh
+
+      - name: Build OpenSR ASI, RDNA4 Pure-ACO records (gfx1201 + gfx1200), RDNA3 shaders & release zip
         env:
           OPENSR_CLEAN_STAGE: '1'
+          OPENSR_BUILD_ACO: '1'
           OPENSR_BUILD_GFX11: '1'
           OPENSR_SIGN: '1'
           OPENSR_PACKAGE_ZIP: '1'
           OPENSR_PACKAGE_NAME: ${{ inputs.package_name != '' && inputs.package_name || (inputs.draft_tag != '' && format('OpenSR-{0}-OptiScaler', inputs.draft_tag) || '') }}
         run: |
+          export OPENSR_MESA_263_TARBALL="$HOME/.cache/opensr-ci/mesa-26.3.3.tar.xz"
           bash asi/build/build_asi.sh build/asi
 
-      - name: Validate all SPIR-V shaders and verify release zip
+      - name: Validate all SPIR-V shaders, Python unit tests & release zip
         run: |
           set -euo pipefail
           printf '%s\0' \
@@ -85,17 +127,25 @@ jobs:
             xargs -0 -n 1 -P "${OPENSR_BUILD_JOBS:-4}" \
               spirv-val --target-env vulkan1.3 --scalar-block-layout
           (cd dist && sha256sum -c *.sha256)
+          python3 -m unittest discover -s asi/tests -p "test_*.py" -v
           python3 -m unittest asi/test/test_sign_pe.py -v
           python3 - <<'PY'
-          import pathlib, sys, zipfile
+          import json, pathlib, sys, zipfile
           sys.path.insert(0, str(pathlib.Path("asi/build").resolve()))
-          import sign_pe
+          import sign_pe, build_aco_records as bar
           zips = sorted(pathlib.Path("dist").glob("*.zip"))
           assert len(zips) == 1, f"Expected 1 release zip, got {zips}"
           with zipfile.ZipFile(zips[0]) as zf:
               asi_data = zf.read("OptiScaler/plugins/opensr-amd.asi")
               assert sign_pe.has_authenticode_signature(asi_data), "opensr-amd.asi is missing Authenticode signature"
-          print(f"Verified Authenticode signature in {zips[0].name}: OptiScaler/plugins/opensr-amd.asi")
+              names = zf.namelist()
+              top_rdna4 = [n for n in names if n.startswith("opensr-amd/shaders/") and n.count("/") == 2 and n.endswith(".spv")]
+              spv_hashes = {f"{bar.fnv(zf.read(n)):016x}" for n in top_rdna4}
+              for target in ("gfx1201", "gfx1200"):
+                  m = json.loads(zf.read(f"opensr-amd/aco/{target}/manifest.json").decode("utf-8"))
+                  assert set(m["records"].keys()) == spv_hashes, f"zip ACO coverage mismatch for {target}"
+                  assert m["mesa_commit"] == bar.PINNED_MESA_COMMIT
+          print(f"Verified Authenticode signature & 1:1 ACO coverage ({len(top_rdna4)}x2) in {zips[0].name}")
           PY
 
       - name: Upload release package artifact

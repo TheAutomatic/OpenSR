@@ -859,7 +859,11 @@ struct ModelRrl : Model {
     // (create loads them here too: a kernel loaded once through c.K stays wave32)
     const Kernel& k64(OsrContext& c, const std::string& n) {
         if (auto it = c.k.find(n); it != c.k.end()) return it->second;
-        if (!wave32 && (n.rfind("rrl_feat", 0) == 0 || !c.rdna3 || wave64_all)) return (c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64));
+        if (!wave32 && (n.rfind("rrl_feat", 0) == 0 || !c.rdna3 || wave64_all)) {
+            Kernel& x = c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64);
+            if (!x.compiler.empty()) c.log("kernel %s: %s", n.c_str(), x.compiler.c_str());
+            return x;
+        }
         return c.K(n);
     }
 };

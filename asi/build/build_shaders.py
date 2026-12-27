@@ -21,7 +21,10 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, build_radv: bool):
             return
         dlist = frag_defs + list(defs)
         specs.append((f"{name}.spv", src, dlist))
-        if build_radv and re.match(r"^(blk_|rrl_blk|rrl_fc)", name):
+        if build_radv and (
+            not gfx11
+            or re.match(r"^(blk_|rrl_blk|rrl_fc|rrl_feat|rrl_down|rrl_post|rrl_expo)", name)
+        ):
             specs.append((f"radv/{name}.spv", src, dlist + ["OSR_ACO=1"]))
 
     # Preset K network blocks

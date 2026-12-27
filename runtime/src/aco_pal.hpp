@@ -8,6 +8,7 @@
 // 244 push bytes, gfx12 only, records named OSRACO01 (aco-tools/osr/osr_record.py writes them).
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -47,6 +48,7 @@ struct Value {
         for (auto& f : fields) if (f.first == key) return f.second;
         throw std::runtime_error("missing metadata field: " + key);
     }
+    const Value& at(const std::string& key) const { return const_cast<Value*>(this)->at(key); }
     void set(const std::string& key, Value v) {
         require(kind == Map, "expected metadata map");
         for (auto& f : fields) if (f.first == key) { f.second = std::move(v); return; }
@@ -128,7 +130,7 @@ inline bool is_gfx12(uint32_t m) { return m == 0x48 || m == 0x4e; }   // gfx1200
 
 struct Record {
     uint64_t spv_hash = 0, code_hash = 0;
-    uint32_t rsrc1 = 0, rsrc2 = 0, rsrc3 = 0, exec = 0, wg = 0, shared = 0, push_bytes = 0, user = 0, mach = 0;
+    uint32_t rsrc1 = 0, rsrc2 = 0, rsrc3 = 0, exec = 0, wg = 0, shared = 0, push_bytes = 0, user = 0, mach = 0, wave = 32;
     int set0 = -1, push = -1, grid = -1;
     std::vector<std::pair<int, int>> inlines;   // (ACO SGPR, push dword)
     Bytes code;
@@ -143,15 +145,19 @@ struct Record {
         r.set0 = read<int32_t>(b, 56), r.push = read<int32_t>(b, 60), r.grid = read<int32_t>(b, 64);
         const auto n = read<uint32_t>(b, 68), sz = read<uint32_t>(b, 72);
         r.mach = read<uint32_t>(b, 76);
+        const uint32_t ws = read<uint32_t>(b, 84);
+        r.wave = ws ? ws : 32;
+        require(r.wave == 32 || r.wave == 64, "record wave size");
         require(n <= 32 && sz && sz % 4 == 0 && uint64_t(96) + 8 * n + sz == b.size(), "record sizes");
-        for (size_t i = 80; i < 96; ++i) require(b[i] == 0, "record reserved field");
+        for (size_t i = 80; i < 84; ++i) require(b[i] == 0, "record reserved field");
+        for (size_t i = 88; i < 96; ++i) require(b[i] == 0, "record reserved field");
         for (unsigned i = 0; i < n; ++i) r.inlines.emplace_back(read<int32_t>(b, 96 + 8 * i), read<int32_t>(b, 100 + 8 * i));
         r.code = Bytes(b.begin() + 96 + 8 * n, b.end());
         require(hash(r.code.data(), r.code.size()) == r.code_hash, "record code checksum");
         require(is_gfx12(r.mach), "record not for RDNA4");
         // no scratch (bit 0), user SGPRs as counted, tgid/tg_size/tidig fields only
         require(!(r.rsrc2 & ~uint32_t(0x00ff9fbe)) && !(r.rsrc3 & ~uint32_t(0xff0)) && r.user == ((r.rsrc2 >> 1) & 31), "unsupported scratch/config");
-        require(r.exec && r.exec <= sz && r.exec % 4 == 0 && r.wg && r.wg <= 1024 && r.push_bytes <= 244, "record resource limits");
+        require(r.exec && r.exec <= sz && r.exec % 4 == 0 && r.wg && r.wg <= 1024 && (r.wg % r.wave) == 0 && r.push_bytes <= 244, "record resource limits");
         require(r.shared <= (((r.rsrc2 >> 15) & 511) * 512), "record LDS allocation mismatch");
         std::vector<bool> used(r.user, false);
         auto take = [&](int reg) { require(reg >= 0 && uint32_t(reg) < r.user && !used[reg], "overlapping record arguments"); used[reg] = true; };
@@ -280,10 +286,12 @@ struct Elf {
     }
 };
 
-// The driver's ELF for the same SPIR-V (same workgroup, wave32) as the container: its code and user-data mapping are
-// replaced by the record's.
-inline Bytes splice(const Bytes& binary, const Record& r) {
+// Splice an ACO record into a relocation-free driver template ELF (same wave size and RDNA4 family).
+// When workgroup[0] != 0, .threadgroup_dimensions is rewritten to workgroup[0..2] (checked against r.wg),
+// allowing a single cached template ELF per wave width (32 / 64) to host every compute kernel.
+inline Bytes splice(const Bytes& binary, const Record& r, std::array<uint32_t, 3> workgroup = {0, 0, 0}) {
     Elf e(binary);
+    require(is_gfx12(e.mach) && is_gfx12(r.mach), "record target architecture mismatch");
     auto text = e.find(".text"), note = e.find(".note"), sym = e.find(".symtab");
     require(e.sections[text].align == 256 && e.sections[text].addr == 0, "PAL entry alignment");
     const auto& sy = e.sections[sym];
@@ -335,24 +343,39 @@ inline Bytes splice(const Bytes& binary, const Record& r) {
         auto& p = ps.items[0];
         require(p.at(".type").s == "Cs", "not a compute pipeline");
         auto& cs = p.at(".hardware_stages").at(".cs");
-        require(cs.at(".wavefront_size").number() == 32 && cs.at(".entry_point_symbol").s == "_amdgpu_cs_main", "PAL compute ABI");
+        require(cs.at(".wavefront_size").number() == r.wave && cs.at(".entry_point_symbol").s == "_amdgpu_cs_main", "PAL compute ABI");
         const auto& dims = cs.at(".threadgroup_dimensions");
         require(dims.kind == Value::Array && dims.items.size() == 3, "invalid PAL workgroup dimensions");
-        require(dims.items[0].number() * dims.items[1].number() * dims.items[2].number() == r.wg, "workgroup size differs from the record");
+        if (workgroup[0]) {
+            require(workgroup[1] && workgroup[2] &&
+                        uint64_t(workgroup[0]) * workgroup[1] * workgroup[2] == r.wg,
+                    "workgroup size differs from the record");
+            Value wg_arr;
+            wg_arr.kind = Value::Array;
+            wg_arr.items = {Value(workgroup[0]), Value(workgroup[1]), Value(workgroup[2])};
+            cs.set(".threadgroup_dimensions", std::move(wg_arr));
+        } else {
+            require(dims.items[0].number() * dims.items[1].number() * dims.items[2].number() == r.wg,
+                    "workgroup size differs from the record");
+        }
         auto& map = cs.at(".user_data_reg_map");
         require(map.kind == Value::Array && map.items.size() == 32, "PAL user-data map");
         Arguments a(r);
         map.items.clear();
         for (auto x : a.map) map.items.emplace_back(x);
+        const uint64_t spill_thr = a.spill >= 0 ? kPushBase : 65535;
         p.set(".user_data_limit", Value(kUserDataLimit));
-        p.set(".spill_threshold", Value(a.spill >= 0 ? kPushBase : 65535));
+        p.set(".spill_threshold", Value(spill_thr));
+        cs.set(".shader_spill_threshold", Value(spill_thr));
         cs.set(".user_sgprs", Value(a.user));
-        cs.set(".sgpr_count", Value(103));
-        cs.set(".vgpr_count", Value(((r.rsrc1 & 63) + 1) * 8));
+        cs.set(".sgpr_count", Value(106));
+        const uint32_t vgpr_step = (r.wave == 64) ? 4u : 8u;
+        cs.set(".vgpr_count", Value(((r.rsrc1 & 63) + 1) * vgpr_step));
         cs.set(".lds_size", Value(((r.rsrc2 >> 15) & 511) * 512));
         cs.set(".float_mode", Value((r.rsrc1 >> 12) & 255));
         cs.set(".wgp_mode", Value::boolean((r.rsrc1 >> 29) & 1));
-        cs.set(".mem_ordered", Value::boolean((r.rsrc1 >> 30) & 1));
+        cs.set(".mem_ordered", Value::boolean(is_gfx12(e.mach) ? true : bool((r.rsrc1 >> 30) & 1)));
+        cs.set(".image_op", Value::boolean(r.set0 >= 0));
         cs.set(".forward_progress", Value::boolean((r.rsrc1 >> 31) & 1));
         cs.set(".fp16_overflow", Value::boolean((r.rsrc1 >> 26) & 1));
         cs.set(".scratch_en", Value::boolean(false));
@@ -361,6 +384,8 @@ inline Bytes splice(const Bytes& binary, const Record& r) {
         for (unsigned i = 0; i < 3; ++i) cr.set(i == 0 ? ".tgid_x_en" : i == 1 ? ".tgid_y_en" : ".tgid_z_en", Value::boolean((r.rsrc2 >> (7 + i)) & 1));
         cr.set(".tg_size_en", Value::boolean((r.rsrc2 >> 10) & 1));
         cr.set(".tidig_comp_cnt", Value((r.rsrc2 >> 11) & 3));
+        cr.set(".x_interleave", Value(0));
+        cr.set(".y_interleave", Value(0));
         auto h = hash(e.data[text].data(), e.data[text].size());
         cs.set(".checksum_value", Value(uint32_t(h)));
         Value ih;

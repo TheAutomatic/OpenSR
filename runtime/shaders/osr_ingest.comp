@@ -39,6 +39,29 @@ const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RG16F = 5, F
           F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12, F_RGB9E5 = 13;
 
 uint ld(uint o) { return U32(p.src).v[o >> 2]; }
+#ifdef OSR_ACO
+// Pure IEEE-754 f32 Horner sRGB->linear (no constant_data LUT and no transcendental v_log/v_exp).
+// Verified 256/256 bit-exact against kSrgb[128] for both fused FMA and separate mul+add.
+float srgb8(uint k) {
+    if (k <= 10u) return float(float16_t(float(k) * uintBitsToFloat(0x399f22b4u)));
+    const float x = float(k) * (1.0 / 256.0);
+    float v;
+    if (k < 64u) {
+        v = fma(uintBitsToFloat(0x3f539bd5u), x, uintBitsToFloat(0xbf812619u));
+        v = fma(v, x, uintBitsToFloat(0x3f6ea766u));
+        v = fma(v, x, uintBitsToFloat(0x3ef59882u));
+        v = fma(v, x, uintBitsToFloat(0x3d13be05u));
+        v = fma(v, x, uintBitsToFloat(0x3a5c4e58u));
+    } else {
+        v = fma(uintBitsToFloat(0x3d0f7d20u), x, uintBitsToFloat(0xbe2bd57fu));
+        v = fma(v, x, uintBitsToFloat(0x3f084167u));
+        v = fma(v, x, uintBitsToFloat(0x3f1681a6u));
+        v = fma(v, x, uintBitsToFloat(0x3ca0f584u));
+        v = fma(v, x, uintBitsToFloat(0x3afb78d8u));
+    }
+    return float(float16_t(v));
+}
+#else
 // sRGB -> linear of byte k, rounded to f16 (two per word)
 const uint kSrgb[128] = uint[](
     0x0cf90000u, 0x137610f9u, 0x163714f9u, 0x185a1776u, 0x199818f9u, 0x1adb1a37u, 0x1c1f1b88u, 0x1ce41c7fu, 0x1dbd1d4eu,
@@ -57,6 +80,7 @@ const uint kSrgb[128] = uint[](
     0x3aa53a95u, 0x3ac63ab6u, 0x3ae83ad7u, 0x3b093af9u, 0x3b2c3b1au, 0x3b4e3b3du, 0x3b713b5fu, 0x3b943b82u, 0x3bb83ba6u,
     0x3bdc3bcau, 0x3c003beeu);
 float srgb8(uint k) { vec2 t = unpackHalf2x16(kSrgb[k >> 1]); return (k & 1u) != 0u ? t.y : t.x; }
+#endif
 float f11(uint v) {
     uint e = v >> 6, m = v & 63u;
     if (e == 0u) return float(m) * exp2(-20.0);

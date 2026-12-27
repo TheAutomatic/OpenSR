@@ -318,7 +318,9 @@ struct ModelK : Model {
     const Kernel& k64(OsrContext& c, const std::string& n) {
         if (auto it = c.k.find(n); it != c.k.end()) return it->second;
         if (wave32 || (n == "hl_input_v" && !getenv("OSR_K_IN64"))) return c.K(n);
-        return (c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64));
+        Kernel& x = c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64);
+        if (!x.compiler.empty()) c.log("kernel %s: %s", n.c_str(), x.compiler.c_str());
+        return x;
     }
 
     // the blob with the f16 weight matrices of the pwin_reg.comp layers tile-major: tile (r0, k0) of a [rows][K] matrix is

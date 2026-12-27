@@ -96,8 +96,8 @@ function(spv name src)
             COMMAND ${CMAKE_COMMAND} -E rm ${o}.0
             DEPENDS ${src} ${SHADER_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py VERBATIM)
         list(APPEND SPVS ${o})
-    elseif(NOT OSR_RDNA2 AND NOT OSR_LDS_COPY AND name MATCHES "^(blk_|rrl_blk|rrl_fc)")
-        if(RADV_ARGS)   # another source for RADV: file, then its defines
+    elseif(NOT OSR_RDNA2 AND NOT OSR_LDS_COPY AND (NOT FRAG_DEF OR name MATCHES "^(blk_|rrl_blk|rrl_fc|rrl_feat|rrl_down|rrl_post|rrl_expo)"))
+        if(FRAG_DEF AND RADV_ARGS)   # another source for RADV: file, then its defines
             list(POP_FRONT RADV_ARGS src)
             list(TRANSFORM RADV_ARGS PREPEND -D OUTPUT_VARIABLE defs)
         endif()

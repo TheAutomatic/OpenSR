@@ -12,6 +12,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 
+#include "aco_pal.hpp"
 #include "dll_map.hpp"
 #include "gpu.hpp"
 #include "osr_lang.hpp"
@@ -413,6 +414,439 @@ void test_i18n_lang() {
     fs::remove_all(base, ec);
 }
 
+void test_aco_record_wave() {
+    auto make_rec = [](uint32_t ws, uint32_t wg) {
+        osr::aco::Bytes b(100, 0);
+        std::memcpy(b.data(), "OSRACO01", 8);
+        const uint32_t code = 0xbf810000u;  // s_endpgm
+        std::memcpy(b.data() + 96, &code, 4);
+        const uint64_t ch = osr::aco::hash(b.data() + 96, 4);
+        osr::aco::write<uint64_t>(b, 16, ch);
+        osr::aco::write<uint32_t>(b, 36, 4);   // exec
+        osr::aco::write<uint32_t>(b, 40, wg);  // wg
+        osr::aco::write<int32_t>(b, 56, -1);   // set0 absent
+        osr::aco::write<int32_t>(b, 60, -1);   // push absent
+        osr::aco::write<int32_t>(b, 64, -1);   // grid absent
+        osr::aco::write<uint32_t>(b, 72, 4);   // sz
+        osr::aco::write<uint32_t>(b, 76, 0x4e);  // gfx1201
+        osr::aco::write<uint32_t>(b, 84, ws);  // wave size
+        return b;
+    };
+    auto expect_throw = [](const osr::aco::Bytes& b, const char* name) {
+        try {
+            (void)osr::aco::Record::parse(b);
+            check_cond(false, name);
+        } catch (const std::runtime_error&) {
+            check_cond(true, name);
+        }
+    };
+
+    const auto r0 = osr::aco::Record::parse(make_rec(0, 64));
+    check_cond(r0.wave == 32 && r0.wg == 64, "aco::Record::parse maps legacy wave=0 to 32");
+
+    const auto r64 = osr::aco::Record::parse(make_rec(64, 256));
+    check_cond(r64.wave == 64 && r64.wg == 256, "aco::Record::parse accepts wave=64 with wg=256");
+
+    expect_throw(make_rec(16, 64), "aco::Record::parse rejects invalid wave=16");
+    expect_throw(make_rec(64, 32), "aco::Record::parse rejects wave=64 when wg % wave != 0");
+
+    auto bad80 = make_rec(64, 64);
+    bad80[80] = 1;
+    expect_throw(bad80, "aco::Record::parse rejects non-zero reserved byte 80");
+
+    auto bad88 = make_rec(64, 64);
+    bad88[88] = 1;
+    expect_throw(bad88, "aco::Record::parse rejects non-zero reserved byte 88");
+}
+
+osr::aco::Bytes make_synthetic_pal_elf(uint32_t mach, uint32_t wave, uint32_t wg_x, uint32_t wg_y, uint32_t wg_z) {
+    using namespace osr::aco;
+    auto push_val_str = [](const char* s) {
+        Value v;
+        v.kind = Value::String;
+        v.s = s;
+        return v;
+    };
+    auto make_arr = [](std::initializer_list<uint64_t> xs) {
+        Value v;
+        v.kind = Value::Array;
+        for (uint64_t x : xs) v.items.emplace_back(x);
+        return v;
+    };
+
+    Value cs;
+    cs.kind = Value::Map;
+    cs.set(".wavefront_size", Value(wave));
+    cs.set(".entry_point_symbol", push_val_str("_amdgpu_cs_main"));
+    cs.set(".threadgroup_dimensions", make_arr({wg_x, wg_y, wg_z}));
+    Value reg_map;
+    reg_map.kind = Value::Array;
+    reg_map.items.emplace_back(0x10000000u);
+    for (int i = 1; i < 32; ++i) reg_map.items.emplace_back(0xffffffffu);
+    cs.set(".user_data_reg_map", std::move(reg_map));
+    cs.set(".user_sgprs", Value(1));
+    cs.set(".sgpr_count", Value(16));
+    cs.set(".vgpr_count", Value(16));
+    cs.set(".lds_size", Value(0));
+    cs.set(".float_mode", Value(192));
+    cs.set(".wgp_mode", Value::boolean(false));
+    cs.set(".mem_ordered", Value::boolean(true));
+    cs.set(".image_op", Value::boolean(false));
+    cs.set(".forward_progress", Value::boolean(false));
+    cs.set(".scratch_en", Value::boolean(false));
+    cs.set(".scratch_memory_size", Value(0));
+
+    Value stages;
+    stages.kind = Value::Map;
+    stages.set(".cs", std::move(cs));
+
+    Value cr;
+    cr.kind = Value::Map;
+    cr.set(".tgid_x_en", Value::boolean(true));
+    cr.set(".tgid_y_en", Value::boolean(true));
+    cr.set(".tgid_z_en", Value::boolean(false));
+    cr.set(".tg_size_en", Value::boolean(false));
+    cr.set(".tidig_comp_cnt", Value(1));
+    cr.set(".x_interleave", Value(4));
+    cr.set(".y_interleave", Value(4));
+
+    Value pipe;
+    pipe.kind = Value::Map;
+    pipe.set(".api", push_val_str("Vulkan"));
+    pipe.set(".type", push_val_str("Cs"));
+    pipe.set(".user_data_limit", Value(10));
+    pipe.set(".spill_threshold", Value(65535));
+    pipe.set(".hardware_stages", std::move(stages));
+    pipe.set(".compute_registers", std::move(cr));
+
+    Value pipes;
+    pipes.kind = Value::Array;
+    pipes.items.push_back(std::move(pipe));
+
+    Value meta;
+    meta.kind = Value::Map;
+    meta.set("amdpal.version", make_arr({3, 6}));
+    meta.set("amdpal.pipelines", std::move(pipes));
+
+    Bytes md;
+    encode(md, meta);
+    Bytes note;
+    const Bytes owner = {'A', 'M', 'D', 'G', 'P', 'U', 0};
+    word(note, uint32_t(owner.size()));
+    word(note, uint32_t(md.size()));
+    word(note, 32u);
+    note.insert(note.end(), owner.begin(), owner.end());
+    while (note.size() % 4) note.push_back(0);
+    note.insert(note.end(), md.begin(), md.end());
+    while (note.size() % 4) note.push_back(0);
+
+    Bytes text(256, 0);
+    write<uint32_t>(text, 0, 0xbfb00000u);  // s_endpgm
+    for (size_t i = 4; i < text.size(); i += 4) write<uint32_t>(text, i, 0xbf9f0000u);
+
+    // String tables: .strtab (symbols) and .shstrtab (section names)
+    Bytes strtab = {0};
+    const uint32_t sym_name_off = uint32_t(strtab.size());
+    const char* cs_name = "_amdgpu_cs_main";
+    strtab.insert(strtab.end(), cs_name, cs_name + std::strlen(cs_name) + 1);
+
+    // .symtab: null sym (24 B) + _amdgpu_cs_main (24 B, STT_FUNC=2, shndx=1 (.text))
+    Bytes symtab(48, 0);
+    write<uint32_t>(symtab, 24 + 0, sym_name_off);
+    symtab[24 + 4] = 0x12;  // STB_GLOBAL | STT_FUNC
+    write<uint16_t>(symtab, 24 + 6, 1);  // .text section index
+    write<uint64_t>(symtab, 24 + 8, 0);  // st_value
+    write<uint64_t>(symtab, 24 + 16, 4); // st_size
+
+    Bytes shstrtab = {0};
+    auto add_shname = [&](const char* s) -> uint32_t {
+        const uint32_t off = uint32_t(shstrtab.size());
+        shstrtab.insert(shstrtab.end(), s, s + std::strlen(s) + 1);
+        return off;
+    };
+    const uint32_t n_text = add_shname(".text");
+    const uint32_t n_note = add_shname(".note");
+    const uint32_t n_sym = add_shname(".symtab");
+    const uint32_t n_str = add_shname(".strtab");
+    const uint32_t n_shstr = add_shname(".shstrtab");
+
+    std::vector<Section> secs(6);
+    std::vector<Bytes> data(6);
+    std::memset(&secs[0], 0, sizeof(Section));
+    secs[1] = {n_text, 1, 6, 0, 0, 0, 0, 0, 256, 0}; data[1] = std::move(text);
+    secs[2] = {n_note, 7, 0, 0, 0, 0, 0, 0, 4, 0};   data[2] = std::move(note);
+    secs[3] = {n_sym, 2, 0, 0, 0, 0, 4, 1, 8, 24};   data[3] = std::move(symtab);
+    secs[4] = {n_str, 3, 0, 0, 0, 0, 0, 0, 1, 0};    data[4] = std::move(strtab);
+    secs[5] = {n_shstr, 3, 0, 0, 0, 0, 0, 0, 1, 0};  data[5] = std::move(shstrtab);
+
+    Bytes out(64, 0);
+    std::memcpy(out.data(), "\x7f" "ELF", 4);
+    out[4] = 2; out[5] = 1; out[6] = 1; out[7] = 65;  // ELFCLASS64, LSB, ELFOSABI_AMDGPU_PAL
+    write<uint16_t>(out, 16, 1);    // ET_REL
+    write<uint16_t>(out, 18, 224);  // EM_AMDGPU
+    write<uint32_t>(out, 20, 1);
+    write<uint32_t>(out, 48, mach);
+    write<uint16_t>(out, 52, 64);
+    write<uint16_t>(out, 58, 64);
+    write<uint16_t>(out, 60, uint16_t(secs.size()));
+    write<uint16_t>(out, 62, 5);    // .shstrtab
+    for (size_t i = 1; i < secs.size(); ++i) {
+        const size_t align = std::max<uint64_t>(secs[i].align, 1);
+        out.resize((out.size() + align - 1) & ~(align - 1));
+        secs[i].offset = out.size();
+        secs[i].size = data[i].size();
+        out.insert(out.end(), data[i].begin(), data[i].end());
+    }
+    out.resize((out.size() + 7) & ~size_t(7));
+    write<uint64_t>(out, 40, uint64_t(out.size()));
+    for (const auto& s : secs) {
+        const size_t p = out.size();
+        out.resize(p + 64);
+        write(out, p, s);
+    }
+    return out;
+}
+
+osr::aco::Value extract_pal_meta(const osr::aco::Bytes& elf_bytes) {
+    using namespace osr::aco;
+    Elf e(elf_bytes);
+    const Bytes& src = e.data[e.find(".note")];
+    size_t pos = 0;
+    while (pos < src.size()) {
+        const uint32_t ns = read<uint32_t>(src, pos);
+        const uint32_t ds = read<uint32_t>(src, pos + 4);
+        const uint32_t type = read<uint32_t>(src, pos + 8);
+        pos += 12 + ((uint64_t(ns) + 3) & ~uint64_t(3));
+        const size_t desc = pos;
+        pos += (uint64_t(ds) + 3) & ~uint64_t(3);
+        if (type == 32) return unpack(Bytes(src.begin() + desc, src.begin() + desc + ds));
+    }
+    throw std::runtime_error("no PAL metadata note");
+}
+
+void test_aco_template_splice() {
+    using namespace osr::aco;
+    auto make_rec_raw = [](uint32_t mach, uint32_t ws, uint32_t wg, uint32_t rsrc1, uint32_t rsrc2,
+                           uint32_t shared, uint32_t push_bytes, uint32_t user, int set0, int push,
+                           const std::vector<std::pair<int, int>>& inlines) {
+        Bytes code(8, 0);
+        write<uint32_t>(code, 0, 0xbfb00000u);  // s_endpgm
+        write<uint32_t>(code, 4, 0xbf9f0000u);  // s_code_end
+        Bytes b(96 + 8 * inlines.size() + code.size(), 0);
+        std::memcpy(b.data(), "OSRACO01", 8);
+        write<uint64_t>(b, 8, 0x123456789abcdef0ull);
+        write<uint64_t>(b, 16, hash(code.data(), code.size()));
+        write<uint32_t>(b, 24, rsrc1);
+        write<uint32_t>(b, 28, rsrc2);
+        write<uint32_t>(b, 32, 0);
+        write<uint32_t>(b, 36, 4);
+        write<uint32_t>(b, 40, wg);
+        write<uint32_t>(b, 44, shared);
+        write<uint32_t>(b, 48, push_bytes);
+        write<uint32_t>(b, 52, user);
+        write<int32_t>(b, 56, set0);
+        write<int32_t>(b, 60, push);
+        write<int32_t>(b, 64, -1);
+        write<uint32_t>(b, 68, uint32_t(inlines.size()));
+        write<uint32_t>(b, 72, uint32_t(code.size()));
+        write<uint32_t>(b, 76, mach);
+        write<uint32_t>(b, 84, ws);
+        for (size_t i = 0; i < inlines.size(); ++i) {
+            write<int32_t>(b, 96 + 8 * i, inlines[i].first);
+            write<int32_t>(b, 100 + 8 * i, inlines[i].second);
+        }
+        std::memcpy(b.data() + 96 + 8 * inlines.size(), code.data(), code.size());
+        return Record::parse(b);
+    };
+
+    // 1. Wave32 [16,16,1] template hosting a 1D [32,1,1] spilled-push kernel with LDS
+    const Bytes tmpl32 = make_synthetic_pal_elf(0x4e, 32, 16, 16, 1);
+    const uint32_t rsrc1_32 = (7u) | (192u << 12) | (1u << 26);  // 64 VGPRs (8*8), fp16_ovfl=1, wgp=0
+    const uint32_t rsrc2_32 = (1u << 1) | (1u << 7) | (16u << 15);  // 1 user SGPR (push ptr), tgid_x, 8192B LDS
+    const Record rec32 = make_rec_raw(0x4e, 32, 32, rsrc1_32, rsrc2_32, 4096, 64, 1, -1, 0, {});
+    const Bytes spliced32 = splice(tmpl32, rec32, {32, 1, 1});
+    const Value meta32 = extract_pal_meta(spliced32);
+    const Value& p32 = meta32.at("amdpal.pipelines").items[0];
+    const Value& cs32 = p32.at(".hardware_stages").at(".cs");
+    const Value& cr32 = p32.at(".compute_registers");
+    const auto& dims32 = cs32.at(".threadgroup_dimensions").items;
+    check_cond(dims32.size() == 3 && dims32[0].number() == 32 && dims32[1].number() == 1 && dims32[2].number() == 1,
+               "aco::splice rewrites .threadgroup_dimensions from [16,16,1] template to [32,1,1]");
+    check_cond(p32.at(".spill_threshold").number() == kPushBase &&
+                   cs32.at(".shader_spill_threshold").number() == kPushBase &&
+                   p32.at(".user_data_limit").number() == kUserDataLimit &&
+                   cs32.at(".sgpr_count").number() == 106 &&
+                   cs32.at(".vgpr_count").number() == 64 &&
+                   cs32.at(".lds_size").number() == 8192 &&
+                   cr32.at(".x_interleave").number() == 0 &&
+                   cr32.at(".y_interleave").number() == 0,
+               "aco::splice updates spill_threshold, shader_spill_threshold, sgpr_count, vgpr_count, lds_size, and interleave");
+
+    // 2. Wave64 [16,16,1] template hosting a wave64 views kernel with WGP=1
+    const Bytes tmpl64 = make_synthetic_pal_elf(0x48, 64, 16, 16, 1);
+    const uint32_t rsrc1_64 = (14u) | (192u << 12) | (1u << 29);  // 60 VGPRs (15*4), wgp=1
+    const uint32_t rsrc2_64 = (3u << 1) | (1u << 7) | (1u << 8);  // 3 user SGPRs (set0 + 2 inline)
+    const Record rec64 = make_rec_raw(0x48, 64, 256, rsrc1_64, rsrc2_64, 0, 16, 3, 0, -1, {{1, 0}, {2, 1}});
+    const Bytes spliced64 = splice(tmpl64, rec64, {16, 16, 1});
+    const Value meta64 = extract_pal_meta(spliced64);
+    const Value& p64 = meta64.at("amdpal.pipelines").items[0];
+    const Value& cs64 = p64.at(".hardware_stages").at(".cs");
+    check_cond(cs64.at(".wavefront_size").number() == 64 &&
+                   cs64.at(".vgpr_count").number() == 60 &&
+                   cs64.at(".user_data_reg_map").items[1].number() == kDescriptorSlot &&
+                   cs64.at(".image_op").raw == Bytes{0xc3} &&
+                   cs64.at(".wgp_mode").raw == Bytes{0xc3} &&
+                   p64.at(".spill_threshold").number() == 65535 &&
+                   cs64.at(".shader_spill_threshold").number() == 65535,
+               "aco::splice handles gfx1200 wave64 views kernel with VGPR granularity 4 and set0=65");
+
+    // 3. Negative tests: mismatched workgroup product, zero dimension, wave mismatch
+    auto expect_throw = [](auto&& fn, const char* name) {
+        try {
+            fn();
+            check_cond(false, name);
+        } catch (const std::exception&) {
+            check_cond(true, name);
+        }
+    };
+    expect_throw([&] { (void)splice(tmpl32, rec32, {16, 16, 1}); },
+                 "aco::splice rejects workgroup dimensions whose product differs from record.wg");
+    expect_throw([&] { (void)splice(tmpl32, rec32, {32, 0, 1}); },
+                 "aco::splice rejects zero workgroup dimension");
+    expect_throw([&] { (void)splice(tmpl32, rec64, {16, 16, 1}); },
+                 "aco::splice rejects wave64 record into wave32 template");
+}
+
+void test_live_rdna4_pure_aco() {
+    namespace fs = std::filesystem;
+    const fs::path exe_dir = fs::path(osr::u8::module_file_w(nullptr)).parent_path();
+    const fs::path shaders_dir = exe_dir / L"opensr-amd" / L"shaders";
+    const fs::path pack_spv = shaders_dir / L"osr_pack.spv";
+    std::error_code ec;
+    if (!fs::is_regular_file(pack_spv, ec)) {
+        std::printf("[SKIP] live RDNA4 Pure-ACO test (no staged opensr-amd/shaders beside exe)\n");
+        return;
+    }
+
+    IDXGIFactory4* fac = nullptr;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac))) || !fac) {
+        check_cond(false, "live Pure-ACO: CreateDXGIFactory2");
+        return;
+    }
+    IDXGIAdapter1* ad = nullptr;
+    for (UINT i = 0; fac->EnumAdapters1(i, &ad) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        ad->GetDesc1(&d);
+        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && d.VendorId == 0x1002u) break;
+        ad->Release();
+        ad = nullptr;
+    }
+    fac->Release();
+    if (!ad) {
+        std::printf("[SKIP] live RDNA4 Pure-ACO test (no AMD hardware adapter)\n");
+        return;
+    }
+    ID3D12Device* dev = nullptr;
+    HRESULT hr = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+    ad->Release();
+    if (FAILED(hr) || !dev) {
+        check_cond(false, "live Pure-ACO: D3D12CreateDevice");
+        return;
+    }
+
+    const fs::path tmp_cache = fs::temp_directory_path() / L"opensr_unit_aco_cold_cache";
+    fs::remove_all(tmp_cache, ec);
+    fs::create_directories(tmp_cache, ec);
+
+    // Clear any ambient overrides: default discovery MUST find opensr-amd/aco/<target>/manifest.msgpack.
+    SetEnvironmentVariableA("OSR_ACO", nullptr);
+    SetEnvironmentVariableA("OSR_ACO_DIR", nullptr);
+    SetEnvironmentVariableA("OSR_ACO_TARGET", nullptr);
+
+    std::unique_ptr<osr::VkCompiler> vkc;
+    osr::D3dGpu gpu;
+    std::string err;
+    const bool ok_init = gpu.init(dev, &vkc, tmp_cache.wstring(), err);
+    check_cond(ok_init && gpu.amd_ext(), "live Pure-ACO: D3dGpu::init with AMD extension");
+    if (!ok_init || !gpu.amd_ext()) {
+        dev->Release();
+        fs::remove_all(tmp_cache, ec);
+        return;
+    }
+
+    const uint32_t mach = osr::elf_mach(gpu.elf_of(osr::u8::text(pack_spv), 32));
+    if (!osr::aco::is_gfx12(mach)) {
+        std::printf("[SKIP] live RDNA4 Pure-ACO test (adapter mach=0x%x is not RDNA4)\n", mach);
+        dev->Release();
+        fs::remove_all(tmp_cache, ec);
+        return;
+    }
+
+    std::string view_why;
+    check_cond(gpu.init_views(view_why), "live Pure-ACO: D3dGpu::init_views succeeds");
+
+    // Load 6 diverse kernels spanning all 3 layouts (bda/views/tex), wave32 & wave64, and multiple workgroup shapes.
+    struct Case { const wchar_t* file; uint32_t sub; };
+    const Case cases[] = {
+        {L"osr_pack.spv", 32},
+        {L"osr_ingest.spv", 32},
+        {L"osr_vcheck_v.spv", 32},
+        {L"rrl_blk64_0mf8txfe8.spv", 32},
+        {L"rrl_post3_b0xp_tv.spv", 64},
+        {L"hl_output_p_tv.spv", 64},
+    };
+    bool all_aco = true;
+    for (const Case& c : cases) {
+        const fs::path sp = shaders_dir / c.file;
+        try {
+            osr::Kernel k = gpu.load(osr::u8::text(sp), c.sub);
+            const bool is_aco = k.pso != nullptr && k.aco && k.compiler.rfind("ACO ", 0) == 0;
+            if (!is_aco) {
+                std::fprintf(stderr, "  expected ACO for %ls, got aco=%d compiler='%s'\n", c.file, int(k.aco), k.compiler.c_str());
+                all_aco = false;
+            }
+            gpu.destroy(k);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  failed loading %ls: %s\n", c.file, e.what());
+            all_aco = false;
+        }
+    }
+    check_cond(all_aco, "live Pure-ACO: all 6 diverse kernels loaded via default aco/<target>/manifest.msgpack");
+    // Cold cache must compile at most the 2 template ELFs (osr_pack wave32 + wave64): ZERO per-shader LLPC compiles!
+    check_cond(gpu.cache_misses() <= 2,
+               "live Pure-ACO: <= 2 LLPC template compiles (osr_pack w32+w64 only, ZERO per-shader LLPC compile)");
+
+    // Negative check: missing/corrupt ACO dir must FAIL FAST (NO silent LLPC fallback on RDNA4!)
+    const fs::path empty_aco = tmp_cache / L"empty_aco";
+    fs::create_directories(empty_aco, ec);
+    SetEnvironmentVariableA("OSR_ACO_DIR", osr::u8::text(empty_aco).c_str());
+    bool threw_on_missing = false;
+    try {
+        osr::Kernel k = gpu.load(osr::u8::text(shaders_dir / L"rrl_blk64_0mf8txfe8.spv"), 32);
+        gpu.destroy(k);
+    } catch (const std::exception&) {
+        threw_on_missing = true;
+    }
+    SetEnvironmentVariableA("OSR_ACO_DIR", nullptr);
+    check_cond(threw_on_missing, "live Pure-ACO: missing manifest fails fast (NO silent LLPC fallback)");
+
+    // Opt-in A/B switch check: OSR_ACO=0 must select LLPC explicitly.
+    SetEnvironmentVariableA("OSR_ACO", "0");
+    bool llpc_opt_in = false;
+    try {
+        osr::Kernel k = gpu.load(osr::u8::text(pack_spv), 32);
+        llpc_opt_in = (k.pso != nullptr && !k.aco && k.compiler.find("LLPC (OSR_ACO=0)") != std::string::npos);
+        gpu.destroy(k);
+    } catch (const std::exception&) {
+        llpc_opt_in = false;
+    }
+    SetEnvironmentVariableA("OSR_ACO", nullptr);
+    check_cond(llpc_opt_in, "live Pure-ACO: explicit OSR_ACO=0 selects LLPC for A/B verification");
+
+    dev->Release();
+    fs::remove_all(tmp_cache, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -423,6 +857,9 @@ int main() {
     test_ngx_vtable_abi();
     test_nan_and_env_helpers();
     test_i18n_lang();
+    test_aco_record_wave();
+    test_aco_template_splice();
+    test_live_rdna4_pure_aco();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks failed\n", g_fail);
         return 1;

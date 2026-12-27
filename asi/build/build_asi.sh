@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds standalone opensr-amd.asi (OptiScaler Plugin API v3 provider + embedded OpenSR runtime) via MinGW-w64.
-# Adapted from OpenRR (asi/build/build_asi.sh).
+# Builds standalone opensr-amd.asi (OptiScaler Plugin API v3 provider + embedded OpenSR runtime) via MinGW-w64
+# and offline Mesa 26.3.3 ACO RDNA4 records (gfx1201 + gfx1200).
 # Usage: bash asi/build/build_asi.sh [build_dir]
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
@@ -11,9 +11,16 @@ stage="$out/stage"
 if [[ "${OPENSR_CLEAN_STAGE:-0}" == "1" ]]; then
     rm -rf -- "$stage"
 fi
-mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/opensr-amd/shaders" "$stage/opensr-amd/shaders/aco" "$stage/opensr-amd/lang/fonts"
+rm -rf -- "$stage/opensr-amd/shaders/aco" "$stage/opensr-amd/shaders-gfx11/aco"
+mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/opensr-amd/shaders" "$stage/opensr-amd/lang/fonts"
 
 jobs=${OPENSR_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}
+if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "invalid OPENSR_BUILD_JOBS: $jobs" >&2
+    exit 1
+fi
+export OPENSR_BUILD_JOBS="$jobs"
+
 cxx=${OPENSR_MINGW:-x86_64-w64-mingw32-g++}
 cc=${OPENSR_MINGW_CC:-x86_64-w64-mingw32-gcc}
 objdump=${OPENSR_OBJDUMP:-$(command -v x86_64-w64-mingw32-objdump || command -v objdump)}
@@ -78,6 +85,7 @@ pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/runtime.cpp -o "$out/rt_runtim
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_k.cpp -o "$out/rt_model_k.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/model_rrl.cpp -o "$out/rt_model_rrl.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/d3d12.cpp -o "$out/rt_d3d12.o"
+pool_run "$cxx" "${common_cxx[@]}" -DOPENSR_TEST_HOOKS=1 -c runtime/src/d3d12.cpp -o "$out/rt_d3d12_test.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkc.cpp -o "$out/rt_vkc.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkexec.cpp -o "$out/rt_vkexec.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vk_host.cpp -o "$out/rt_vk_host.o"
@@ -90,7 +98,7 @@ pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/trampo
 pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/buffer.c" -o "$out/mh_buffer.o"
 pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hde/hde64.c" -o "$out/mh_hde.o"
 if [[ -f asi/test/test_opensr_units.cpp ]]; then
-    pool_run "$cxx" "${common_cxx[@]}" -c asi/test/test_opensr_units.cpp -o "$out/test_opensr_units.o"
+    pool_run "$cxx" "${common_cxx[@]}" -DOPENSR_TEST_HOOKS=1 -c asi/test/test_opensr_units.cpp -o "$out/test_opensr_units.o"
 fi
 if [[ -f asi/test/test_optiscaler_harness.cpp ]]; then
     pool_run "$cxx" "${common_cxx[@]}" -c asi/test/test_optiscaler_harness.cpp -o "$out/test_optiscaler_harness.o"
@@ -129,7 +137,7 @@ rm -f "$out/opensr-amd.debug"
 
 if [[ -f "$out/test_opensr_units.o" ]]; then
     test_objs=("$out/test_opensr_units.o"
-               "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
+               "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12_test.o"
                "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_split.o"
                "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
@@ -153,17 +161,36 @@ if [[ -f "$out/test_stage_b.o" ]]; then
         "${ldflags[@]}" -o "$out/test_stage_b.exe"
 fi
 
-echo "[4/4] Compiling SPIR-V shaders & staging self-contained package..."
+echo "[4/4] Compiling SPIR-V shaders, offline ACO records & staging package..."
 python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders" --jobs "$jobs" --prune
 python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders" "$stage/opensr-amd/shaders/radv"
-mkdir -p -- "$stage/opensr-amd/shaders/aco"
-cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders/aco/aco.txt"
 if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     python3 asi/build/build_shaders.py "$glslang" . "$stage/opensr-amd/shaders-gfx11" --gfx11 --jobs "$jobs" --prune
     python3 -I tools/fp8_mix_check.py "$stage/opensr-amd/shaders-gfx11" "$stage/opensr-amd/shaders-gfx11/radv"
-    mkdir -p -- "$stage/opensr-amd/shaders-gfx11/aco"
-    cp -- runtime/aco/aco.txt "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"
 fi
+
+# Offline RDNA4 Pure-ACO capture (Mesa 26.3.3 drm-shim, CPU-only, both gfx1201 and gfx1200).
+build_aco=${OPENSR_BUILD_ACO:-1}
+if [[ "$build_aco" == "1" ]]; then
+    bash asi/build/mesa/build_capture_263.sh
+    tools=build/aco-tools
+    for aco_target in gfx1201 gfx1200; do
+        python3 asi/build/build_aco_records.py \
+            "$stage/opensr-amd/shaders" \
+            --toolchain "$tools/toolchain.json" \
+            --capture "$tools/osr_aco_capture" \
+            --out "$stage/opensr-amd/aco" \
+            --target "$aco_target" \
+            --capture-dir "$out/aco-capture-$aco_target" \
+            --jobs "$jobs"
+    done
+elif [[ "$build_aco" == "0" ]]; then
+    rm -rf -- "$stage/opensr-amd/aco"
+else
+    echo "FATAL: invalid OPENSR_BUILD_ACO='$build_aco' (expected 1 or 0)" >&2
+    exit 1
+fi
+
 python3 asi/build/make_lang.py "$stage/opensr-amd/lang/English.txt" asi/src/osr_opti_plugin.cpp
 cp -- asi/lang/zh-CN.txt asi/lang/ja.txt asi/lang/ko.txt asi/lang/pt-BR.txt "$stage/opensr-amd/lang/"
 cp -- asi/lang/fonts/README.txt asi/lang/fonts/Noto-CJK-LICENSE.txt "$stage/opensr-amd/lang/fonts/"
@@ -181,46 +208,104 @@ cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
 cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
 cp -- asi/package/README_OpenSR.txt "$stage/README_OpenSR.txt"
 
-# Post-stage completeness checks for RDNA4 + RDNA3 + RADV + OPACK + i18n + legal assets
-for req in \
-    "$stage/README_OpenSR.txt" \
-    "$stage/opensr-amd/shaders/osr_pack.spv" \
-    "$stage/opensr-amd/shaders/hl_output_p_v.spv" \
-    "$stage/opensr-amd/shaders/rrl_downx_op_v.spv" \
-    "$stage/opensr-amd/shaders/rrl_post3_b0x_tv.spv" \
-    "$stage/opensr-amd/shaders/radv/blk_enc0.spv" \
-    "$stage/opensr-amd/shaders/aco/aco.txt" \
-    "$stage/opensr-amd/lang/English.txt" \
-    "$stage/opensr-amd/lang/zh-CN.txt" \
-    "$stage/opensr-amd/lang/ja.txt" \
-    "$stage/opensr-amd/lang/ko.txt" \
-    "$stage/opensr-amd/lang/pt-BR.txt" \
-    "$stage/opensr-amd/lang/fonts/README.txt" \
-    "$stage/opensr-amd/lang/fonts/Noto-CJK-LICENSE.txt" \
-    "$stage/opensr-amd/OpenSR_LICENSE.txt" \
-    "$stage/opensr-amd/OpenSR_NOTICE.txt" \
-    "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md" \
-    "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"; do
-    if [[ ! -s "$req" ]]; then
-        echo "FATAL: missing required staged asset: $req" >&2
-        exit 1
-    fi
-done
+# Post-stage completeness & integrity audit (RDNA4 + ACO 1:1 coverage + RDNA3 + i18n + legal + release hygiene)
+python3 - "$stage" "$build_aco" "${OPENSR_BUILD_GFX11:-1}" <<'PY'
+import hashlib, json, pathlib, struct, sys
+sys.path.insert(0, str(pathlib.Path("asi/build").resolve()))
+import build_aco_records as bar
 
-if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
-    for req in \
-        "$stage/opensr-amd/shaders-gfx11/rdna3.txt" \
-        "$stage/opensr-amd/shaders-gfx11/osr_pack.spv" \
-        "$stage/opensr-amd/shaders-gfx11/hl_output_p_v.spv" \
-        "$stage/opensr-amd/shaders-gfx11/rrl_downx_op_v.spv" \
-        "$stage/opensr-amd/shaders-gfx11/radv/blk_enc0.spv" \
-        "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"; do
-        if [[ ! -s "$req" ]]; then
-            echo "FATAL: missing required RDNA3 staged asset: $req" >&2
-            exit 1
-        fi
-    done
-fi
+stage = pathlib.Path(sys.argv[1])
+build_aco = sys.argv[2] == "1"
+build_gfx11 = sys.argv[3] == "1"
+
+required = [
+    "README_OpenSR.txt",
+    "OptiScaler/plugins/opensr-amd.asi",
+    "opensr-amd/shaders/osr_pack.spv",
+    "opensr-amd/shaders/hl_output_p_v.spv",
+    "opensr-amd/shaders/rrl_downx_op_v.spv",
+    "opensr-amd/shaders/rrl_post3_b0x_tv.spv",
+    "opensr-amd/shaders/radv/blk_enc0.spv",
+    "opensr-amd/shaders/radv/osr_ingest.spv",
+    "opensr-amd/shaders/radv/hl_input_tv.spv",
+    "opensr-amd/shaders/radv/k_expo_v.spv",
+    "opensr-amd/lang/English.txt",
+    "opensr-amd/lang/zh-CN.txt",
+    "opensr-amd/lang/ja.txt",
+    "opensr-amd/lang/ko.txt",
+    "opensr-amd/lang/pt-BR.txt",
+    "opensr-amd/lang/fonts/README.txt",
+    "opensr-amd/lang/fonts/Noto-CJK-LICENSE.txt",
+    "opensr-amd/OpenSR_LICENSE.txt",
+    "opensr-amd/OpenSR_NOTICE.txt",
+    "opensr-amd/OpenSR_MIT-PERMISSION.md",
+    "opensr-amd/OpenSR_THIRD_PARTY.md",
+]
+if build_gfx11:
+    required += [
+        "opensr-amd/shaders-gfx11/rdna3.txt",
+        "opensr-amd/shaders-gfx11/osr_pack.spv",
+        "opensr-amd/shaders-gfx11/hl_output_p_v.spv",
+        "opensr-amd/shaders-gfx11/rrl_downx_op_v.spv",
+        "opensr-amd/shaders-gfx11/radv/blk_enc0.spv",
+    ]
+for rel in required:
+    p = stage / rel
+    if not p.is_file() or p.stat().st_size == 0:
+        raise SystemExit(f"FATAL: missing required staged asset: {p}")
+
+# Reject forbidden files / leaked test-only env strings
+files = sorted(p for p in stage.rglob("*") if p.is_file())
+forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib", ".log", ".tmp", ".bak", ".pyc", ".safetensors", ".onrw")
+bad = [p.relative_to(stage).as_posix() for p in files if any(tok in p.name.lower() for tok in forbidden_tokens)]
+if bad:
+    raise SystemExit(f"FATAL: forbidden files in stage: {bad}")
+
+asi_bytes = (stage / "OptiScaler/plugins/opensr-amd.asi").read_bytes()
+for tok in (b"OSR_ACO_DIR", b"OSR_ACO_TARGET", b"ONR_ACO_DIR", b"ONR_ACO_TARGET"):
+    if tok in asi_bytes:
+        raise SystemExit(f"FATAL: test-only env hook {tok.decode()} leaked into production opensr-amd.asi")
+
+# RDNA4 shaders & radv/ 1:1 parity
+rdna4_dir = stage / "opensr-amd/shaders"
+rdna4_spvs = sorted(rdna4_dir.glob("*.spv"))
+rdna4_radv = sorted((rdna4_dir / "radv").glob("*.spv"))
+if {p.name for p in rdna4_spvs} != {p.name for p in rdna4_radv}:
+    raise SystemExit(f"FATAL: RDNA4 shaders/ ({len(rdna4_spvs)}) vs radv/ ({len(rdna4_radv)}) filename mismatch")
+spv_hashes = {f"{bar.fnv(p.read_bytes()):016x}": p.name for p in rdna4_spvs}
+if len(spv_hashes) != len(rdna4_spvs):
+    raise SystemExit("FATAL: duplicate FNV-64 hash among RDNA4 SPVs")
+
+if build_gfx11:
+    gfx11_dir = stage / "opensr-amd/shaders-gfx11"
+    bad_gfx11 = [p.name for p in sorted(gfx11_dir.rglob("*.spv")) if "f8" in p.name or "tlay" in p.name]
+    if bad_gfx11:
+        raise SystemExit(f"FATAL: RDNA3 shaders-gfx11/ unexpectedly contains FP8/tlay SPVs: {bad_gfx11[:5]}")
+
+if build_aco:
+    aco_root = stage / "opensr-amd/aco"
+    actual_targets = sorted(p.name for p in aco_root.iterdir() if p.is_dir())
+    if actual_targets != ["gfx1200", "gfx1201"]:
+        raise SystemExit(f"FATAL: unexpected ACO target directories: {actual_targets}")
+    for target in ("gfx1201", "gfx1200"):
+        tdir = aco_root / target
+        if not bar._is_consistent_package(tdir, target):
+            raise SystemExit(f"FATAL: inconsistent ACO package in {tdir}")
+        m = json.loads((tdir / "manifest.json").read_text(encoding="utf-8"))
+        rec_keys = set(m["records"].keys())
+        if rec_keys != set(spv_hashes.keys()):
+            missing = sorted(set(spv_hashes.keys()) - rec_keys)
+            extra = sorted(rec_keys - set(spv_hashes.keys()))
+            raise SystemExit(f"FATAL: ACO 1:1 coverage mismatch for {target}: missing={missing[:5]}, extra={extra[:5]}")
+        expected_files = {"manifest.json", "manifest.msgpack"} | {f"{k}.osra" for k in spv_hashes}
+        actual_files = {p.name for p in tdir.iterdir()}
+        if actual_files != expected_files:
+            diff = sorted(actual_files ^ expected_files)
+            raise SystemExit(f"FATAL: orphan or missing files in {tdir}: {diff[:10]}")
+    print(f"[stage-audit] OK: {len(rdna4_spvs)} RDNA4 SPVs <-> 1:1 ACO records (gfx1201 + gfx1200), 0 orphans, 0 missing")
+else:
+    print(f"[stage-audit] OK (OPENSR_BUILD_ACO=0): {len(rdna4_spvs)} RDNA4 SPVs")
+PY
 
 asi_bin="$stage/OptiScaler/plugins/opensr-amd.asi"
 imports=$("$objdump" -p "$asi_bin" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')
@@ -273,16 +358,19 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
     mkdir -p -- dist
     zip_path="dist/${pkg_name}.zip"
     sha_path="dist/${pkg_name}.zip.sha256"
-    python3 - "$stage" "$zip_path" "$sha_path" "${OPENSR_BUILD_GFX11:-1}" <<'PY'
-import hashlib, pathlib, sys, zipfile
+    python3 - "$stage" "$zip_path" "$sha_path" "${OPENSR_BUILD_GFX11:-1}" "$build_aco" <<'PY'
+import hashlib, json, pathlib, sys, zipfile
+sys.path.insert(0, str(pathlib.Path("asi/build").resolve()))
+import build_aco_records as bar
 
 stage = pathlib.Path(sys.argv[1])
 zip_path = pathlib.Path(sys.argv[2])
 sha_path = pathlib.Path(sys.argv[3])
 build_gfx11 = sys.argv[4] == "1"
+build_aco = sys.argv[5] == "1"
 
 files = sorted(p for p in stage.rglob("*") if p.is_file())
-forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib")
+forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib", ".log", ".tmp", ".bak", ".pyc", ".safetensors", ".onrw")
 bad = [p.relative_to(stage).as_posix() for p in files if any(tok in p.name.lower() for tok in forbidden_tokens)]
 if bad:
     raise SystemExit(f"FATAL: forbidden files in stage before zipping: {bad}")
@@ -293,15 +381,32 @@ with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compressle
 
 with zipfile.ZipFile(zip_path, "r") as zf:
     names = zf.namelist()
-    rdna4_spv = [n for n in names if n.startswith("opensr-amd/shaders/") and n.endswith(".spv")]
+    top_rdna4 = [n for n in names if n.startswith("opensr-amd/shaders/") and n.count("/") == 2 and n.endswith(".spv")]
+    radv_rdna4 = [n for n in names if n.startswith("opensr-amd/shaders/radv/") and n.endswith(".spv")]
     rdna3_spv = [n for n in names if n.startswith("opensr-amd/shaders-gfx11/") and n.endswith(".spv")]
-    assert len(rdna4_spv) > 0, "no RDNA4 SPVs in package"
+    assert len(top_rdna4) > 0, "no RDNA4 SPVs in package"
+    assert len(top_rdna4) == len(radv_rdna4), f"RDNA4 top ({len(top_rdna4)}) != radv ({len(radv_rdna4)})"
     if build_gfx11:
         assert len(rdna3_spv) > 0, "no RDNA3 SPVs in package"
+        assert "opensr-amd/shaders-gfx11/rdna3.txt" in names, "missing RDNA3 rdna3.txt"
+    if build_aco:
+        spv_hashes = {f"{bar.fnv(zf.read(n)):016x}" for n in top_rdna4}
+        for target in ("gfx1201", "gfx1200"):
+            pref = f"opensr-amd/aco/{target}/"
+            osras = [n for n in names if n.startswith(pref) and n.endswith(".osra")]
+            assert f"{pref}manifest.json" in names and f"{pref}manifest.msgpack" in names, f"missing manifest for {target}"
+            m = json.loads(zf.read(f"{pref}manifest.json").decode("utf-8"))
+            assert m.get("failures") == [], f"ACO failures in {target}"
+            assert set(m["records"].keys()) == spv_hashes, f"zip ACO manifest hash mismatch for {target}"
+            expected_osras = {f"{pref}{k}.osra" for k in spv_hashes}
+            assert set(osras) == expected_osras, f"zip ACO .osra orphan/missing mismatch for {target}"
+            others = [n for n in names if n.startswith(pref) and n not in expected_osras and n not in (f"{pref}manifest.json", f"{pref}manifest.msgpack")]
+            assert not others, f"unexpected files in {pref}: {others}"
 
 digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
 sha_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
-print(f"Packaged {zip_path} ({zip_path.stat().st_size} bytes, {len(files)} files, RDNA4={len(rdna4_spv)} SPVs, RDNA3={len(rdna3_spv)} SPVs)")
+aco_note = f", ACO={len(top_rdna4)}x2" if build_aco else ""
+print(f"Packaged {zip_path} ({zip_path.stat().st_size} bytes, {len(files)} files, RDNA4={len(top_rdna4)} SPVs{aco_note}, RDNA3={len(rdna3_spv)} SPVs)")
 print(f"SHA-256: {digest} -> {sha_path}")
 PY
 fi

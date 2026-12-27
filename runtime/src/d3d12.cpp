@@ -360,35 +360,150 @@ static void root_constants(const void* push, uint32_t size, uint32_t* rc, bool a
 }
 
 namespace {
-// ACO records (aco-tools/osr/osr_record.py): <kernels>/aco/<kernel>.osra, used for the kernels listed in
-// <kernels>/aco/aco.txt (one name a line, '#' comments). OSR_ACO=0: none; OSR_ACO=1: every kernel with a record;
-// OSR_ACO=name,name: those only (A/B in one session). The list is read once per folder.
-std::mutex g_aco_m;
-std::map<std::wstring, std::vector<std::string>> g_aco_lists;
+// RDNA4 Pure-ACO selection & verified manifest cache.
+// Default on RDNA4 (gfx1201 / gfx1200): strict Pure-ACO for every kernel (zero per-shader LLPC compile,
+// zero silent LLPC fallback). Explicit opt-in A/B overrides via OSR_ACO:
+//   unset / empty / "1" -> strict Pure-ACO on RDNA4 (default)
+//   "0"                 -> explicit opt-in LLPC mode (A/B benchmarking & tests)
+//   "stem1,stem2,..."   -> strict Pure-ACO for listed stems, LLPC for unlisted stems
+constexpr const char* kAcoLayoutVersion = "opensr-d3d12-v1";
+constexpr const char* kAcoMesaCommit = "fdf425f62482414d8de33b623f2519819b5cb6a0";
 
-bool aco_wanted(const std::filesystem::path& dir, const std::string& name) {
-    if (const char* e = getenv("OSR_ACO"); e && *e) {
-        if (!strcmp(e, "0")) return false;
-        if (!strcmp(e, "1")) return true;
-        for (const char *p = e, *q; *p; p = *q ? q + 1 : q) {
-            q = p + strcspn(p, ",");
-            if (size_t(q - p) == name.size() && !name.compare(0, name.size(), p, q - p)) return true;
-        }
-        return false;
+const char* aco_target_name(uint32_t mach) {
+    switch (mach & 0xffu) {
+    case 0x4eu: return "gfx1201";
+    case 0x48u: return "gfx1200";
+    default: return nullptr;
     }
-    std::lock_guard<std::mutex> l(g_aco_m);
-    auto it = g_aco_lists.find(dir.wstring());
-    if (it == g_aco_lists.end()) {
-        std::vector<std::string> names;
-        std::ifstream f(dir / "aco" / "aco.txt");
-        for (std::string s; std::getline(f, s);) {
-            s = s.substr(0, s.find('#'));
-            s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == ' ' || c == '\t' || c == '\r'; }), s.end());
-            if (!s.empty()) names.push_back(s);
-        }
-        it = g_aco_lists.emplace(dir.wstring(), std::move(names)).first;
+}
+
+#ifdef OPENSR_TEST_HOOKS
+uint32_t aco_target_mach(const char* target) {
+    if (!target) return 0u;
+    if (!std::strcmp(target, "gfx1201")) return 0x4eu;
+    if (!std::strcmp(target, "gfx1200")) return 0x48u;
+    return 0u;
+}
+#endif
+
+bool env_string(const char* name, std::string& out) {
+    out.clear();
+    if (!name || !*name) return false;
+    char buf[512] = {};
+    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
+    if (n == 0) return false;
+    if (n < sizeof buf) {
+        out.assign(buf, n);
+        return true;
     }
-    return std::find(it->second.begin(), it->second.end(), name) != it->second.end();
+    std::string big(n, '\0');
+    const DWORD n2 = GetEnvironmentVariableA(name, big.data(), n);
+    if (n2 == 0 || n2 >= n) return false;
+    big.resize(n2);
+    out = std::move(big);
+    return true;
+}
+
+enum class AcoSelect { StrictAco, OptOutLlpc };
+
+AcoSelect aco_select_rdna4(const std::string& name) {
+    std::string val;
+    if (!env_string("OSR_ACO", val) || val.empty() || val == "1") return AcoSelect::StrictAco;
+    if (val == "0") return AcoSelect::OptOutLlpc;
+    for (size_t pos = 0; pos < val.size();) {
+        const size_t comma = val.find(',', pos);
+        const size_t end = (comma == std::string::npos) ? val.size() : comma;
+        if (end - pos == name.size() && val.compare(pos, end - pos, name) == 0) return AcoSelect::StrictAco;
+        pos = (comma == std::string::npos) ? val.size() : comma + 1;
+    }
+    return AcoSelect::OptOutLlpc;
+}
+
+struct AcoManifestEntry {
+    std::string spv_hash;
+    std::string code_hash;
+    std::string layout;
+    std::string record;
+    uint32_t wave_size = 32;
+    std::array<uint32_t, 3> workgroup = {1, 1, 1};
+};
+
+struct AcoManifest {
+    uint64_t mpk_size = 0, mpk_time = 0;
+    uint64_t json_size = 0, json_time = 0;
+    std::string target;
+    std::map<std::string, AcoManifestEntry> records;
+};
+
+std::mutex g_aco_manifest_m;
+std::map<std::wstring, std::shared_ptr<const AcoManifest>> g_aco_manifests;
+
+std::shared_ptr<const AcoManifest> load_aco_manifest(const std::filesystem::path& root, const char* expected_target) {
+    const std::filesystem::path mpk_path = root / L"manifest.msgpack";
+    const std::filesystem::path json_path = root / L"manifest.json";
+    const std::string mpk_u8 = osr::u8::text(mpk_path);
+    const std::string json_u8 = osr::u8::text(json_path);
+    uint64_t ms = 0, mt = 0, js = 0, jt = 0;
+    const bool stamped = file_stamp(mpk_u8, ms, mt) && file_stamp(json_u8, js, jt);
+    const std::wstring cache_key = root.wstring() + L"|" + osr::u8::wide(expected_target);
+    if (stamped) {
+        std::lock_guard<std::mutex> l(g_aco_manifest_m);
+        auto it = g_aco_manifests.find(cache_key);
+        if (it != g_aco_manifests.end() && it->second->mpk_size == ms && it->second->mpk_time == mt &&
+            it->second->json_size == js && it->second->json_time == jt) {
+            return it->second;
+        }
+    }
+    std::vector<uint8_t> mpk_bytes, json_bytes;
+    if (!read_all(mpk_path, mpk_bytes)) throw std::runtime_error("missing ACO manifest: " + mpk_u8);
+    if (!read_all(json_path, json_bytes)) throw std::runtime_error("missing ACO manifest JSON: " + json_u8);
+    const aco::Value index = aco::unpack(mpk_bytes);
+    auto req_num = [&](const char* field, uint64_t expected) {
+        aco::require(index.at(field).number() == expected, "ACO manifest configuration mismatch");
+    };
+    req_num("schema", 1);
+    req_num("layout_push_bytes", 256);
+    const uint64_t patch_ver = index.at("patch_version").number();
+    aco::require(patch_ver == 6, "unsupported ACO capture patch version");
+    aco::require(index.at("target").s == expected_target && index.at("layout_version").s == kAcoLayoutVersion &&
+                     index.at("mesa_commit").s == kAcoMesaCommit,
+                 "ACO manifest provenance mismatch");
+    aco::require(aco::hash(json_bytes.data(), json_bytes.size()) == index.at("manifest_hash").number(),
+                 "ACO manifest checksum mismatch");
+    const aco::Value& recs = index.at("records");
+    aco::require(recs.kind == aco::Value::Map && !recs.fields.empty(), "ACO manifest records map empty");
+
+    auto parsed = std::make_shared<AcoManifest>();
+    parsed->mpk_size = ms;
+    parsed->mpk_time = mt;
+    parsed->json_size = js;
+    parsed->json_time = jt;
+    parsed->target = expected_target;
+    for (const auto& [key, val] : recs.fields) {
+        AcoManifestEntry e;
+        e.spv_hash = val.at("spv_hash").s;
+        e.code_hash = val.at("code_hash").s;
+        e.layout = val.at("layout").s;
+        e.record = val.at("record").s;
+        aco::require(e.spv_hash == key && e.record == key + ".osra", "ACO record identity mismatch");
+        aco::require(e.layout == "bda" || e.layout == "views" || e.layout == "tex", "ACO record layout invalid");
+        const uint64_t ws = val.at("wave_size").number();
+        aco::require(ws == 32 || ws == 64, "ACO record wave_size invalid");
+        e.wave_size = uint32_t(ws);
+        const aco::Value& dims = val.at("workgroup");
+        aco::require(dims.kind == aco::Value::Array && dims.items.size() == 3, "ACO workgroup dimensions");
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint64_t d = dims.items[i].number();
+            aco::require(d > 0 && d <= 1024, "ACO workgroup dimension range");
+            e.workgroup[i] = uint32_t(d);
+        }
+        parsed->records.emplace(key, std::move(e));
+    }
+    if (stamped) {
+        std::lock_guard<std::mutex> l(g_aco_manifest_m);
+        g_aco_manifests[cache_key] = parsed;
+    }
+    return parsed;
 }
 }  // namespace
 
@@ -1355,16 +1470,19 @@ std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* r
 }
 
 Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
+    (void)aco;
     const std::filesystem::path sp = osr::u8::path(spv_path);
-    if (vx_) return vx_->load(spv_path, subgroup, std::filesystem::exists(sp.parent_path() / "rdna2.txt"));
+    const std::filesystem::path sp_dir = sp.parent_path();
+    if (vx_) return vx_->load(spv_path, subgroup, std::filesystem::exists(sp_dir / L"rdna2.txt"));
     std::string note;
     if (!rs_fail_.empty()) throw std::runtime_error(rs_fail_);   // the views' check catches it, the next kernel must not go on without one
+    const std::filesystem::path pack_path = sp_dir / L"osr_pack.spv";
+    const std::string pack_u8 = osr::u8::text(pack_path);
     if (rs_pso_ < 0) {   // the first kernel of the device decides for all (OSR_ELF_ONLY: the plain ELF call, tests and A/B)
         rs_pso_ = 0;
-        const std::string pack = osr::u8::text(sp.parent_path() / L"osr_pack.spv");
-        const std::string why = getenv("OSR_ELF_ONLY") ? "OSR_ELF_ONLY" : rs_check(pack, rs_);
+        const std::string why = getenv("OSR_ELF_ONLY") ? "OSR_ELF_ONLY" : rs_check(pack_u8, rs_);
         if (why == "check: wrong output")   // the fallback is checked too: no ELF path that works, no OpenSR
-            if (const std::string plain = rs_check(pack, nullptr); !plain.empty())
+            if (const std::string plain = rs_check(pack_u8, nullptr); !plain.empty())
                 throw std::runtime_error(rs_fail_ = "pipeline checks failed (root signature: " + why + "; plain ELF: " + plain + ")");
         rs_pso_ = why.empty();
         if (!why.empty()) note = "PSOs without root signature (" + why + ")";
@@ -1378,53 +1496,124 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
         }
         return elf_pso(ext_, nullptr, i, p);
     };
-    std::vector<uint8_t> elf = elf_of(spv_path, subgroup);
-    AmdElfInfo info;
-    elf_threads(elf, info.threads);
+
     Kernel k;
     k.name = osr::u8::text(sp.stem());
     k.views = views_kernel(k.name);
-    k.pad = std::filesystem::exists(sp.parent_path() / "rdna2.txt");
+    const bool is_rdna3_set = std::filesystem::exists(sp_dir / L"rdna3.txt");
+    const bool is_rdna2_set = std::filesystem::exists(sp_dir / L"rdna2.txt");
+    const bool is_lds_set = std::filesystem::exists(sp_dir / L"lds.txt");
+    k.pad = is_rdna2_set;
     if (k.views && !heap_) throw std::runtime_error(k.name + ": views kernel without a descriptor heap");
-    ID3D12PipelineState* pso = nullptr;
-    if (aco && subgroup == 32 && aco_wanted(sp.parent_path(), k.name)) {
-        // the driver's ELF of the same SPIR-V is the container (machine, workgroup); its code and arguments are replaced
-        try {
-            std::vector<uint8_t> rb, spv;
-            const auto rp = sp.parent_path() / "aco" / (k.name + ".osra");
-            if (!read_all(rp, rb)) throw std::runtime_error("no record");
-            const aco::Record r = aco::Record::parse(rb);
-            if (!read_all(sp, spv) || aco::hash(spv.data(), spv.size()) != r.spv_hash) throw std::runtime_error("record made for another SPIR-V");
-            if (r.set0 >= 0 && !k.views) throw std::runtime_error("record reads set 0 but the kernel has no views");
-            const std::vector<uint8_t> spliced = aco::splice(elf, r);
-            info.elf = spliced.data();
-            info.size = spliced.size();
-            const HRESULT hr = make(info, &pso);
-            if (FAILED(hr) || !pso) {
-                char b[64];
-                snprintf(b, sizeof b, "ELF pipeline 0x%08lx", (unsigned long)hr);
-                throw std::runtime_error(b);
+
+    // RDNA4 (gfx1201 / gfx1200) strict Pure-ACO path via template ELF splicing:
+    // ONLY osr_pack.spv is compiled/cached as a tiny relocation-free template (once for wave=32 and once for wave=64).
+    // ZERO per-shader LLPC compilation and ZERO silent LLPC fallback on RDNA4.
+    // RDNA3 (shaders-gfx11/), RDNA2, and lds-test sets stay on LLPC untouched.
+    if (!is_rdna3_set && !is_rdna2_set && !is_lds_set && std::filesystem::exists(pack_path)) {
+        const std::vector<uint8_t> tmpl32 = elf_of(pack_u8, 32);
+        const uint32_t gpu_mach = elf_mach(tmpl32);
+        if (aco::is_gfx12(gpu_mach)) {
+            if (aco_select_rdna4(k.name) == AcoSelect::StrictAco) {
+                try {
+                    const char* target = aco_target_name(gpu_mach);
+                    uint32_t expected_mach = gpu_mach;
+                    std::filesystem::path aco_root;
+#ifdef OPENSR_TEST_HOOKS
+                    std::string env_tgt, env_dir;
+                    if (env_string("OSR_ACO_TARGET", env_tgt) && !env_tgt.empty()) {
+                        expected_mach = aco_target_mach(env_tgt.c_str());
+                        aco::require(expected_mach != 0, "unsupported offline ACO target");
+                        target = aco_target_name(expected_mach);
+                    }
+                    if (env_string("OSR_ACO_DIR", env_dir) && !env_dir.empty()) {
+                        aco_root = osr::u8::path(env_dir);
+                    }
+#endif
+                    aco::require(target != nullptr, "no offline ACO target for GPU");
+                    if (aco_root.empty()) {
+                        const std::filesystem::path pkg_root = sp_dir.parent_path() / L"aco" / osr::u8::wide(target);
+                        const std::filesystem::path flat_root = sp_dir / L"aco" / osr::u8::wide(target);
+                        aco_root = std::filesystem::exists(pkg_root / L"manifest.msgpack")
+                                       ? pkg_root
+                                       : (std::filesystem::exists(flat_root / L"manifest.msgpack") ? flat_root : pkg_root);
+                    }
+                    const auto manifest = load_aco_manifest(aco_root, target);
+                    std::vector<uint8_t> spv;
+                    if (!read_all(sp, spv) || spv.empty()) throw std::runtime_error("cannot open SPIR-V: " + spv_path);
+                    const uint64_t spv_h = aco::hash(spv.data(), spv.size());
+                    const std::string key = hex(spv_h);
+                    auto it = manifest->records.find(key);
+                    if (it == manifest->records.end()) throw std::runtime_error("no ACO record in manifest for spv=" + key);
+                    const AcoManifestEntry& entry = it->second;
+                    const char* expected_layout = tex_kernel(k.name) ? "tex" : k.views ? "views" : "bda";
+                    aco::require(entry.layout == expected_layout, "ACO record layout mismatch");
+                    std::vector<uint8_t> rb;
+                    const std::filesystem::path rp = aco_root / osr::u8::path(entry.record);
+                    if (!read_all(rp, rb)) throw std::runtime_error("missing ACO record: " + osr::u8::text(rp));
+                    const aco::Record r = aco::Record::parse(rb);
+                    aco::require(r.spv_hash == spv_h, "ACO record spv_hash mismatch");
+                    aco::require(hex(r.code_hash) == entry.code_hash, "ACO record code_hash mismatch");
+                    aco::require(r.mach == expected_mach, "ACO record target arch mismatch");
+                    aco::require(r.wave == entry.wave_size, "ACO record wave_size mismatch");
+                    aco::require(r.push_bytes <= kMaxPushBytes, "ACO record push_bytes exceeds root signature");
+                    aco::require(r.set0 < 0 || k.views, "ACO record reads set 0 but kernel has no views");
+
+                    const std::vector<uint8_t> tmpl = (r.wave == 32) ? tmpl32 : elf_of(pack_u8, r.wave);
+                    const uint32_t tmpl_mach = elf_mach(tmpl);
+#ifdef OPENSR_TEST_HOOKS
+                    aco::require(aco::is_gfx12(tmpl_mach), "ACO template ELF mach mismatch");
+#else
+                    aco::require(tmpl_mach == expected_mach, "ACO template ELF mach mismatch");
+#endif
+                    const std::vector<uint8_t> spliced = aco::splice(tmpl, r, entry.workgroup);
+                    AmdElfInfo info;
+                    info.elf = spliced.data();
+                    info.size = spliced.size();
+                    std::copy(entry.workgroup.begin(), entry.workgroup.end(), info.threads);
+                    ID3D12PipelineState* pso = nullptr;
+                    const HRESULT hr = make(info, &pso);
+                    if (FAILED(hr) || !pso) {
+                        release(pso);
+                        char b[64];
+                        snprintf(b, sizeof b, "ACO ELF pipeline failed (0x%08lx)", (unsigned long)hr);
+                        throw std::runtime_error(b);
+                    }
+                    pso->SetName(sp.stem().wstring().c_str());
+                    k.aco = true;
+                    k.compiler = "ACO " + key + " w" + std::to_string(r.wave);
+                    if (!note.empty()) k.compiler += ", " + note;
+                    k.pso = pso;
+                    return k;
+                } catch (const std::exception& x) {
+                    if (const HRESULT removed = dev_->GetDeviceRemovedReason(); FAILED(removed)) {
+                        char hr_buf[16];
+                        snprintf(hr_buf, sizeof hr_buf, "0x%08lx", (unsigned long)removed);
+                        throw std::runtime_error(k.name + ": the D3D12 device was removed (" + hr_buf + ") while loading ACO (" + x.what() + ")");
+                    }
+                    throw std::runtime_error(k.name + ": required ACO: " + x.what());
+                }
             }
-            k.aco = true;
-            k.compiler = "ACO " + hex(r.spv_hash);
-        } catch (const std::exception& x) {
-            pso = nullptr;
-            k.compiler = std::string("LLPC (") + x.what() + ")";
+            k.compiler = "LLPC (OSR_ACO=0)";
         }
     }
-    if (!pso) {
-        std::vector<uint8_t> patched;
-        try {
-            patched = patch_elf(elf);
-        } catch (const std::exception& x) {
-            throw std::runtime_error(k.name + ": " + x.what());
-        }
-        static const char* const trim = getenv("OSR_ELF_TRIM");   // 0: the driver's code as it came
-        if (const uint32_t m = elf_mach(patched); (m == 0x48 || m == 0x4e) && !(trim && *trim == '0')) elf_trim(patched);
-        info.elf = patched.data();
-        info.size = patched.size();
-        check(make(info, &pso), ("ELF pipeline " + k.name).c_str());
+
+    // LLPC path: RDNA3 (shaders-gfx11/), RDNA2/lds sets, or explicit opt-in OSR_ACO=0 A/B mode on RDNA4.
+    std::vector<uint8_t> elf = elf_of(spv_path, subgroup);
+    AmdElfInfo info;
+    elf_threads(elf, info.threads);
+    std::vector<uint8_t> patched;
+    try {
+        patched = patch_elf(elf);
+    } catch (const std::exception& x) {
+        throw std::runtime_error(k.name + ": " + x.what());
     }
+    static const char* const trim = getenv("OSR_ELF_TRIM");   // 0: the driver's code as it came
+    if (const uint32_t m = elf_mach(patched); (m == 0x48 || m == 0x4e) && !(trim && *trim == '0')) elf_trim(patched);
+    info.elf = patched.data();
+    info.size = patched.size();
+    ID3D12PipelineState* pso = nullptr;
+    check(make(info, &pso), ("ELF pipeline " + k.name).c_str());
     pso->SetName(sp.stem().wstring().c_str());
     if (!note.empty()) k.compiler = k.compiler.empty() ? note : k.compiler + ", " + note;
     k.pso = pso;
