@@ -214,6 +214,52 @@ import hashlib, json, pathlib, struct, sys
 sys.path.insert(0, str(pathlib.Path("asi/build").resolve()))
 import build_aco_records as bar
 
+FORBIDDEN_GFX11_SPV_TOKENS = (b"SPV_EXT_float8", b"SPV_EXT_shader_float8")
+SPIRV_MAGIC = 0x07230203
+OP_EXTENSION = 10
+OP_CAPABILITY = 17
+OP_TYPE_FLOAT = 22
+CAP_FLOAT8_EXT = 4212
+CAP_FLOAT8_COOPMAT_EXT = 4213
+
+def scan_gfx11_spv_bytes(data: bytes) -> list[str]:
+    reasons: list[str] = []
+    for tok in FORBIDDEN_GFX11_SPV_TOKENS:
+        if tok in data:
+            reasons.append(f"forbidden extension token {tok.decode('ascii')}")
+    if len(data) < 20 or (len(data) % 4) != 0:
+        reasons.append(f"invalid SPIR-V byte length ({len(data)})")
+        return reasons
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != SPIRV_MAGIC:
+        reasons.append(f"invalid SPIR-V magic (0x{magic:08x})")
+        return reasons
+    words = struct.unpack(f"<{len(data) // 4}I", data)
+    i = 5
+    while i < len(words):
+        wc = words[i] >> 16
+        op = words[i] & 0xFFFF
+        if wc == 0 or i + wc > len(words):
+            reasons.append(f"truncated SPIR-V instruction at word {i}")
+            break
+        if op == OP_EXTENSION and wc >= 2:
+            raw = struct.pack(f"<{wc - 1}I", *words[i + 1 : i + wc]).split(b"\x00", 1)[0]
+            if b"float8" in raw.lower():
+                msg = f"OpExtension {raw.decode('utf-8', errors='replace')}"
+                if msg not in reasons:
+                    reasons.append(msg)
+        elif op == OP_CAPABILITY and wc >= 2 and words[i + 1] in (CAP_FLOAT8_EXT, CAP_FLOAT8_COOPMAT_EXT):
+            cap_name = "Float8EXT" if words[i + 1] == CAP_FLOAT8_EXT else "Float8CooperativeMatrixEXT"
+            msg = f"OpCapability {cap_name} ({words[i + 1]})"
+            if msg not in reasons:
+                reasons.append(msg)
+        elif op == OP_TYPE_FLOAT and wc >= 3 and words[i + 2] == 8:
+            msg = "OpTypeFloat width=8"
+            if msg not in reasons:
+                reasons.append(msg)
+        i += wc
+    return reasons
+
 stage = pathlib.Path(sys.argv[1])
 build_aco = sys.argv[2] == "1"
 build_gfx11 = sys.argv[3] == "1"
@@ -276,12 +322,24 @@ spv_hashes = {f"{bar.fnv(p.read_bytes()):016x}": p.name for p in rdna4_spvs}
 if len(spv_hashes) != len(rdna4_spvs):
     raise SystemExit("FATAL: duplicate FNV-64 hash among RDNA4 SPVs")
 
+gfx11_spvs = []
 if build_gfx11:
     gfx11_dir = stage / "opensr-amd/shaders-gfx11"
-    bad_gfx11 = [p.name for p in sorted(gfx11_dir.rglob("*.spv")) if "f8" in p.name or "tlay" in p.name]
+    gfx11_spvs = sorted(gfx11_dir.rglob("*.spv"))
+    if not gfx11_spvs:
+        raise SystemExit(f"FATAL: no RDNA3 SPVs found under {gfx11_dir}")
+    bad_gfx11 = [p.relative_to(gfx11_dir).as_posix() for p in gfx11_spvs if "f8" in p.name.lower() or "tlay" in p.name.lower()]
     if bad_gfx11:
         raise SystemExit(f"FATAL: RDNA3 shaders-gfx11/ unexpectedly contains FP8/tlay SPVs: {bad_gfx11[:5]}")
+    bad_gfx11_bin = []
+    for p in gfx11_spvs:
+        hits = scan_gfx11_spv_bytes(p.read_bytes())
+        if hits:
+            bad_gfx11_bin.append(f"{p.relative_to(gfx11_dir).as_posix()}: {', '.join(hits)}")
+    if bad_gfx11_bin:
+        raise SystemExit(f"FATAL: RDNA3 shaders-gfx11/ binary FP8/SPV_EXT_float8 leakage in {len(bad_gfx11_bin)} SPV(s): {bad_gfx11_bin[:5]}")
 
+gfx11_note = f", {len(gfx11_spvs)} RDNA3 SPVs (0 FP8/SPV_EXT_float8 leaks)" if build_gfx11 else ""
 if build_aco:
     aco_root = stage / "opensr-amd/aco"
     actual_targets = sorted(p.name for p in aco_root.iterdir() if p.is_dir())
@@ -302,9 +360,9 @@ if build_aco:
         if actual_files != expected_files:
             diff = sorted(actual_files ^ expected_files)
             raise SystemExit(f"FATAL: orphan or missing files in {tdir}: {diff[:10]}")
-    print(f"[stage-audit] OK: {len(rdna4_spvs)} RDNA4 SPVs <-> 1:1 ACO records (gfx1201 + gfx1200), 0 orphans, 0 missing")
+    print(f"[stage-audit] OK: {len(rdna4_spvs)} RDNA4 SPVs <-> 1:1 ACO records (gfx1201 + gfx1200), 0 orphans, 0 missing{gfx11_note}")
 else:
-    print(f"[stage-audit] OK (OPENSR_BUILD_ACO=0): {len(rdna4_spvs)} RDNA4 SPVs")
+    print(f"[stage-audit] OK (OPENSR_BUILD_ACO=0): {len(rdna4_spvs)} RDNA4 SPVs{gfx11_note}")
 PY
 
 asi_bin="$stage/OptiScaler/plugins/opensr-amd.asi"
@@ -359,9 +417,55 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
     zip_path="dist/${pkg_name}.zip"
     sha_path="dist/${pkg_name}.zip.sha256"
     python3 - "$stage" "$zip_path" "$sha_path" "${OPENSR_BUILD_GFX11:-1}" "$build_aco" <<'PY'
-import hashlib, json, pathlib, sys, zipfile
+import hashlib, json, pathlib, struct, sys, zipfile
 sys.path.insert(0, str(pathlib.Path("asi/build").resolve()))
 import build_aco_records as bar
+
+FORBIDDEN_GFX11_SPV_TOKENS = (b"SPV_EXT_float8", b"SPV_EXT_shader_float8")
+SPIRV_MAGIC = 0x07230203
+OP_EXTENSION = 10
+OP_CAPABILITY = 17
+OP_TYPE_FLOAT = 22
+CAP_FLOAT8_EXT = 4212
+CAP_FLOAT8_COOPMAT_EXT = 4213
+
+def scan_gfx11_spv_bytes(data: bytes) -> list[str]:
+    reasons: list[str] = []
+    for tok in FORBIDDEN_GFX11_SPV_TOKENS:
+        if tok in data:
+            reasons.append(f"forbidden extension token {tok.decode('ascii')}")
+    if len(data) < 20 or (len(data) % 4) != 0:
+        reasons.append(f"invalid SPIR-V byte length ({len(data)})")
+        return reasons
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != SPIRV_MAGIC:
+        reasons.append(f"invalid SPIR-V magic (0x{magic:08x})")
+        return reasons
+    words = struct.unpack(f"<{len(data) // 4}I", data)
+    i = 5
+    while i < len(words):
+        wc = words[i] >> 16
+        op = words[i] & 0xFFFF
+        if wc == 0 or i + wc > len(words):
+            reasons.append(f"truncated SPIR-V instruction at word {i}")
+            break
+        if op == OP_EXTENSION and wc >= 2:
+            raw = struct.pack(f"<{wc - 1}I", *words[i + 1 : i + wc]).split(b"\x00", 1)[0]
+            if b"float8" in raw.lower():
+                msg = f"OpExtension {raw.decode('utf-8', errors='replace')}"
+                if msg not in reasons:
+                    reasons.append(msg)
+        elif op == OP_CAPABILITY and wc >= 2 and words[i + 1] in (CAP_FLOAT8_EXT, CAP_FLOAT8_COOPMAT_EXT):
+            cap_name = "Float8EXT" if words[i + 1] == CAP_FLOAT8_EXT else "Float8CooperativeMatrixEXT"
+            msg = f"OpCapability {cap_name} ({words[i + 1]})"
+            if msg not in reasons:
+                reasons.append(msg)
+        elif op == OP_TYPE_FLOAT and wc >= 3 and words[i + 2] == 8:
+            msg = "OpTypeFloat width=8"
+            if msg not in reasons:
+                reasons.append(msg)
+        i += wc
+    return reasons
 
 stage = pathlib.Path(sys.argv[1])
 zip_path = pathlib.Path(sys.argv[2])
@@ -389,6 +493,16 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     if build_gfx11:
         assert len(rdna3_spv) > 0, "no RDNA3 SPVs in package"
         assert "opensr-amd/shaders-gfx11/rdna3.txt" in names, "missing RDNA3 rdna3.txt"
+        bad_gfx11_names = [n for n in rdna3_spv if "f8" in pathlib.PurePosixPath(n).name.lower() or "tlay" in pathlib.PurePosixPath(n).name.lower()]
+        if bad_gfx11_names:
+            raise SystemExit(f"FATAL: zip RDNA3 shaders-gfx11/ unexpectedly contains FP8/tlay SPVs: {bad_gfx11_names[:5]}")
+        bad_gfx11_bin = []
+        for n in sorted(rdna3_spv):
+            hits = scan_gfx11_spv_bytes(zf.read(n))
+            if hits:
+                bad_gfx11_bin.append(f"{n}: {', '.join(hits)}")
+        if bad_gfx11_bin:
+            raise SystemExit(f"FATAL: zip RDNA3 shaders-gfx11/ binary FP8/SPV_EXT_float8 leakage in {len(bad_gfx11_bin)} SPV(s): {bad_gfx11_bin[:5]}")
     if build_aco:
         spv_hashes = {f"{bar.fnv(zf.read(n)):016x}" for n in top_rdna4}
         for target in ("gfx1201", "gfx1200"):
@@ -406,7 +520,8 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
 sha_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
 aco_note = f", ACO={len(top_rdna4)}x2" if build_aco else ""
-print(f"Packaged {zip_path} ({zip_path.stat().st_size} bytes, {len(files)} files, RDNA4={len(top_rdna4)} SPVs{aco_note}, RDNA3={len(rdna3_spv)} SPVs)")
+rdna3_note = f", RDNA3={len(rdna3_spv)} SPVs (0 FP8/SPV_EXT_float8 leaks)" if build_gfx11 else f", RDNA3={len(rdna3_spv)} SPVs"
+print(f"Packaged {zip_path} ({zip_path.stat().st_size} bytes, {len(files)} files, RDNA4={len(top_rdna4)} SPVs{aco_note}{rdna3_note})")
 print(f"SHA-256: {digest} -> {sha_path}")
 PY
 fi

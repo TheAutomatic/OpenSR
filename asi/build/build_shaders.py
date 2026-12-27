@@ -197,8 +197,9 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, build_radv: bool):
 
     spv("rrl_head0", gpu_sh / "rrl_head.comp", "FOLDED=0")
     spv("rrl_head1", gpu_sh / "rrl_head.comp", "FOLDED=1")
-    spv("rrl_head1u", gpu_sh / "rrl_head.comp", "FOLDED=1", "UPFUSE=1")
-    spv("rrl_head1ux", gpu_sh / "rrl_head.comp", "FOLDED=1", "UPFUSE=1", "FAST=1")
+    if not frag_defs:
+        spv("rrl_head1u", gpu_sh / "rrl_head.comp", "FOLDED=1", "UPFUSE=1")
+        spv("rrl_head1ux", gpu_sh / "rrl_head.comp", "FOLDED=1", "UPFUSE=1", "FAST=1")
 
     for k in ("rrl_expo", "rrl_feat", "rrl_down"):
         spv(k, gpu_sh / f"{k}.comp")

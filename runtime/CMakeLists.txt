@@ -341,8 +341,10 @@ spv(rrl_fc3_96_64f8x ${GPU_SH}/rrl_fc.comp FC=3 KIN=96 NOUT=64 FP8=1 FAST=1 FX_P
 spv(rrl_fc3_64_32f8x ${GPU_SH}/rrl_fc.comp FC=3 KIN=64 NOUT=32 FP8=1 FAST=1 FX_PAIR=1 FX_PS=2)
 spv(rrl_head0 ${GPU_SH}/rrl_head.comp FOLDED=0)
 spv(rrl_head1 ${GPU_SH}/rrl_head.comp FOLDED=1)
-spv(rrl_head1u ${GPU_SH}/rrl_head.comp FOLDED=1 UPFUSE=1)   # M FP8: the dec0 up (FC 3) from d1 inside the head
-spv(rrl_head1ux ${GPU_SH}/rrl_head.comp FOLDED=1 UPFUSE=1 FAST=1)   # FAST: weights as A, f32 accumulation, E4M3 in LDS
+if(NOT FRAG_DEF)
+    spv(rrl_head1u ${GPU_SH}/rrl_head.comp FOLDED=1 UPFUSE=1)   # M FP8: the dec0 up (FC 3) from d1 inside the head
+    spv(rrl_head1ux ${GPU_SH}/rrl_head.comp FOLDED=1 UPFUSE=1 FAST=1)   # FAST: weights as A, f32 accumulation, E4M3 in LDS
+endif()
 foreach(k rrl_expo rrl_feat rrl_down)
     if(EXISTS ${GPU_SH}/${k}.comp)
         spv(${k} ${GPU_SH}/${k}.comp)

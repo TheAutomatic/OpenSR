@@ -423,8 +423,13 @@ struct ModelRrl : Model {
                             "rrl_fc3_128_96", "rrl_fc3_96_64", "rrl_fc3_64_32"};
         l8 = fp8 && !getenv("OSR_RRL_NOFP8") ? "_f8" : "";
         if (P == 1) c.log("L C=32 kernels: %s E4M3 conversions", l8.empty() ? "integer" : "native");
-        for (const char* n : ks)
+        for (const char* n : ks) {
+            // FC_DEC0 (rrl_fc3_64_32*) is only prepared/dispatched when P == 2 && !fp8 && !hm:
+            // Preset L always fuses dec0 up into rrl_blk32_2h* (UPFUSE/UPH + HEADFUSE), M FP8 fuses it into rrl_head1u*,
+            // and hm fuses dec0 up + head into the dec1 epilogue.
+            if (!strcmp(n, "rrl_fc3_64_32") && (P == 1 || fp8 || hm)) continue;
             if (!h8 || (strcmp(n, "rrl_blk64_0") && strcmp(n, "rrl_blk96_0") && !(c.rdna2 && !strncmp(n, "rrl_fc1", 7)))) c.K(kname(n));   // h8: enc1 / enc2 only with the merge (MFUSE)
+        }
         if (ldr.empty()) c.K("rrl_expo");
         featx = fx == "xf" ? "x" : "";
         // M with the FP8 transposed-tile fast blocks: rrl_feat writes the features as E4M3 codes (24 bytes per point) and the

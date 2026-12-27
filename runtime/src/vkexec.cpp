@@ -112,7 +112,9 @@ void hcheck(HRESULT hr, const char* what) {
 
 constexpr uint64_t kWaitNs = 20'000'000'000ull;
 constexpr uint32_t kSlots = D3dGpu::kSlots, kQueries = D3dGpu::kSlotQueries;
+constexpr uint32_t kNormalQueries = 5;   // runtime.cpp: pre-ingest, post-ingest, post-input, post-network, end
 constexpr uint32_t kProfQueries = 256;   // OSR_VK_PROFILE: frame start, two per dispatch, end
+static_assert(kNormalQueries <= kQueries, "normal frame timestamps exceed slot query budget");
 
 }  // namespace
 
@@ -154,6 +156,10 @@ struct VkExec::Impl {
     std::recursive_mutex own_m;
     std::mutex qm;   // the queue: frames from the game's ExecuteCommandLists, the own recordings from ours
     VkQueryPool qp = VK_NULL_HANDLE;
+    // Monotonic per-slot high-water mark of queries touched in qp (<= kQueries). Never shrinks so a lost/aborted
+    // recording cannot leave a previously written query unreset; untouched queries above the mark remain reset
+    // from init_common()'s host vkResetQueryPool.
+    uint32_t qp_hwm[kSlots] = {};
     // OSR_VK_PROFILE: a frame's start, every dispatch's start (after its barrier) and end, and the frame's end, in a pool
     // of their own; read back when the slot comes round again (begin)
     VkQueryPool pq = VK_NULL_HANDLE;
@@ -300,12 +306,23 @@ struct VkExec::Impl {
         std::erase_if(grave, [&](auto& g) { return g.first <= ticks && (g.second(), true); });
     }
 
+    void mark_qp(uint32_t query) {
+        const uint32_t s = query / kQueries, idx = query % kQueries;
+        if (s < kSlots && idx + 1 > qp_hwm[s]) qp_hwm[s] = idx + 1;
+    }
+
+    void reset_qp(VkCommandBuffer c, uint32_t s, uint32_t min_count) {
+        if (s >= kSlots) return;
+        const uint32_t n = std::min(kQueries, std::max(qp_hwm[s], min_count));
+        if (n > 0) vkCmdResetQueryPool(c, qp, s * kQueries, n);
+    }
+
     void start(VkCommandBuffer c, uint32_t s) {
         vcheck(vkResetCommandBuffer(c, 0), "vkResetCommandBuffer");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vcheck(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
-        vkCmdResetQueryPool(c, qp, s * kQueries, kQueries);
+        reset_qp(c, s, c == own ? 0u : (pq ? kQueries : kNormalQueries));
         cur = c, slot = s, dirty = false, xfer = false, bound = VK_NULL_HANDLE;
         if (pq && c != own) {
             vkCmdResetQueryPool(c, pq, s * kProfQueries, kProfQueries);
@@ -1197,6 +1214,7 @@ void VkExec::independent() { if (!getenv("OSR_VK_FULL_BARRIER")) p_->dirty = fal
 bool VkExec::stamp(uint32_t query) {
     Impl& x = *p_;
     if (!x.cur && !x.defer) return false;
+    x.mark_qp(query);
     x.rec([qp = x.qp, query](VkCommandBuffer c) { vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, query); });
     return true;
 }
@@ -1207,7 +1225,8 @@ void VkExec::stamp_list(ID3D12GraphicsCommandList* cl, uint32_t query, bool firs
     Impl& x = *p_;
     VkCommandBuffer c = VK_NULL_HANDLE;
     hcheck(x.vi->BeginVkCommandBufferInterop(cl, &c), "vkd3d-proton BeginVkCommandBufferInterop");
-    if (first) vkCmdResetQueryPool(c, x.qp, query, kQueries);
+    if (first) x.reset_qp(c, query / kQueries, kNormalQueries);
+    x.mark_qp(query);
     vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, x.qp, query);
     x.vi->EndVkCommandBufferInterop(cl);
 }
@@ -1329,7 +1348,7 @@ void VkExec::begin_host(void* cmd, uint32_t slot) {
     x.tick();
     x.save_pipelines();
     x.cur = c, x.slot = slot % kSlots, x.dirty = x.xfer = false, x.bound = VK_NULL_HANDLE;
-    vkCmdResetQueryPool(c, x.qp, x.slot * kQueries, kQueries);
+    x.reset_qp(c, x.slot, kNormalQueries);
     full_barrier(c);   // the game's writes into the inputs, and its reads of the output, before ours
 }
 
