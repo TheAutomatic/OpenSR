@@ -345,8 +345,8 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     info.preset = ci.preset;
     info.backend = host ? OSR_BACKEND_VULKAN_HOST : OSR_BACKEND_D3D12;
     info.network_width = nw, info.network_height = nh;
-    snprintf(info.message, sizeof info.message, "ready on %s (%s, preset %s)%s", gpu_name.c_str(), host ? "Vulkan" : gpu->vk() ? "D3D12 + Vulkan" : "D3D12", pname,
-             weights_by_content ? ", weights found by content (other build of 310.9.16)" : "");
+    snprintf(info.message, sizeof info.message, "ready on %s (%s, preset %s%s)%s", gpu_name.c_str(), host ? "Vulkan" : gpu->vk() ? "D3D12 + Vulkan" : "D3D12", pname,
+             model->mode_tag(), weights_by_content ? ", weights found by content (other build of 310.9.16)" : "");
     log("ready: %s, network %ux%u, pipelines %u cached / %u built%s, %.0f ms", gpu_name.c_str(), nw, nh, gpu->cache_hits(), gpu->cache_misses(),
         vkc ? "" : ", no Vulkan device", ms);
 }

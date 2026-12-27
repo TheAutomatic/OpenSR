@@ -76,6 +76,7 @@ struct Model {
     virtual void create(OsrContext& c, const std::wstring& dlss) = 0;
     virtual void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) = 0;
     virtual uint32_t preset() const = 0;
+    virtual const char* mode_tag() const { return ""; }
     virtual void destroy(OsrContext&) {}
     virtual void stats(OsrContext&) {}   // tests: logs the buffers the previous frame left (before this frame's recording)
     // creation flags the model takes (throws std::invalid_argument on the rest); by default HDR colour and motion

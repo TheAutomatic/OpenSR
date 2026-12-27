@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace osr {
 
@@ -177,6 +178,29 @@ void Vk::destroy(Buffer& b) {
     b = Buffer{};
 }
 
+static uint32_t spv_local_size_x(const std::vector<char>& code) {
+    if (code.size() < 20 || (code.size() % 4) != 0) return 0;
+    const size_t nwords = code.size() / 4;
+    const auto* w = reinterpret_cast<const uint32_t*>(code.data());
+    if (w[0] != 0x07230203u) return 0;
+    std::unordered_map<uint32_t, uint32_t> constants;
+    uint32_t lit_x = 0, id_x = 0;
+    for (size_t p = 5; p < nwords;) {
+        const uint32_t wc = w[p] >> 16;
+        const uint32_t op = w[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > nwords) return 0;
+        if (op == 16 && wc >= 6 && w[p + 2] == 17) {        // OpExecutionMode LocalSize
+            lit_x = w[p + 3];
+        } else if (op == 331 && wc >= 6 && w[p + 2] == 38) { // OpExecutionModeId LocalSizeId
+            id_x = w[p + 3];
+        } else if (op == 43 && wc >= 4) {                    // OpConstant
+            constants[w[p + 2]] = w[p + 3];
+        }
+        p += wc;
+    }
+    return id_x ? constants[id_x] : lit_x;
+}
+
 Kernel Vk::load(const std::string& path, uint32_t subgroup) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + path);
@@ -193,7 +217,12 @@ Kernel Vk::load(const std::string& path, uint32_t subgroup) {
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = k.module;
     cpi.stage.pName = "main";
-    if (subgroup) cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    if (subgroup) {
+        const uint32_t wx = spv_local_size_x(code);
+        // Vulkan VUID-02757: REQUIRE_FULL_SUBGROUPS_BIT requires LocalSize.x to be a multiple of requiredSubgroupSize.
+        if (wx && (wx % subgroup) == 0)
+            cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
     cpi.layout = layout_;
     if (isa_) cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     check(vkCreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &cpi, nullptr, &k.pipe), ("pipeline " + path).c_str());

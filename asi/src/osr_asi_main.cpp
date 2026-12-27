@@ -885,7 +885,7 @@ void update_status_from_ctx(const FeatureCtx& c, const OsrInfo* info, bool activ
     g_status.output_h = c.oh;
     g_status.hdr = (c.flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0;
     g_status.fast = s.fast;
-    g_status.k_experimental = s.k_experimental;
+    g_status.k_experimental = info && std::strstr(info->message, "preset K (exp)") != nullptr;
     g_status.weights_source = g_dlss_shown;
     if (info) {
         g_status.state = info->state;

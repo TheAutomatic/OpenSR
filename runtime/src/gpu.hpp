@@ -288,6 +288,7 @@ public:
     bool vk() const { return vx_ != nullptr; }
     void weights(const Buffer& b) { vx_->weights(b); }   // Vulkan executor only
     bool amd_ext() const { return ext_ != nullptr; }   // the AMD D3D12 driver extension (ELF PSOs)
+    bool pure_aco_all() const;   // true only when every RDNA4 kernel runs strictly from offline Pure-ACO records
     // the GPU family from the Vulkan executor's device, for drivers without pipeline ELFs (RADV): 4 with FP8 matrices,
     // 3 with matrices, else 2
     int vk_family() const { return vx_->fp8 ? 4 : vx_->coopmat ? 3 : 2; }

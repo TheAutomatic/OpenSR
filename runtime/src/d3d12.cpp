@@ -408,7 +408,14 @@ enum class AcoSelect { StrictAco, OptOutLlpc };
 
 AcoSelect aco_select_rdna4(const std::string& name) {
     std::string val;
-    if (!env_string("OSR_ACO", val) || val.empty() || val == "1") return AcoSelect::StrictAco;
+    if (!env_string("OSR_ACO", val) || val.empty()) {
+#ifdef OPENSR_PURE_ACO
+        return AcoSelect::StrictAco;
+#else
+        return AcoSelect::OptOutLlpc;
+#endif
+    }
+    if (val == "1") return AcoSelect::StrictAco;
     if (val == "0") return AcoSelect::OptOutLlpc;
     for (size_t pos = 0; pos < val.size();) {
         const size_t comma = val.find(',', pos);
@@ -1408,6 +1415,19 @@ void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, ID3D12Res
     cl_->ResourceBarrier(nb, bar);
 }
 
+bool D3dGpu::pure_aco_all() const {
+    if (vx_ || !ext_) return false;
+    std::string val;
+    if (!env_string("OSR_ACO", val) || val.empty()) {
+#ifdef OPENSR_PURE_ACO
+        return true;
+#else
+        return false;
+#endif
+    }
+    return val == "1";
+}
+
 bool D3dGpu::elf_cached(const std::string& spv_path, uint32_t subgroup) const { return !cached_elf(cache_, spv_path, subgroup).empty(); }
 
 VkCompiler& D3dGpu::compiler() {
@@ -1470,6 +1490,8 @@ std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* r
 }
 
 Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
+    // Under Pure-ACO (OPENSR_PURE_ACO / OSR_ACO=1), each kernel uses its pinned offline wave size;
+    // the LLPC wave-width overrides (OSR_K_WAVE32, OSR_K_IN64, OSR_RRL_WAVE32) and `aco` flag apply under LLPC only.
     (void)aco;
     const std::filesystem::path sp = osr::u8::path(spv_path);
     const std::filesystem::path sp_dir = sp.parent_path();

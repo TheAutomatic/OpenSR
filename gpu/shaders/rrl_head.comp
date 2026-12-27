@@ -24,7 +24,13 @@
 #endif
 #include "rrl_common.glsl"
 #include "rrl_frame.glsl"
+#ifdef UPFUSE
+// Subgroup CooperativeMatrix requires LocalSize.x to be a multiple of subgroup size (Vulkan VUID-08987).
+// Keep the exact 16x16 logical pixel tile via gl_LocalInvocationIndex (tid = ly * 16 + lx, 8 subgroups of 32).
+layout(local_size_x = 32, local_size_y = 8) in;
+#else
 layout(local_size_x = 16, local_size_y = 16) in;
+#endif
 #ifdef UPFUSE
 layout(push_constant, scalar) uniform PC {
     uint64_t frame, d1, wb, wb8;
@@ -64,13 +70,18 @@ float16_t tanh16(float16_t x) {
 
 void main() {
     RrlFrame F = RRL_F;
+#ifdef UPFUSE
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lx = tid & 15u, ly = tid >> 4u;
+    const int x = int(gl_WorkGroupID.x) * 16 + int(lx), y = int(gl_WorkGroupID.y) * 16 + int(ly);
+#else
     const int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+#endif
     const int w = F.render.x, h = F.render.y, Wn = F.net.x, Hn = F.net.y;
 #ifdef UPFUSE
     {
         // the group's d1 pixels (8 gx + px, 8 gy + py) are inside d1 (Wn / 2 x Hn / 2): the render size rounded up to 16
         // is at most the network size
-        const uint tid = gl_LocalInvocationIndex;
         const int dw = Wn / 2, dh = Hn / 2;
         {   // one 16-byte load per thread: pixel tid / 4, plane (tid / 2) & 1, half tid & 1
             const uint pp = tid >> 2u, pl = (tid >> 1u) & 1u, hf = tid & 1u;
@@ -160,7 +171,6 @@ void main() {
 #else
 #ifdef UPFUSE
     {
-        const uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
 #ifdef FAST
         const uint b0 = (((ly & 1u) * 2u + (lx & 1u)) * 64u + (ly >> 1u) * 8u + (lx >> 1u)) * 8u;
         [[unroll]] for (int j = 0; j < 5; ++j) {

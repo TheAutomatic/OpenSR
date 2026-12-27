@@ -911,8 +911,6 @@ void main() {
     for (int ch = 0; ch < 3; ++ch) {
 #ifdef RRL_LDR
         float v = m[ch];
-#elif defined(OSR_ACO)
-        float v = log2(max(fma(m[ch], 100.0, 1.0), 1e-4)) * uintBitsToFloat(0x3d352da5u);
 #else
         float v = mu(enc(m[ch]), INV245);
 #endif
@@ -930,8 +928,6 @@ void main() {
     for (int ch = 0; ch < 3; ++ch) {
 #ifdef RRL_LDR
         float v = m[ch];
-#elif defined(OSR_ACO)
-        float v = log2(max(fma(m[ch], 100.0, 1.0), 1e-4)) * uintBitsToFloat(0x3d352da5u);
 #else
         float v = mu(enc(m[ch]), INV245);
 #endif

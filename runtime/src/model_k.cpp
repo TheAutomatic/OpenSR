@@ -99,6 +99,7 @@ struct ModelK : Model {
     uint32_t aw = 0, ah = 0;   // auto exposure luma grid
 
     uint32_t preset() const override { return OSR_PRESET_K; }
+    const char* mode_tag() const override { return pdl16 ? " (exp)" : ""; }
     void check_flags(uint32_t flags) const override {
         (void)flags;   // HDR and LDR colour, motion vectors at render or output resolution, both depth conventions
     }
@@ -165,11 +166,15 @@ struct ModelK : Model {
             for (int i = 0; i < 2; ++i) chroma[i] = c.gpu->create(uint64_t(ow16) * oh16 * 8), luma[i] = c.gpu->create(uint64_t(ow16) * oh16 * 8);
         }
         static const std::vector<uint16_t> table = filter_table();   // the same for every context
+        const char* env_fp8 = getenv("OSR_K_FP8");
+        const bool fp8_want = !c.rdna3 && !c.rdna2 && (env_fp8 ? (env_fp8[0] != '0') : exp) &&
+                              !getenv("OSR_NO_FP8") && !getenv("OSR_K_NO_FP8");
         {
             std::lock_guard<std::mutex> l(g_sw_m);
             SharedWeights& s = g_sw[c.gpu->key()];
-            if (!s.refs) {
-                try {
+            const bool created_base = (s.refs == 0);
+            try {
+                if (created_base) {
                     std::vector<uint8_t> wb_up = blob.bytes;
                     if (!c.rdna3 && !c.rdna2) {
                         // Append folded dec0.bp (48 -> 16 floats: 4*(v0,v1,v9) + 4*mean(v3..7)) at 256B alignment
@@ -244,81 +249,103 @@ struct ModelK : Model {
                         }
                         s.wbt = c.gpu->create(t.size());
                         c.gpu->upload(s.wbt, t.data(), t.size());
-                        std::vector<uint8_t> wb8;
-                        std::vector<float> ws8;
-                        auto pack_mat = [&](const std::string& key, int rows, int K, float s_act) {
-                            const uint32_t byte_off = blob.at(key);
-                            std::vector<float> rowf(static_cast<size_t>(K));
-                            std::vector<uint8_t> qm(static_cast<size_t>(rows) * static_cast<size_t>(K));
-                            for (int r = 0; r < rows; ++r) {
-                                float mx = 0.0f;
-                                for (int k = 0; k < K; ++k) {
-                                    const size_t o = byte_off + size_t(r * K + k) * 2u;
-                                    const uint16_t h = uint16_t(blob.bytes[o] | (blob.bytes[o + 1] << 8));
-                                    const float v = half_to_float(h);
-                                    rowf[k] = v;
-                                    mx = std::max(mx, std::fabs(v));
-                                }
-                                const float s_raw = std::max(mx / 448.0f, 1e-8f);
-                                ws8.push_back(s_raw / s_act);
-                                const float inv = 1.0f / s_raw;
-                                for (int k = 0; k < K; ++k) qm[size_t(r) * size_t(K) + size_t(k)] = k_e4m3_q(rowf[k] * inv);
-                            }
-                            const size_t base = wb8.size();
-                            wb8.resize(base + size_t(rows) * size_t(K));
-                            size_t out_i = base;
-                            for (int r0 = 0; r0 < rows; r0 += 16) {
-                                for (int k0 = 0; k0 < K; k0 += 32) {
-                                    for (int ll = 0; ll < 32; ++ll) {
-                                        const int r = r0 + (ll & 15), kb0 = k0 + ((ll >> 4) * 8), kb1 = kb0 + 16;
-                                        for (int i = 0; i < 8; ++i) wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb0 + i)];
-                                        for (int i = 0; i < 8; ++i) wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb1 + i)];
-                                    }
-                                }
-                            }
-                        };
-                        for (int idx = 1; idx <= 9; ++idx) {
-                            if (idx == 5) continue;
-                            const LayerDef& L = kLayers[idx];
-                            const std::string n = L.name;
-                            const int C = L.kind != 'd' ? L.Cin : L.Cout;
-                            const int H = C == 64 ? 2 : 4, X = 32 * H;
-                            while ((ws8.size() * 4u) & 255u) ws8.push_back(0.0f);
-                            s.f8_off[n] = {uint32_t(wb8.size()), uint32_t(ws8.size() * 4u)};
-                            if (L.kind == 'd') pack_mat(n + ".wu", 4 * C, L.Cin, 8.0f);
-                            pack_mat(n + ".qkv", 3 * X, C, 32.0f);
-                            pack_mat(n + ".wo", C, X, 8.0f);
-                            pack_mat(n + ".w1", 4 * C, C, 8.0f);
-                            pack_mat(n + ".w2", C, 4 * C, 8.0f);
-                            if (L.kind == 'e') pack_mat(n + ".wm", L.Cout, 4 * C, 8.0f);
-                        }
-                        s.wbf8 = c.gpu->create(wb8.size());
-                        c.gpu->upload(s.wbf8, wb8.data(), wb8.size());
-                        s.wsf8 = c.gpu->create(ws8.size() * sizeof(float));
-                        c.gpu->upload(s.wsf8, ws8.data(), ws8.size() * sizeof(float));
                     }
                     if (i8) {   // the same environment for every context of the process
                         const std::vector<uint8_t> t = int8_copy();
                         s.wq = c.gpu->create(t.size());
                         c.gpu->upload(s.wq, t.data(), t.size());
                     }
-                } catch (...) {
+                }
+                // Check FP8 availability only when requested; skip Vulkan compiler probing only when every RDNA4
+                // kernel is guaranteed to run from offline Pure-ACO records (LLPC paths still probe driver extensions).
+                // Upload FP8 weights lazily once.
+                const bool aco_all = c.gpu->pure_aco_all() && !std::filesystem::exists(c.spv / "lds.txt");
+                const bool fp8_avail = fp8_want &&
+                    (c.gpu->vk() ? c.gpu->vk_family() == 4
+                     : aco_all   ? true
+                     : c.vkc     ? c.vkc->fp8
+                                 : c.gpu->elf_cached(osr::u8::text(c.spv / "blk_enc2_f8.spv"), 32) || c.gpu->compiler().fp8);
+                if (fp8_avail && !s.wbf8.res) {
+                    std::vector<uint8_t> wb8;
+                    std::vector<float> ws8;
+                    std::map<std::string, std::pair<uint32_t, uint32_t>> f8_off_local;
+                    auto pack_mat = [&](const std::string& key, int rows, int K, float s_act) {
+                        const uint32_t byte_off = blob.at(key);
+                        std::vector<float> rowf(static_cast<size_t>(K));
+                        std::vector<uint8_t> qm(static_cast<size_t>(rows) * static_cast<size_t>(K));
+                        for (int r = 0; r < rows; ++r) {
+                            float mx = 0.0f;
+                            for (int k = 0; k < K; ++k) {
+                                const size_t o = byte_off + size_t(r * K + k) * 2u;
+                                const uint16_t h = uint16_t(blob.bytes[o] | (blob.bytes[o + 1] << 8));
+                                const float v = half_to_float(h);
+                                rowf[k] = v;
+                                mx = std::max(mx, std::fabs(v));
+                            }
+                            const float s_raw = std::max(mx / 448.0f, 1e-8f);
+                            ws8.push_back(s_raw / s_act);
+                            const float inv = 1.0f / s_raw;
+                            for (int k = 0; k < K; ++k) qm[size_t(r) * size_t(K) + size_t(k)] = k_e4m3_q(rowf[k] * inv);
+                        }
+                        const size_t base = wb8.size();
+                        wb8.resize(base + size_t(rows) * size_t(K));
+                        size_t out_i = base;
+                        for (int r0 = 0; r0 < rows; r0 += 16) {
+                            for (int k0 = 0; k0 < K; k0 += 32) {
+                                for (int ll = 0; ll < 32; ++ll) {
+                                    const int r = r0 + (ll & 15), kb0 = k0 + ((ll >> 4) * 8), kb1 = kb0 + 16;
+                                    for (int i = 0; i < 8; ++i) wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb0 + i)];
+                                    for (int i = 0; i < 8; ++i) wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb1 + i)];
+                                }
+                            }
+                        }
+                    };
+                    for (int idx = 1; idx <= 9; ++idx) {
+                        if (idx == 5) continue;
+                        const LayerDef& L = kLayers[idx];
+                        const std::string n = L.name;
+                        const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                        const int H = C == 64 ? 2 : 4, X = 32 * H;
+                        while ((ws8.size() * 4u) & 255u) ws8.push_back(0.0f);
+                        f8_off_local[n] = {uint32_t(wb8.size()), uint32_t(ws8.size() * 4u)};
+                        if (L.kind == 'd') pack_mat(n + ".wu", 4 * C, L.Cin, 8.0f);
+                        pack_mat(n + ".qkv", 3 * X, C, 32.0f);
+                        pack_mat(n + ".wo", C, X, 8.0f);
+                        pack_mat(n + ".w1", 4 * C, C, 8.0f);
+                        pack_mat(n + ".w2", C, 4 * C, 8.0f);
+                        if (L.kind == 'e') pack_mat(n + ".wm", L.Cout, 4 * C, 8.0f);
+                    }
+                    Buffer wbf8_new = c.gpu->create(wb8.size());
+                    try {
+                        c.gpu->upload(wbf8_new, wb8.data(), wb8.size());
+                        Buffer wsf8_new = c.gpu->create(ws8.size() * sizeof(float));
+                        try {
+                            c.gpu->upload(wsf8_new, ws8.data(), ws8.size() * sizeof(float));
+                        } catch (...) {
+                            if (wsf8_new.res) c.gpu->destroy(wsf8_new);
+                            throw;
+                        }
+                        s.wbf8 = wbf8_new;
+                        s.wsf8 = wsf8_new;
+                        s.f8_off = std::move(f8_off_local);
+                    } catch (...) {
+                        if (wbf8_new.res) c.gpu->destroy(wbf8_new);
+                        throw;
+                    }
+                }
+                fp8 = fp8_avail && s.wbf8.res;
+            } catch (...) {
+                if (created_base) {
                     for (Buffer* x : {&s.wblob, &s.lut, &s.wbt, &s.wq, &s.wbf8, &s.wsf8})
                         if (x->res) c.gpu->destroy(*x);
                     g_sw.erase(c.gpu->key());
-                    throw;
                 }
+                throw;
             }
             ++s.refs, wdev = c.gpu->key(), wblob = s.wblob, lut = s.lut, wbt = s.wbt, wq = s.wq;
             wbf8 = s.wbf8, wsf8 = s.wsf8, f8_off = s.f8_off;
             bp16_off = s.bp16_off, wp16_off = s.wp16_off;
             if (const char* sk = getenv("OSR_K_FP8_SKIP")) fp8_skip = sk;
-            const char* env_fp8 = getenv("OSR_K_FP8");
-            const bool fp8_want = env_fp8 ? (env_fp8[0] != '0') : exp;
-            const bool fp8_avail = !c.rdna3 && !c.rdna2 && wbf8.res &&
-                  (c.gpu->vk() ? c.gpu->vk_family() == 4 : c.vkc ? c.vkc->fp8
-                   : c.gpu->elf_cached(osr::u8::text(c.spv / "blk_enc2_f8.spv"), 32) || c.gpu->compiler().fp8);
-            fp8 = fp8_avail && fp8_want && !getenv("OSR_NO_FP8") && !getenv("OSR_K_NO_FP8");
             c.log("preset K mode: %s | inner blocks: %s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
                   fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
         }
@@ -380,8 +407,6 @@ struct ModelK : Model {
         k_in_[0] = &k64(c, hl_in(false));
         k_out_[0] = &k64(c, hl_out(false));
         k_expo_ = &c.K("k_expo");
-        // auto exposure: not the ACO record, whose output differs from the driver's in a few values with it
-        if (c.views_ok && ae) c.k[hl_in(true)] = c.gpu->load(osr::u8::text(c.spv / (hl_in(true) + ".spv")), 32, false);
         if (c.views_ok) {
             k_in_[1] = &k64(c, hl_in(true));
             k_out_[1] = &k64(c, hl_out(true));
@@ -390,10 +415,9 @@ struct ModelK : Model {
         if (c.views_ok && c.packs()) k_out_p_ = &k64(c, hl_out_p());   // opensr-gfx103 has no *_p_v
     }
 
-    // The input / output kernels as wave64 on RX 9000 under D3D12: the same bits, less time (their subgroup shuffles stay
-    // inside 32 lanes). OSR_K_WAVE32=1 keeps wave32; RX 7000, RX 6000 and Vulkan were not measured and keep it too.
-    // hl_input_v keeps its ACO record (aco.txt), whose bits are not the driver's when the exposure changes (80 to 98 dB).
-    // OSR_K_IN64=1: wave64 there too
+    // The input / output kernels as wave64 on RX 9000 under D3D12 (their subgroup shuffles stay inside 32 lanes).
+    // OSR_K_WAVE32=1 / OSR_K_IN64=1 apply under LLPC (OSR_ACO=0 or non-ACO builds); Pure-ACO uses each kernel's
+    // pinned offline optimal wave size. RX 7000, RX 6000 and Vulkan were not measured and keep wave32.
     const Kernel& k64(OsrContext& c, const std::string& n) {
         if (auto it = c.k.find(n); it != c.k.end()) return it->second;
         if (wave32 || (n == "hl_input_v" && !getenv("OSR_K_IN64"))) return c.K(n);

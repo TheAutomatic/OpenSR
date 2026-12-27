@@ -70,6 +70,12 @@ pool_wait() {
     return 0
 }
 
+build_aco=${OPENSR_BUILD_ACO:-1}
+if [[ "$build_aco" != "0" && "$build_aco" != "1" ]]; then
+    echo "FATAL: invalid OPENSR_BUILD_ACO='$build_aco' (expected 1 or 0)" >&2
+    exit 1
+fi
+
 minhook="asi/third_party/minhook"
 vk_inc="asi/third_party/vulkan/include"
 
@@ -77,6 +83,9 @@ common_cxx=(-std=c++20 -O2 -fno-strict-aliasing -DNDEBUG
             -DOPENSR_BUILD_STAMP="\"$stamp\""
             -DOPENSR_STATIC -DOPENSR_VK_LAZY
             -I"$vk_inc" -Iruntime/include -Iruntime/src -Iasi/src -Iasi/build -I"$minhook/include")
+if [[ "$build_aco" == "1" ]]; then
+    common_cxx+=(-DOPENSR_PURE_ACO=1)
+fi
 
 echo "[1/4] Compiling OpenSR runtime, ASI plugin, and MinHook (jobs=$jobs)..."
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/osr_asi_main.cpp -o "$out/osr_asi_main.o"
@@ -170,7 +179,6 @@ if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
 fi
 
 # Offline RDNA4 Pure-ACO capture (Mesa 26.3.3 drm-shim, CPU-only, both gfx1201 and gfx1200).
-build_aco=${OPENSR_BUILD_ACO:-1}
 if [[ "$build_aco" == "1" ]]; then
     bash asi/build/mesa/build_capture_263.sh
     tools=build/aco-tools
@@ -184,11 +192,8 @@ if [[ "$build_aco" == "1" ]]; then
             --capture-dir "$out/aco-capture-$aco_target" \
             --jobs "$jobs"
     done
-elif [[ "$build_aco" == "0" ]]; then
-    rm -rf -- "$stage/opensr-amd/aco"
 else
-    echo "FATAL: invalid OPENSR_BUILD_ACO='$build_aco' (expected 1 or 0)" >&2
-    exit 1
+    rm -rf -- "$stage/opensr-amd/aco"
 fi
 
 python3 asi/build/make_lang.py "$stage/opensr-amd/lang/English.txt" asi/src/osr_opti_plugin.cpp

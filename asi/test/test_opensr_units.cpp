@@ -719,12 +719,18 @@ void test_aco_template_splice() {
 
 void test_live_rdna4_pure_aco() {
     namespace fs = std::filesystem;
+    const char* req_env = std::getenv("OSR_TEST_REQUIRE_LIVE_ACO");
+    const bool require_live = req_env && std::strcmp(req_env, "1") == 0;
     const fs::path exe_dir = fs::path(osr::u8::module_file_w(nullptr)).parent_path();
-    const fs::path shaders_dir = exe_dir / L"opensr-amd" / L"shaders";
-    const fs::path pack_spv = shaders_dir / L"osr_pack.spv";
+    fs::path shaders_dir = exe_dir / L"opensr-amd" / L"shaders";
     std::error_code ec;
+    if (!fs::is_regular_file(shaders_dir / L"osr_pack.spv", ec)) {
+        shaders_dir = exe_dir / L"stage" / L"opensr-amd" / L"shaders";
+    }
+    const fs::path pack_spv = shaders_dir / L"osr_pack.spv";
     if (!fs::is_regular_file(pack_spv, ec)) {
-        std::printf("[SKIP] live RDNA4 Pure-ACO test (no staged opensr-amd/shaders beside exe)\n");
+        if (require_live) check_cond(false, "live Pure-ACO: missing staged opensr-amd/shaders");
+        else std::printf("[SKIP] live RDNA4 Pure-ACO test (no staged opensr-amd/shaders beside exe or stage/)\n");
         return;
     }
 
@@ -733,57 +739,76 @@ void test_live_rdna4_pure_aco() {
         check_cond(false, "live Pure-ACO: CreateDXGIFactory2");
         return;
     }
-    IDXGIAdapter1* ad = nullptr;
-    for (UINT i = 0; fac->EnumAdapters1(i, &ad) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC1 d{};
-        ad->GetDesc1(&d);
-        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && d.VendorId == 0x1002u) break;
-        ad->Release();
-        ad = nullptr;
-    }
-    fac->Release();
-    if (!ad) {
-        std::printf("[SKIP] live RDNA4 Pure-ACO test (no AMD hardware adapter)\n");
-        return;
-    }
-    ID3D12Device* dev = nullptr;
-    HRESULT hr = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
-    ad->Release();
-    if (FAILED(hr) || !dev) {
-        check_cond(false, "live Pure-ACO: D3D12CreateDevice");
-        return;
-    }
-
     const fs::path tmp_cache = fs::temp_directory_path() / L"opensr_unit_aco_cold_cache";
-    fs::remove_all(tmp_cache, ec);
-    fs::create_directories(tmp_cache, ec);
 
-    // Clear any ambient overrides: default discovery MUST find opensr-amd/aco/<target>/manifest.msgpack.
+    // Clear any ambient overrides: default discovery MUST find opensr-amd/aco/<target>/manifest.msgpack on Pure-ACO builds.
     SetEnvironmentVariableA("OSR_ACO", nullptr);
     SetEnvironmentVariableA("OSR_ACO_DIR", nullptr);
     SetEnvironmentVariableA("OSR_ACO_TARGET", nullptr);
 
+    ID3D12Device* dev = nullptr;
     std::unique_ptr<osr::VkCompiler> vkc;
-    osr::D3dGpu gpu;
+    std::unique_ptr<osr::D3dGpu> gpu;
+    bool any_amd = false;
+    bool found_rdna4 = false;
     std::string err;
-    const bool ok_init = gpu.init(dev, &vkc, tmp_cache.wstring(), err);
-    check_cond(ok_init && gpu.amd_ext(), "live Pure-ACO: D3dGpu::init with AMD extension");
-    if (!ok_init || !gpu.amd_ext()) {
-        dev->Release();
-        fs::remove_all(tmp_cache, ec);
-        return;
-    }
+    IDXGIAdapter1* ad = nullptr;
+    for (UINT i = 0; fac->EnumAdapters1(i, &ad) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        ad->GetDesc1(&d);
+        if ((d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || d.VendorId != 0x1002u) {
+            ad->Release();
+            ad = nullptr;
+            continue;
+        }
+        any_amd = true;
+        ID3D12Device* cand_dev = nullptr;
+        const HRESULT hr = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&cand_dev));
+        ad->Release();
+        ad = nullptr;
+        if (FAILED(hr) || !cand_dev) continue;
 
-    const uint32_t mach = osr::elf_mach(gpu.elf_of(osr::u8::text(pack_spv), 32));
-    if (!osr::aco::is_gfx12(mach)) {
-        std::printf("[SKIP] live RDNA4 Pure-ACO test (adapter mach=0x%x is not RDNA4)\n", mach);
-        dev->Release();
         fs::remove_all(tmp_cache, ec);
+        fs::create_directories(tmp_cache, ec);
+        vkc.reset();
+        gpu = std::make_unique<osr::D3dGpu>();
+        if (!gpu->init(cand_dev, &vkc, tmp_cache.wstring(), err) || !gpu->amd_ext()) {
+            gpu.reset();
+            vkc.reset();
+            cand_dev->Release();
+            continue;
+        }
+        uint32_t cand_mach = 0;
+        try {
+            cand_mach = osr::elf_mach(gpu->elf_of(osr::u8::text(pack_spv), 32));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  skipping AMD adapter %u (%ls): %s\n", i, d.Description, e.what());
+        }
+        if (osr::aco::is_gfx12(cand_mach)) {
+            dev = cand_dev;
+            found_rdna4 = true;
+            break;
+        }
+        gpu.reset();
+        vkc.reset();
+        cand_dev->Release();
+    }
+    fac->Release();
+    if (!found_rdna4) {
+        fs::remove_all(tmp_cache, ec);
+        if (require_live) {
+            check_cond(false, any_amd ? "live RDNA4 test: no RDNA4 AMD hardware adapter found"
+                                      : "live RDNA4 test: no AMD hardware adapter found");
+        } else {
+            std::printf("[SKIP] live RDNA4 test (%s)\n",
+                        any_amd ? "no RDNA4 AMD hardware adapter" : "no AMD hardware adapter");
+        }
         return;
     }
+    check_cond(true, "live RDNA4 test: D3dGpu::init with AMD extension on RDNA4");
 
     std::string view_why;
-    check_cond(gpu.init_views(view_why), "live Pure-ACO: D3dGpu::init_views succeeds");
+    check_cond(gpu->init_views(view_why), "live RDNA4 test: D3dGpu::init_views succeeds");
 
     // Load 6 diverse kernels spanning all 3 layouts (bda/views/tex), wave32 & wave64, and multiple workgroup shapes.
     struct Case { const wchar_t* file; uint32_t sub; };
@@ -795,17 +820,18 @@ void test_live_rdna4_pure_aco() {
         {L"rrl_post3_b0xp_tv.spv", 64},
         {L"hl_output_p_tv.spv", 64},
     };
+#ifdef OPENSR_PURE_ACO
     bool all_aco = true;
     for (const Case& c : cases) {
         const fs::path sp = shaders_dir / c.file;
         try {
-            osr::Kernel k = gpu.load(osr::u8::text(sp), c.sub);
+            osr::Kernel k = gpu->load(osr::u8::text(sp), c.sub);
             const bool is_aco = k.pso != nullptr && k.aco && k.compiler.rfind("ACO ", 0) == 0;
             if (!is_aco) {
                 std::fprintf(stderr, "  expected ACO for %ls, got aco=%d compiler='%s'\n", c.file, int(k.aco), k.compiler.c_str());
                 all_aco = false;
             }
-            gpu.destroy(k);
+            gpu->destroy(k);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "  failed loading %ls: %s\n", c.file, e.what());
             all_aco = false;
@@ -813,7 +839,7 @@ void test_live_rdna4_pure_aco() {
     }
     check_cond(all_aco, "live Pure-ACO: all 6 diverse kernels loaded via default aco/<target>/manifest.msgpack");
     // Cold cache must compile at most the 2 template ELFs (osr_pack wave32 + wave64): ZERO per-shader LLPC compiles!
-    check_cond(gpu.cache_misses() <= 2,
+    check_cond(gpu->cache_misses() <= 2,
                "live Pure-ACO: <= 2 LLPC template compiles (osr_pack w32+w64 only, ZERO per-shader LLPC compile)");
 
     // Negative check: missing/corrupt ACO dir must FAIL FAST (NO silent LLPC fallback on RDNA4!)
@@ -822,8 +848,8 @@ void test_live_rdna4_pure_aco() {
     SetEnvironmentVariableA("OSR_ACO_DIR", osr::u8::text(empty_aco).c_str());
     bool threw_on_missing = false;
     try {
-        osr::Kernel k = gpu.load(osr::u8::text(shaders_dir / L"rrl_blk64_0mf8txfe8.spv"), 32);
-        gpu.destroy(k);
+        osr::Kernel k = gpu->load(osr::u8::text(shaders_dir / L"rrl_blk64_0mf8txfe8.spv"), 32);
+        gpu->destroy(k);
     } catch (const std::exception&) {
         threw_on_missing = true;
     }
@@ -834,15 +860,47 @@ void test_live_rdna4_pure_aco() {
     SetEnvironmentVariableA("OSR_ACO", "0");
     bool llpc_opt_in = false;
     try {
-        osr::Kernel k = gpu.load(osr::u8::text(pack_spv), 32);
+        osr::Kernel k = gpu->load(osr::u8::text(pack_spv), 32);
         llpc_opt_in = (k.pso != nullptr && !k.aco && k.compiler.find("LLPC (OSR_ACO=0)") != std::string::npos);
-        gpu.destroy(k);
+        gpu->destroy(k);
     } catch (const std::exception&) {
         llpc_opt_in = false;
     }
     SetEnvironmentVariableA("OSR_ACO", nullptr);
     check_cond(llpc_opt_in, "live Pure-ACO: explicit OSR_ACO=0 selects LLPC for A/B verification");
+#else
+    bool all_llpc = true;
+    for (const Case& c : cases) {
+        const fs::path sp = shaders_dir / c.file;
+        try {
+            osr::Kernel k = gpu->load(osr::u8::text(sp), c.sub);
+            if (!(k.pso != nullptr && !k.aco)) {
+                std::fprintf(stderr, "  expected LLPC for %ls, got aco=%d compiler='%s'\n", c.file, int(k.aco), k.compiler.c_str());
+                all_llpc = false;
+            }
+            gpu->destroy(k);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  failed loading %ls: %s\n", c.file, e.what());
+            all_llpc = false;
+        }
+    }
+    check_cond(all_llpc, "live non-ACO: all 6 diverse kernels loaded via LLPC with default env");
 
+    SetEnvironmentVariableA("OSR_ACO", "0");
+    bool llpc_explicit = false;
+    try {
+        osr::Kernel k = gpu->load(osr::u8::text(pack_spv), 32);
+        llpc_explicit = (k.pso != nullptr && !k.aco);
+        gpu->destroy(k);
+    } catch (const std::exception&) {
+        llpc_explicit = false;
+    }
+    SetEnvironmentVariableA("OSR_ACO", nullptr);
+    check_cond(llpc_explicit, "live non-ACO: explicit OSR_ACO=0 selects LLPC");
+#endif
+
+    gpu.reset();
+    vkc.reset();
     dev->Release();
     fs::remove_all(tmp_cache, ec);
 }

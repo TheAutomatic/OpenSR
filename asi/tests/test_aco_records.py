@@ -295,6 +295,108 @@ class PolicyAndIngestTests(unittest.TestCase):
             self.assertEqual(f16_bits(v_fma), tab[k], f"FMA mismatch at k={k}")
             self.assertEqual(f16_bits(v_sep), tab[k], f"mul+add mismatch at k={k}")
 
+    def test_osr_aco_capture_guards_full_subgroups_vuid_02757(self):
+        src = (REPO_ROOT / "asi/build/osr_aco_capture.cpp").read_text(encoding="utf-8")
+        self.assertIn("const bool full_subgroups = (wg_x % wave) == 0;", src)
+        self.assertIn("full_subgroups ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u", src)
+        manifest_p = REPO_ROOT / "build/asi/stage/opensr-amd/aco/gfx1201/manifest.json"
+        cap_dir = REPO_ROOT / "build/asi/aco-capture-gfx1201"
+        if manifest_p.is_file() and cap_dir.is_dir():
+            m = json.loads(manifest_p.read_text(encoding="utf-8"))
+            checked = 0
+            for key, entry in m["records"].items():
+                log_p = cap_dir / f"{Path(entry['spv']).stem}-{key}-a.log"
+                if not log_p.is_file():
+                    continue
+                txt = log_p.read_text(encoding="utf-8", errors="replace")
+                hit = re.search(r"wave=(\d+), wg_x=(\d+), full_subgroups=(\d+)", txt)
+                self.assertIsNotNone(hit, f"missing full_subgroups line in {log_p}")
+                w, wx, fs = map(int, hit.groups())
+                self.assertEqual(wx, entry["workgroup"][0], entry["spv"])
+                self.assertEqual(w, entry["wave_size"], entry["spv"])
+                self.assertEqual(fs, 1 if (wx % w) == 0 else 0, entry["spv"])
+                checked += 1
+            self.assertEqual(checked, len(m["records"]))
+
+    def test_rrl_post_dsh_preserves_exact_unorm10_boundary(self):
+        src = (REPO_ROOT / "gpu/shaders/rrl_post.comp").read_text(encoding="utf-8")
+        self.assertNotIn("0x3d352da5", src.lower())
+
+        def f32(x: float) -> float:
+            return struct.unpack("<f", struct.pack("<f", x))[0]
+
+        k030103 = f32(0.3010300099849701)
+        k036 = f32(0.36000001430511475)
+        inv245 = f32(0.40816324949264526)
+        m = f32(0.0338706970)
+        enc_val = f32(f32(math.log2(max(f32(math.fma(m, f32(100.0), f32(1.0))), f32(1e-4)))) * f32(k030103 * k036))
+        v = f32(enc_val * inv245)
+        a = math.floor(min(max(v, 0.0), 1.0) * 16384.0)
+        code = int(math.floor((a * 1023.0 + 8192.0) / 16384.0))
+        self.assertEqual(code, 96)
+
+    def test_subgroup_coopmat_vuid_08987_and_vkc_full_subgroups(self):
+        for rel in ("runtime/src/vkc.cpp", "gpu/src/vk.cpp"):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("if (wx && (wx % subgroup) == 0)", src, rel)
+            self.assertIn("VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT", src, rel)
+
+        def parse_spv_coopmat(path: Path):
+            raw = path.read_bytes()
+            words = struct.unpack(f"<{len(raw) // 4}I", raw)
+            consts = {}
+            lit_x = 0
+            id_x = 0
+            coop_scopes = []
+            p = 5
+            while p < len(words):
+                wc = words[p] >> 16
+                op = words[p] & 0xFFFF
+                if op == 16 and wc >= 6 and words[p + 2] == 17:
+                    lit_x = words[p + 3]
+                elif op == 331 and wc >= 6 and words[p + 2] == 38:
+                    id_x = words[p + 3]
+                elif op == 43 and wc >= 4:
+                    consts[words[p + 2]] = words[p + 3]
+                elif op == 4456 and wc >= 7:  # OpTypeCooperativeMatrixKHR
+                    coop_scopes.append(words[p + 3])
+                p += wc
+            wg_x = consts[id_x] if id_x else lit_x
+            has_subgroup_cm = any(consts.get(sid) == 3 for sid in coop_scopes)
+            return wg_x, has_subgroup_cm
+
+        sh_dir = REPO_ROOT / "build/asi/stage/opensr-amd/shaders"
+        radv_dir = sh_dir / "radv"
+        has_radv = radv_dir.is_dir()
+        for target in ("gfx1201", "gfx1200"):
+            mp = REPO_ROOT / f"build/asi/stage/opensr-amd/aco/{target}/manifest.json"
+            if not (sh_dir.is_dir() and mp.is_file()):
+                continue
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            checked = 0
+            by_stem = {}
+            for entry in m["records"].values():
+                spv_name = Path(entry["spv"]).name
+                variants = [sh_dir / spv_name]
+                if has_radv:
+                    variants.append(radv_dir / spv_name)
+                for spv_p in variants:
+                    self.assertTrue(spv_p.is_file(), f"missing {spv_p}")
+                    wg_x, has_sg_cm = parse_spv_coopmat(spv_p)
+                    self.assertEqual(wg_x, entry["workgroup"][0], f"{target} {spv_p}")
+                    if has_sg_cm:
+                        self.assertEqual(
+                            wg_x % entry["wave_size"], 0,
+                            f"VUID-08987 violation in {target} {spv_p}: wg_x={wg_x}, wave={entry['wave_size']}",
+                        )
+                by_stem[Path(spv_name).stem] = entry
+                checked += 1
+            self.assertEqual(checked, len(m["records"]))
+            for stem in ("rrl_head1u", "rrl_head1ux"):
+                self.assertIn(stem, by_stem, f"{target} missing {stem}")
+                self.assertEqual(by_stem[stem]["workgroup"], [32, 8, 1], f"{target} {stem}")
+                self.assertEqual(by_stem[stem]["wave_size"], 32, f"{target} {stem}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -526,19 +526,8 @@ add_custom_target(rt_shaders ALL DEPENDS ${SPVS})
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_custom_command(TARGET rt_shaders POST_BUILD
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/fp8_mix_check.py ${SPV_DIR} VERBATIM)
-# ACO machine code for chosen kernels (RX 9000 set only; src/aco_pal.hpp): the list aco/aco.txt beside the kernels, and with
-# OSR_ACO_TOOLS = the aco-tools folder (Mesa's RADV built with its capture patch) the records made from this build's SPIR-V
-if(NOT FRAG_DEF AND NOT OSR_LDS_COPY)
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/aco/aco.txt ${SPV_DIR}/aco/aco.txt COPYONLY)
-    set(OSR_ACO_TOOLS "" CACHE PATH "aco-tools folder: make the ACO records of the kernels")
-    if(OSR_ACO_TOOLS)
-        find_package(Python3 REQUIRED COMPONENTS Interpreter)
-        add_custom_target(rt_aco ALL
-            COMMAND ${Python3_EXECUTABLE} -I ${OSR_ACO_TOOLS}/osr/osr_record.py ${SPV_DIR} ${SPV_DIR}/aco "^(rrl_|osr_|hl_|blk_|k_expo)" --jobs 8
-            DEPENDS ${SPVS} VERBATIM)
-        add_dependencies(rt_aco rt_shaders)
-    endif()
-endif()
+# Standalone CMake builds do not define OPENSR_PURE_ACO, so RDNA 4 defaults to LLPC.
+# Official RDNA 4 Pure-ACO builds (gfx1201 + gfx1200) use asi/build/build_asi.sh with OPENSR_BUILD_ACO=1 (-DOPENSR_PURE_ACO=1).
 
 # the DXIL half of every ELF pipeline (src/d3d12.cpp), built into the DLL
 find_program(DXC dxc HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)

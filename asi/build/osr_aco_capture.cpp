@@ -14,6 +14,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -33,6 +34,31 @@ static uint32_t parse_wave_size(const char* raw, const char* src) {
     if (std::strcmp(raw, "32") == 0) return 32u;
     if (std::strcmp(raw, "64") == 0) return 64u;
     throw std::runtime_error(std::string("unsupported wave size in ") + src + ": " + raw + " (expected 32 or 64)");
+}
+
+static uint32_t spv_local_size_x(const std::vector<char>& code) {
+    if (code.size() < 20 || (code.size() % 4) != 0) throw std::runtime_error("invalid SPIR-V size");
+    const size_t nwords = code.size() / 4;
+    const auto* w = reinterpret_cast<const uint32_t*>(code.data());
+    if (w[0] != 0x07230203u) throw std::runtime_error("invalid SPIR-V magic");
+    std::unordered_map<uint32_t, uint32_t> constants;
+    uint32_t lit_x = 0, id_x = 0;
+    for (size_t p = 5; p < nwords;) {
+        const uint32_t wc = w[p] >> 16;
+        const uint32_t op = w[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > nwords) throw std::runtime_error("invalid SPIR-V instruction");
+        if (op == 16 && wc >= 6 && w[p + 2] == 17) {        // OpExecutionMode LocalSize
+            lit_x = w[p + 3];
+        } else if (op == 331 && wc >= 6 && w[p + 2] == 38) { // OpExecutionModeId LocalSizeId
+            id_x = w[p + 3];
+        } else if (op == 43 && wc >= 4) {                    // OpConstant
+            constants[w[p + 2]] = w[p + 3];
+        }
+        p += wc;
+    }
+    const uint32_t wg_x = id_x ? constants[id_x] : lit_x;
+    if (wg_x == 0) throw std::runtime_error("missing literal LocalSize.x in SPIR-V");
+    return wg_x;
 }
 
 static void check(VkResult r, const char* what) {
@@ -202,18 +228,22 @@ int main(int argc, char** argv) {
         smci.pCode = reinterpret_cast<const uint32_t*>(code.data());
         check(vkCreateShaderModule(dev, &smci, nullptr, &mod), "vkCreateShaderModule");
 
+        const uint32_t wg_x = spv_local_size_x(code);
+        // Vulkan VUID-02757: REQUIRE_FULL_SUBGROUPS_BIT requires LocalSize.x to be a multiple of requiredSubgroupSize.
+        const bool full_subgroups = (wg_x % wave) == 0;
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
         rss.requiredSubgroupSize = wave;
         VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cpi.stage.pNext = &rss;
-        cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        cpi.stage.flags = full_subgroups ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u;
         cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpi.stage.module = mod;
         cpi.stage.pName = "main";
         cpi.layout = lay;
 
-        std::printf("capture device: %s (wave=%u, layout=%s)\n", props.deviceName, wave, layout_kind.c_str());
+        std::printf("capture device: %s (wave=%u, wg_x=%u, full_subgroups=%u, layout=%s)\n",
+                    props.deviceName, wave, wg_x, full_subgroups ? 1u : 0u, layout_kind.c_str());
 
         VkPipeline pipe = VK_NULL_HANDLE;
         check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe), "vkCreateComputePipelines");

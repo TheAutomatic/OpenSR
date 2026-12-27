@@ -16,6 +16,7 @@ extern "C" void osr_vk_load(void);
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace osr {
 
@@ -234,6 +235,29 @@ uint32_t elf_mach(const std::vector<uint8_t>& elf) {
     return machine == 224 ? (flags & 0xff) : 0;
 }
 
+static uint32_t spv_local_size_x(const std::vector<char>& code) {
+    if (code.size() < 20 || (code.size() % 4) != 0) return 0;
+    const size_t nwords = code.size() / 4;
+    const auto* w = reinterpret_cast<const uint32_t*>(code.data());
+    if (w[0] != 0x07230203u) return 0;
+    std::unordered_map<uint32_t, uint32_t> constants;
+    uint32_t lit_x = 0, id_x = 0;
+    for (size_t p = 5; p < nwords;) {
+        const uint32_t wc = w[p] >> 16;
+        const uint32_t op = w[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > nwords) return 0;
+        if (op == 16 && wc >= 6 && w[p + 2] == 17) {        // OpExecutionMode LocalSize
+            lit_x = w[p + 3];
+        } else if (op == 331 && wc >= 6 && w[p + 2] == 38) { // OpExecutionModeId LocalSizeId
+            id_x = w[p + 3];
+        } else if (op == 43 && wc >= 4) {                    // OpConstant
+            constants[w[p + 2]] = w[p + 3];
+        }
+        p += wc;
+    }
+    return id_x ? constants[id_x] : lit_x;
+}
+
 std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t subgroup) {
     const std::filesystem::path sp = osr::u8::path(path);
     std::ifstream f(sp, std::ios::binary);
@@ -254,7 +278,10 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t 
     rss.requiredSubgroupSize = subgroup;
     if (subgroup) {
         cpi.stage.pNext = &rss;
-        cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        const uint32_t wx = spv_local_size_x(code);
+        // Vulkan VUID-02757: REQUIRE_FULL_SUBGROUPS_BIT requires LocalSize.x to be a multiple of requiredSubgroupSize.
+        if (wx && (wx % subgroup) == 0)
+            cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
     const std::string stem = osr::u8::text(sp.stem());
     cpi.layout = tex_kernel(stem) ? p_->tlayout : views_kernel(stem) ? p_->vlayout : p_->layout;

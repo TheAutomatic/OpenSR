@@ -183,8 +183,10 @@ struct ModelRrl : Model {
         // the Vulkan device exists only when an ELF was missing from the cache: with a warm cache the E4M3 support
         // follows from an FP8 kernel ELF being there (the cache is per adapter and driver), else the device is made
         // (Vulkan host: what the game's device was made with)
+        const bool aco_all = c.gpu->pure_aco_all() && !std::filesystem::exists(c.spv / "lds.txt");
         fp8 = !c.rdna3 && !c.rdna2 && !getenv("OSR_NO_FP8") &&
               (c.gpu->host() ? c.gpu->vk_family() == 4
+               : aco_all     ? true
                : c.vkc       ? c.vkc->fp8
                              : c.gpu->elf_cached(osr::u8::text(c.spv / "rrl_tlay_probe.spv"), 32) ||
                                    c.gpu->elf_cached(osr::u8::text(c.spv / "rrl_blk64_0f8.spv"), 32) || c.gpu->compiler().fp8);
