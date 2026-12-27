@@ -41,6 +41,20 @@ Based on upstream **[OpenSR](https://github.com/OpenNeuralRendering/OpenSR)** by
 
 ---
 
+## Performance Reference (`v0.1.6`)
+
+RX 9070 XT (OptiScaler wrapped, Pure-ACO steady-state):
+
+| Resolution | Preset M (Fast) | Preset L (Fast) | Preset K Default (FP16) | Preset K `exp` |
+| --- | ---: | ---: | ---: | ---: |
+| **1080p Balanced** (`1114×626 → 1080p`) | `1.0186 ms` | `1.4105 ms` | `0.5869 ms` | `0.5260 ms` |
+| **1080p Quality** (`1280×720 → 1080p`) | `1.1934 ms` | `1.7161 ms` | `0.5977 ms` | `0.5338 ms` |
+| **1440p Balanced** (`1484×836 → 1440p`) | `1.6282 ms` | `2.3164 ms` | `1.0043 ms` | `0.9043 ms` |
+| **4K Performance** (`1920×1080 → 4K`) | `2.7586 ms` | `3.9054 ms` | `2.1141 ms` | `1.8350 ms` |
+| **4K Quality** (`2560×1440 → 4K`) | `4.2235 ms` | `6.1193 ms` | `2.1732 ms` | `1.8952 ms` |
+
+---
+
 ## Installation & Use
 
 ### Option 1: One-Click RedOtter Graphical Launcher (Recommended)
