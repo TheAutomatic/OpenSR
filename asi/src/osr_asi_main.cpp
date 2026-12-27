@@ -473,11 +473,11 @@ struct RetiringOsr {
 };
 
 struct HotfixBarriers {
-    D3D12_RESOURCE_STATES color = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    D3D12_RESOURCE_STATES motion = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    D3D12_RESOURCE_STATES depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    D3D12_RESOURCE_STATES exposure = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    D3D12_RESOURCE_STATES output = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    int color = -1;
+    int motion = -1;
+    int depth = -1;
+    int exposure = -1;
+    int output = -1;
 };
 
 struct FeatureCtx {
@@ -784,27 +784,32 @@ bool is_unreal_engine() {
     return n.size() > 19 && _wcsicmp(n.c_str() + n.size() - 19, L"-Win64-Shipping.exe") == 0;
 }
 
-D3D12_RESOURCE_STATES hotfix_barrier(const char* key, D3D12_RESOURCE_STATES fallback) {
-    if (g_host_dir.empty()) return fallback;
+int hotfix_barrier_ini(const char* key) {
+    if (g_host_dir.empty()) return -1;
     const std::string ini = osr::u8::narrow(g_host_dir) + "\\OptiScaler.ini";
     char v[32] = {};
     osr::u8::profile("Hotfix", key, "", v, sizeof v, ini);
-    if (!v[0]) return fallback;
+    if (!v[0]) return -1;
     char* end = nullptr;
     const long n = std::strtol(v, &end, 0);
-    return (n >= 0 && end && *end == '\0') ? D3D12_RESOURCE_STATES(n) : fallback;
+    return (n >= 0 && end && *end == '\0') ? int(n) : -1;
 }
 
-HotfixBarriers load_hotfix_barriers(bool unreal) {
-    const auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    const auto kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+HotfixBarriers load_hotfix_barriers() {
     return {
-        hotfix_barrier("ColorResourceBarrier", unreal ? D3D12_RESOURCE_STATE_RENDER_TARGET : kRead),
-        hotfix_barrier("MotionVectorResourceBarrier", unreal ? kUav : kRead),
-        hotfix_barrier("DepthResourceBarrier", kRead),
-        hotfix_barrier("ExposureResourceBarrier", kRead),
-        hotfix_barrier("OutputResourceBarrier", kUav),
+        hotfix_barrier_ini("ColorResourceBarrier"),
+        hotfix_barrier_ini("MotionVectorResourceBarrier"),
+        hotfix_barrier_ini("DepthResourceBarrier"),
+        hotfix_barrier_ini("ExposureResourceBarrier"),
+        hotfix_barrier_ini("OutputResourceBarrier"),
     };
+}
+
+D3D12_RESOURCE_STATES resolve_barrier(ID3D12Resource* r, int ini_override, D3D12_RESOURCE_STATES fallback,
+                                      bool unreal, D3D12_RESOURCE_STATES unreal_state, D3D12_RESOURCE_FLAGS req_flag) {
+    if (ini_override >= 0) return D3D12_RESOURCE_STATES(ini_override);
+    if (unreal && r && (r->GetDesc().Flags & req_flag)) return unreal_state;
+    return fallback;
 }
 
 const char* preset_name(uint32_t p) {
@@ -1046,7 +1051,7 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_create(ID3D12GraphicsCommandList* 
         ctx->auto_exposure = s.auto_exposure >= 0 ? (s.auto_exposure == 1)
                                                   : ((flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0);
         ctx->unreal = is_unreal_engine();
-        ctx->barriers = load_hotfix_barriers(ctx->unreal);
+        ctx->barriers = load_hotfix_barriers();
         ctx->gen = osr::plugin::settings_generation();
         ctx->warn_ldr = !(flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
 
@@ -1119,7 +1124,7 @@ bool remake_live_context(FeatureCtx& c, const NVSDK_NGX_Parameter* params) {
         c.pending_unsubmitted = 0;
         g_uid_to_feature[c.uid] = &c;
     }
-    c.barriers = load_hotfix_barriers(c.unreal);
+    c.barriers = load_hotfix_barriers();
     retire_osr_instance(old_uid, c.dev, c.fence, old_fv, old_pend, old_osr);
     log_msg("[opensr] live remake applied: preset=%s (old uid=%llu queued for GPU fence retirement val=%llu)",
             preset_name(new_preset), (unsigned long long)old_uid, (unsigned long long)old_fv);
@@ -1195,11 +1200,13 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             D3D12_RESOURCE_STATES from, to;
         };
         const Move moves[] = {
-            {color, c->barriers.color, kRead},
-            {motion, c->barriers.motion, kRead},
-            {depth, c->barriers.depth, kRead},
-            {exposure, c->barriers.exposure, kRead},
-            {output, c->barriers.output, kUav},
+            {color, resolve_barrier(color, c->barriers.color, kRead, c->unreal,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), kRead},
+            {motion, resolve_barrier(motion, c->barriers.motion, kRead, c->unreal,
+                                     kUav, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), kRead},
+            {depth, c->barriers.depth >= 0 ? D3D12_RESOURCE_STATES(c->barriers.depth) : kRead, kRead},
+            {exposure, c->barriers.exposure >= 0 ? D3D12_RESOURCE_STATES(c->barriers.exposure) : kRead, kRead},
+            {output, c->barriers.output >= 0 ? D3D12_RESOURCE_STATES(c->barriers.output) : kUav, kUav},
         };
 
         OsrFrame f{};
