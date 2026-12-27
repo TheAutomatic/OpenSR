@@ -121,7 +121,7 @@ void main() {
     [[unroll]] for (uint e = lane; e < 16u * FX_PS * (K / 16); e += 32u) {
         int i = int(e / (K / 16)), k16 = 16 * int(e % (K / 16));
         int x = min(x0 + i, nx - 1);
-        uvec4 q = RU32x4(p.in_ + uint64_t(uint(k16 >> 5) * uint(p.iw * p.ih * 32) + uint(y * p.iw + x) * 32u + uint(k16 & 31))).v[0];
+        uvec4 q = RU32x4_RO(p.in_ + uint64_t(uint(k16 >> 5) * uint(p.iw * p.ih * 32) + uint(y * p.iw + x) * 32u + uint(k16 & 31))).v[0];
         uvec4 t = q & 0x7F7F7F7Fu;
         uvec4 m = ((t + 0x01010101u) & 0x80808080u) >> 7;
         q &= ~(m * 0xFFu);
@@ -143,7 +143,7 @@ void main() {
             MC acc[2][FX_PS];
             [[unroll]] for (int j = 0; j < 2; ++j) {
                 const int nt = sp * (NOUT / 16) + 2 * pl + j;
-                GLD(acc[j][0], RF32(p.wb), p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
+                GLD(acc[j][0], RF32_RO(p.wb), p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
                 [[unroll]] for (int s = 1; s < FX_PS; ++s) acc[j][s] = acc[j][0];
                 [[unroll]] for (int kb = 0; kb < K / 16; ++kb) {
                     MA a;
@@ -181,7 +181,7 @@ void main() {
         int i = int(e / (K / 16)), k16 = 16 * int(e % (K / 16));
         int x = min(x0 + i, nx - 1);
         // no NaN pass: the fast blocks (rrl_block.comp xf, store_xf) clamp to +-448 before the conversion and never store a NaN code
-        uvec4 q = RU32x4(p.in_ + uint64_t(uint(k16 >> 5) * uint(p.iw * p.ih * 32) + uint(y * p.iw + x) * 32u + uint(k16 & 31))).v[0];
+        uvec4 q = RU32x4_RO(p.in_ + uint64_t(uint(k16 >> 5) * uint(p.iw * p.ih * 32) + uint(y * p.iw + x) * 32u + uint(k16 & 31))).v[0];
         const uint o = (A0 + uint(i * K + k16)) >> 2;
         sa[o] = q.x; sa[o + 1u] = q.y; sa[o + 2u] = q.z; sa[o + 3u] = q.w;
     }
@@ -192,14 +192,18 @@ void main() {
     const int ow_ = p.o_w / 2;
     const int hh = int(lane >> 4u);
     for (int sp = 0; sp < 4; ++sp) {
+#if defined(OSR_ACO) && NOUT == 64
+        [[dont_unroll]] for (int pl = 0; pl < NOUT / 32; ++pl) {
+#else
         [[unroll]] for (int pl = 0; pl < NOUT / 32; ++pl) {
+#endif
             MC acc[2][FX_PS];
             [[unroll]] for (int j = 0; j < 2; ++j) {
                 const int nt = sp * (NOUT / 16) + 2 * pl + j;
-                GLD(acc[j][0], RF32(p.wb), p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
+                GLD(acc[j][0], RF32_RO(p.wb), p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
                 [[unroll]] for (int s = 1; s < FX_PS; ++s) acc[j][s] = acc[j][0];
                 [[unroll]] for (int kb = 0; kb < K / 16; kb += 2) {
-                    const uvec4 q = RU32x4(p.wb8 + uint64_t(uint(ow_) + uint((nt * (K >> 5) + (kb >> 1)) * 512) + 16u * lane)).v[0];
+                    const uvec4 q = RU32x4_RO(p.wb8 + uint64_t(uint(ow_) + uint((nt * (K >> 5) + (kb >> 1)) * 512) + 16u * lane)).v[0];
                     MAA a0, a1;
                     [[unroll]] for (int i = 0; i < 8; ++i) {
 #ifdef OSR_ACO
@@ -275,7 +279,7 @@ void main() {
 #else
         int plane = chunk, px = x, py = y;
 #endif
-        uvec4 q = RU32x4(p.in_ + uint64_t(uint(plane) * uint(p.iw * p.ih * 32) + uint(py * p.iw + px) * 32u + uint(pos))).v[0];
+        uvec4 q = RU32x4_RO(p.in_ + uint64_t(uint(plane) * uint(p.iw * p.ih * 32) + uint(py * p.iw + px) * 32u + uint(pos))).v[0];
         uvec4 t = q & 0x7F7F7F7Fu;
         uvec4 m = ((t + 0x01010101u) & 0x80808080u) >> 7;
         q &= ~(m * 0xFFu);

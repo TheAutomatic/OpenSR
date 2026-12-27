@@ -219,11 +219,21 @@ vec4 w8f(uint w) {   // NaN codes -> 0
 #else
 #define UA(a, b) a
 // E4M3 of four f32 as two pairs (on LLPC true16 a four-wide conversion costs two v_mov_b16 and a v_bfi more)
+#ifdef OSR_ACO
+fe4m3vec2 osr_qe4_pair(vec2 x) {
+    fe4m3vec2 r;
+    saturatedConvertEXT(r, mix(x, vec2(uintBitsToFloat(0x7FC00000u)), equal(abs(x), vec2(uintBitsToFloat(0x7F800000u)))));
+    return r;
+}
+fe4m3vec4 q4(vec4 v) { return fe4m3vec4(osr_qe4_pair(v.xy), osr_qe4_pair(v.zw)); }
+#define qa4 q4
+#else
 fe4m3vec4 q4(vec4 v) { v = clamp(v, vec4(-448.0), vec4(448.0)); return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw)); }
 #ifdef NOCL
 fe4m3vec4 qa4(vec4 v) { return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw)); }
 #else
 #define qa4 q4
+#endif
 #endif
 #ifdef OSR_ACO
 #define E8(w, k) uintBitsToFloate4m3EXT(unpack8(w)[k])
@@ -398,7 +408,11 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
         [[unroll]] for (int n = 0; n < NW; ++n) xf[2 * n + j] = xf[2 * n + j] + bt;
     }
 #endif
+#ifdef OSR_ACO
+    [[dont_unroll]] for (int hh = 0; hh < H; ++hh) {
+#else
     [[unroll]] for (int hh = 0; hh < H; ++hh) {
+#endif
         MBB obs[NW * 2];
         MAA qa[2 * NW]; MBB qb[2 * NW];
 #ifdef RRL_H8   // the position bias of this head first, waited for only at the scores
@@ -596,11 +610,16 @@ void stage_nw(int wx, int wy, out MC xf[2 * NW]) {
             MH hv;
 #endif
             [[unroll]] for (int i = 0; i < 8; i += 4) {
-                const vec4 v = clamp(vec4(r[i], r[i + 1], r[i + 2], r[i + 3]), vec4(0.0), vec4(448.0));
 #ifdef RRL_H8
+                const vec4 v = clamp(vec4(r[i], r[i + 1], r[i + 2], r[i + 3]), vec4(0.0), vec4(448.0));
                 const f16vec4 q = qh4r(v);
                 hv[i] = q.x; hv[i + 1] = q.y; hv[i + 2] = q.z; hv[i + 3] = q.w;
+#elif defined(OSR_ACO)
+                const vec4 v = max(vec4(r[i], r[i + 1], r[i + 2], r[i + 3]), vec4(0.0));
+                const fe4m3vec4 q = q4(v);
+                PUT4(hb8[n][nt], i, q)
 #else
+                const vec4 v = clamp(vec4(r[i], r[i + 1], r[i + 2], r[i + 3]), vec4(0.0), vec4(448.0));
                 const fe4m3vec4 q = fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw));
                 PUT4(hb8[n][nt], i, q)
 #endif
@@ -849,6 +868,18 @@ void head_out(int wx, int wy, MC xf[2]) {
 #endif
     if (hi) {
         const float A = F.k_scale * q.x, B = F.k_scale * q.y;
+#ifdef OSR_ACO
+        precise float bt = B * th.z;
+#ifdef HEAD12   // the 12-byte record of rrl_head_m.glsl, whole in lane t + 16 (Ajab from lane t)
+        RHU3(F.aniso + uint64_t(12u * pix)).v[0] = uvec3(packFloat2x16(f16vec2(A * A, B * B)), packFloat2x16(f16vec2(A * bt, 0.0)) | (w3 << 16), (w3 >> 16) | (aj << 8));
+    } else {
+#else
+        RF16x4(F.aniso + uint64_t(8u * pix)).v[0] = f16vec4(vec4(A * A, B * B, A * bt, 0.0));
+        RU32(F.mvec + uint64_t(4u * pix)).v[0] = w3;
+    } else {
+        RU32(F.ajab + uint64_t(4u * pix)).v[0] = w3;
+#endif
+#else
 #ifdef HEAD12   // the 12-byte record of rrl_head_m.glsl, whole in lane t + 16 (Ajab from lane t)
         RHU3(F.aniso + uint64_t(12u * pix)).v[0] = uvec3(packFloat2x16(f16vec2(A * A, B * B)), packFloat2x16(f16vec2(A * B * th.z, 0.0)) | (w3 << 16), (w3 >> 16) | (aj << 8));
     } else {
@@ -857,6 +888,7 @@ void head_out(int wx, int wy, MC xf[2]) {
         RU32(F.mvec + uint64_t(4u * pix)).v[0] = w3;
     } else {
         RU32(F.ajab + uint64_t(4u * pix)).v[0] = w3;
+#endif
 #endif
         RU32(F.hid_cur + uint64_t(4u * pix)).v[0] = cd8(th, 127.0, 12582912.0);
     }
@@ -902,7 +934,11 @@ void main() {
 #endif
     attn_xf(xw, bw);
     // 3. MLP: x^T += W2 gelu(W1 An^T + b1), slices of 32 neurons, each weight tile pair loaded once for the NW windows
+#if defined(OSR_ACO) && MODE == 1
+    [[dont_unroll]] for (int j0 = 0; j0 < HID; j0 += 32) {
+#else
     for (int j0 = 0; j0 < HID; j0 += 32) {
+#endif
         MBB hw[2 * NW];
 #ifdef RRL_H8
         MC rbs[2];

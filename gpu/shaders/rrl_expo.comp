@@ -12,10 +12,18 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #include "rrl_common.glsl"
+#ifdef OSR_ACO
+#undef OSR_RO
+#define OSR_RO
+#endif
 #include "rrl_frame.glsl"
 layout(local_size_x = 256) in;
 
+#ifdef OSR_ACO
+shared float sw[16];
+#else
 shared float sw[8];
+#endif
 
 float rcp_rn(float x) {          // 1 / x rounded to nearest (Newton step on the hardware reciprocal)
     precise float r = 1.0 / x;
@@ -24,6 +32,7 @@ float rcp_rn(float x) {          // 1 / x rounded to nearest (Newton step on the
     return q;
 }
 
+#ifndef OSR_ACO
 // reduce_sum block: warp tree (shfl.down 16..1), then the 8 warp sums in lanes 0..7 of warp 0 (the CUDA kernel's
 // second tree reads lanes outside its member mask for offsets 16 and 8: taken as 0)
 float block_sum(float v) {
@@ -46,7 +55,111 @@ float block_sum(float v) {
     barrier();
     return r;     // valid in thread 0
 }
+#endif
 
+#ifdef OSR_ACO
+void main() {
+    const int gw = 960, gh = 540;   // fixed (the RTX frames of Balanced / Performance match only with it; 3w/4 x 3h/4 coincides in Quality)
+    const uint n = uint(gw * gh);
+    const uint t = gl_LocalInvocationIndex;
+    if (gl_NumWorkGroups.y == 1u) {
+        RrlFrame F = RRL_F;
+        const int w = F.render.x, h = F.render.y;
+        const uint64_t lum_addr = F.lum;
+        const float scale = rcp_rn(float(n));
+        const float rx = rcp_rn(float(gw - 1)), ry = rcp_rn(float(gh - 1));
+        precise float acc = 0.0;
+        const uint k0 = gl_WorkGroupID.x * 256u + t;
+        const float wm1 = float(w - 1), hm1 = float(h - 1);
+#ifdef VIN
+        const ivec2 corg = F.corg;
+#else
+        RF16x4_RO C = RF16x4_RO(F.color);
+#endif
+        const int x0 = int(k0 % uint(gw)), y0 = int(k0 / uint(gw));
+        precise float sx0 = fma(float(x0) * rx, wm1, 0.0) + 0.5;
+        precise float sy0 = fma(float(y0) * ry, hm1, 0.0) + 0.5;
+#ifdef VIN
+        vec4 c0 = vec4(f16vec4(texelFetch(rrl_views[0], ivec2(int(sx0), int(sy0)) + corg, 0)));
+#else
+        vec4 c0 = vec4(C.v[int(sy0) * w + int(sx0)]);
+#endif
+        precise float l0 = fma(c0.z, 0.25, fma(c0.x, 0.25, c0.y * 0.5));
+        l0 = min(max(l0, 0.0), 10000.0);
+        precise float v0 = scale * l0;
+        acc += v0;
+        const uint k1 = k0 + 259328u;   // G * 256 = 1013 * 256 = 270 * 960 + 128
+        if (k1 < n) {
+            int x1 = x0 + 128;
+            int y1 = y0 + 270;
+            if (x1 >= gw) { x1 -= gw; y1 += 1; }
+            precise float sx1 = fma(float(x1) * rx, wm1, 0.0) + 0.5;
+            precise float sy1 = fma(float(y1) * ry, hm1, 0.0) + 0.5;
+#ifdef VIN
+            vec4 c1 = vec4(f16vec4(texelFetch(rrl_views[0], ivec2(int(sx1), int(sy1)) + corg, 0)));
+#else
+            vec4 c1 = vec4(C.v[int(sy1) * w + int(sx1)]);
+#endif
+            precise float l1 = fma(c1.z, 0.25, fma(c1.x, 0.25, c1.y * 0.5));
+            l1 = min(max(l1, 0.0), 10000.0);
+            precise float v1 = scale * l1;
+            acc += v1;
+        }
+        uint lane = gl_SubgroupInvocationID, wid = gl_SubgroupID;
+        for (uint off = 16u; off >= 1u; off >>= 1) {
+            precise float o = subgroupShuffleDown(acc, off);
+            if (lane + off < 32u) acc += o;
+        }
+        if (lane == 0u) sw[wid] = acc;
+        barrier();
+        if (wid == 0u) {
+            float s = lane < 8u ? sw[lane] : 0.0;
+            for (uint off = 16u; off >= 1u; off >>= 1) {
+                precise float o = subgroupShuffleDown(s, off);
+                if (lane + off < 8u) s += o;
+            }
+            if (lane == 0u) RF32(lum_addr).v[gl_WorkGroupID.x] = s;
+        }
+        return;
+    }
+    RrlFrame F = RRL_F;
+    RF32 L = RF32(F.lum);
+    // Dispatch 2: fixed G = 1013, all 4 loads prefetched upfront into a single 1-barrier reduction
+    float l0 = L.v[t], l1 = L.v[t + 512u], l2 = L.v[256u + t];
+    const bool has3 = 768u + t < 1013u;
+    float l3 = has3 ? L.v[768u + t] : 0.0;
+    precise float a0 = (0.0 + l0) + l1;
+    precise float a1 = 0.0 + l2;
+    if (has3) a1 += l3;
+    uint lane = gl_SubgroupInvocationID, wid = gl_SubgroupID;
+    for (uint off = 16u; off >= 1u; off >>= 1) {
+        precise float o0 = subgroupShuffleDown(a0, off);
+        precise float o1 = subgroupShuffleDown(a1, off);
+        if (lane + off < 32u) { a0 += o0; a1 += o1; }
+    }
+    if (lane == 0u) { sw[wid] = a0; sw[8u + wid] = a1; }
+    barrier();
+    if (wid == 0u) {
+        float s0 = lane < 8u ? sw[lane] : 0.0;
+        float s1 = lane < 8u ? sw[8u + lane] : 0.0;
+        for (uint off = 16u; off >= 1u; off >>= 1) {
+            precise float o0 = subgroupShuffleDown(s0, off);
+            precise float o1 = subgroupShuffleDown(s1, off);
+            if (lane + off < 8u) { s0 += o0; s1 += o1; }
+        }
+        if (lane == 0u) {
+            float s = s0 + s1;
+            const float AH = 0.23547087609767914;   // exact in f32 (0x3FCE23E8E0000000)
+            float d = max(s, 0.005);
+            float r = rcp_rn(d);
+            precise float q0 = AH * r;
+            precise float res = fma(-q0, d, AH);
+            precise float q = fma(res, r, q0);
+            RF32(F.expo_cur).v[0] = float(h_rz(q));
+        }
+    }
+}
+#else
 void main() {
     RrlFrame F = RRL_F;
     const int w = F.render.x, h = F.render.y;
@@ -106,3 +219,4 @@ void main() {
         RF32(F.expo_cur).v[0] = float(h_rz(q));
     }
 }
+#endif

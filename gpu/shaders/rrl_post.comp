@@ -35,7 +35,13 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 // render tile of the group: 16 x 28 pixels from (r1 - 2, r2 - 2), clamped to the render image
 #define TW 16
+#if defined(OSR_ACO) && TAPS == 3
+#define TH 26
+#elif defined(OSR_ACO) && TAPS == 4
+#define TH 26
+#else
 #define TH 28
+#endif
 shared f16vec4 s_col_mx[TW * TH];      // log colour rgb (x exposure), mvec.x
 shared f16vec4 s_my_aj[TW * TH];       // mvec.y, mvec.z, ajab.x, ajab.y
 shared f16vec4 s_az_an[TW * TH];       // ajab.z, aniso a', b', c'
@@ -138,20 +144,20 @@ vec3 dec3s(vec3 v, float sc) {
 #endif
 #if RRL_POST_HOIST
 // divisions the host does (IEEE, as div_rn / rcp_rn give), after the frame block at offset 360: render / internal size and 1 / render size
-layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlPostX { vec2 pscale; vec2 pinv; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) OSR_RO buffer RrlPostX { vec2 pscale; vec2 pinv; };
 #define RPX RrlPostX(rrl_push.frame + 360ul)
 #endif
 RrlFrame F;
 ivec2 R, I;
 #ifdef HEAD12
-layout(buffer_reference, scalar, buffer_reference_align = 4) buffer RHU3 { uvec3 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) OSR_RO buffer RHU3 { uvec3 v[]; };
 #endif
 
 // buffer access as a uniform 64-bit base + a zero-extended 32-bit byte offset: the compiler emits the global_load /
 // store saddr form instead of 64-bit address arithmetic per access (indices here are < 2^29)
-f16vec4 ld_h4(uint64_t b, int i) { return RF16x4(b + uint64_t(uint(i) << 3u)).v[0]; }
-f16vec2 ld_h2(uint64_t b, int i) { return RF16x2(b + uint64_t(uint(i) << 2u)).v[0]; }
-uint ld_u(uint64_t b, int i) { return RU32(b + uint64_t(uint(i) << 2u)).v[0]; }
+f16vec4 ld_h4(uint64_t b, int i) { return RF16x4_RO(b + uint64_t(uint(i) << 3u)).v[0]; }
+f16vec2 ld_h2(uint64_t b, int i) { return RF16x2_RO(b + uint64_t(uint(i) << 2u)).v[0]; }
+uint ld_u(uint64_t b, int i) { return RU32_RO(b + uint64_t(uint(i) << 2u)).v[0]; }
 void st_h4(uint64_t b, int i, f16vec4 v) { RF16x4(b + uint64_t(uint(i) << 3u)).v[0] = v; }
 void st_u(uint64_t b, int i, uint v) { RU32(b + uint64_t(uint(i) << 2u)).v[0] = v; }
 // RrlFrame fields read once at the start (a field read after a store through a buffer reference is reloaded per
@@ -160,6 +166,9 @@ void st_u(uint64_t b, int i, uint v) { RU32(b + uint64_t(uint(i) << 2u)).v[0] = 
 int rowi(int y, int w, int x) { return int(uint(y & 0xFFFF) * uint(w & 0xFFFF)) + x; }
 uint64_t g_ihp, g_mvn, g_color;
 int g_reset;
+#ifdef OSR_ACO
+float nm(float x) { return uintBitsToFloat(floatBitsToUint(x) | uint(g_reset == -999)); }
+#endif
 #ifdef FAST
 float g_e, g_sc;   // exposure, 0.01 exposure / last exposure
 #endif
@@ -346,6 +355,9 @@ vec3 catmull(float px, float py, float rw, float rh) {
 }
 
 #if defined(TEX_HIST) && TEX_HIST != 0
+#ifdef OSR_ACO
+vec2 mul_p2(vec2 a, vec2 b) { precise vec2 r = a * b; return r; }
+#endif
 // 5-tap hardware bilinear Catmull-Rom on InternalHistory Texture2D (rrl_views[3], RGBA16F): replaces 12 software
 // linear buffer loads with 5 hardware image_sample_lz taps through the immutable linear-clamp sampler.
 vec3 catmull_hw(float px, float py) {
@@ -354,6 +366,18 @@ vec3 catmull_hw(float px, float py) {
     const vec2 b = fl + 0.5;
     const vec2 t = p - b;
     const vec2 t2 = t * t, t3 = t2 * t;
+#ifdef OSR_ACO
+    const vec2 d32 = fma(t2, t, -t2);
+    const vec2 w0m1 = fma(vec2(1.5), t3, -mul_p2(vec2(2.5), t2));
+    const vec2 wl = fma(vec2(-0.5), t3 + t, t2);
+    const vec2 w0 = 1.0 + w0m1;
+    const vec2 wr = 0.5 * d32;
+    const vec2 neg_w1 = wl + fma(vec2(0.5), d32, w0m1);
+    const vec2 wm = w0 - neg_w1;
+    const vec2 uv_l = (b - 1.0) * g_inv_i;
+    const vec2 uv_m = (b - mul_p2(neg_w1, 1.0 / wm)) * g_inv_i;
+    const vec2 uv_r = (b + 2.0) * g_inv_i;
+#else
     const vec2 wl = t2 - 0.5 * (t3 + t);
     const vec2 w0 = 1.5 * t3 - 2.5 * t2 + 1.0;
     const vec2 wr = 0.5 * (t3 - t2);
@@ -362,6 +386,7 @@ vec3 catmull_hw(float px, float py) {
     const vec2 uv_l = (b - 1.0) * g_inv_i;
     const vec2 uv_m = (b + w1 / wm) * g_inv_i;
     const vec2 uv_r = (b + 2.0) * g_inv_i;
+#endif
     const vec3 T0 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_l.x, uv_m.y), 0.0).xyz;
     const vec3 T1 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_m.x, uv_l.y), 0.0).xyz;
     const vec3 T2 = textureLod(sampler2D(rrl_views[3], rrl_lin_clamp), vec2(uv_m.x, uv_m.y), 0.0).xyz;
@@ -500,7 +525,7 @@ void main() {
 #ifdef RRL_LDR
     const float e = 1.0, ep = 1.0;
 #else
-    float e = RF32(F.expo_cur).v[0], ep = RF32(F.expo_prev).v[0];
+    float e = RF32_RO(F.expo_cur).v[0], ep = RF32_RO(F.expo_prev).v[0];
     e = e == 0.0 ? 1.0 : e;
     ep = ep == 0.0 ? 1.0 : ep;
 #endif
@@ -548,7 +573,11 @@ void main() {
         f16vec3 aj = f16vec3(vec3(float(aw & 255u), float((aw >> 8) & 255u), float((aw >> 16) & 255u)) / 255.0);
 #endif
         float pa = mu(an.x, AN_XY), pb = mu(an.y, AN_XY), pc = mu(an.z, AN_Z);
+#ifdef OSR_ACO
+        s_col_mx[ti] = f16vec4(float16_t(nm(lc.x)), float16_t(nm(lc.y)), float16_t(nm(lc.z)), mv.x);
+#else
         s_col_mx[ti] = f16vec4(f16vec3(lc), mv.x);
+#endif
         s_my_aj[ti] = f16vec4(mv.y, mv.z, aj.x, aj.y);
         s_az_an[ti] = f16vec4(aj.z, float16_t(pa), float16_t(pb), float16_t(pc));
     }
@@ -560,16 +589,27 @@ void main() {
     int cnt = 0;
     if (valid) {
         // 2. splat
+#ifdef OSR_ACO
+        float fx = fma(float(x) + 0.5, sxl, jx);
+        const float fe = fma(syl, float(ye) + 0.5, jy), fo = fma(syl, float(yo) + 0.5, jy);
+        const int r6 = int(floor(fx - 0.5)), r8 = int(floor(fe - 0.5)), r9 = int(floor(fo - 0.5));
+        float dxf = sb(float(r6) + 0.5, fx), def_ = sb(float(r8) + 0.5, fe), dof_ = sb(float(r9) + 0.5, fo);
+        float16_t dx0 = float16_t(nm(dxf)), dye = float16_t(nm(def_)), dyo = float16_t(nm(dof_));
+#else
         const float fx = fma(float(x) + 0.5, sxl, jx), fe = fma(syl, float(ye) + 0.5, jy), fo = fma(syl, float(yo) + 0.5, jy);
         const int r6 = int(floor(fx - 0.5)), r8 = int(floor(fe - 0.5)), r9 = int(floor(fo - 0.5));
         float dxf = sb(float(r6) + 0.5, fx), def_ = sb(float(r8) + 0.5, fe), dof_ = sb(float(r9) + 0.5, fo);
         float16_t dx0 = float16_t(dxf), dye = float16_t(def_), dyo = float16_t(dof_);
+#endif
         if (r8 != r9) dyo = ha(dyo, float16_t(-1.0));
         // both rows at once in f16x2 (x = even row, y = odd row, as the PTX): the same per-lane f16 operations, packed
         f16vec2 acc2[9];
         [[unroll]] for (int c = 0; c < 9; ++c) acc2[c] = f16vec2(0.0);
         float wsum[2] = float[2](0.0, 0.0);
         const f16vec2 dy01 = f16vec2(dye, dyo);
+#ifdef OSR_ACO
+        const int ti_row0 = (r8 - 1 - (r2 - 2)) * TW + (r6 - (r1 - 2));
+#endif
 #if RRL_SPLAT_LOOP
         // a real loop over the columns: the compiler otherwise hoists every tap's LDS reads (L: 16 x 3 x 8 bytes in
         // VGPRs, 137 of them, 10 waves)
@@ -580,6 +620,83 @@ void main() {
         for (int k = -1; k <= K1; ++k) {
             const float16_t dxk = dx0 + float16_t(k);
             const float16_t dx2 = dxk * dxk;
+#if defined(OSR_ACO) && TAPS == 3
+            const int ti0 = ti_row0 + k;
+            f16vec4 A0 = s_col_mx[ti0], B0 = s_my_aj[ti0], C0 = s_az_an[ti0];
+            f16vec4 A1 = s_col_mx[ti0 + TW], B1 = s_my_aj[ti0 + TW], C1 = s_az_an[ti0 + TW];
+            {
+                const float16_t ea = dx2 * C0.y;
+                const f16vec2 dy = dy01 + float16_t(-1);
+                f16vec2 ee = fma(dxk * dy, f16vec2(C0.w), fma(dy * dy, f16vec2(C0.z), f16vec2(ea)));
+                const f16vec2 w16 = exp2(ee);
+                acc2[0]=fma(w16,f16vec2(A0.x),acc2[0]); acc2[1]=fma(w16,f16vec2(A0.y),acc2[1]); acc2[2]=fma(w16,f16vec2(A0.z),acc2[2]); acc2[3]=fma(w16,f16vec2(A0.w),acc2[3]);
+                acc2[4]=fma(w16,f16vec2(B0.x),acc2[4]); acc2[5]=fma(w16,f16vec2(B0.y),acc2[5]); acc2[6]=fma(w16,f16vec2(B0.z),acc2[6]); acc2[7]=fma(w16,f16vec2(B0.w),acc2[7]); acc2[8]=fma(w16,f16vec2(C0.x),acc2[8]);
+                wsum[0] += float(w16.x); wsum[1] += float(w16.y);
+            }
+            {
+                const float16_t ea = dx2 * C1.y;
+                const f16vec2 dy = dy01;
+                f16vec2 ee = fma(dxk * dy, f16vec2(C1.w), fma(dy * dy, f16vec2(C1.z), f16vec2(ea)));
+                const f16vec2 w16 = exp2(ee);
+                acc2[0]=fma(w16,f16vec2(A1.x),acc2[0]); acc2[1]=fma(w16,f16vec2(A1.y),acc2[1]); acc2[2]=fma(w16,f16vec2(A1.z),acc2[2]); acc2[3]=fma(w16,f16vec2(A1.w),acc2[3]);
+                acc2[4]=fma(w16,f16vec2(B1.x),acc2[4]); acc2[5]=fma(w16,f16vec2(B1.y),acc2[5]); acc2[6]=fma(w16,f16vec2(B1.z),acc2[6]); acc2[7]=fma(w16,f16vec2(B1.w),acc2[7]); acc2[8]=fma(w16,f16vec2(C1.x),acc2[8]);
+                wsum[0] += float(w16.x); wsum[1] += float(w16.y);
+            }
+            if (I.x > 0) {
+                f16vec4 A2 = s_col_mx[ti0 + 2 * TW], B2 = s_my_aj[ti0 + 2 * TW], C2 = s_az_an[ti0 + 2 * TW];
+                const float16_t ea = dx2 * C2.y;
+                const f16vec2 dy = dy01 + float16_t(1);
+                f16vec2 ee = fma(dxk * dy, f16vec2(C2.w), fma(dy * dy, f16vec2(C2.z), f16vec2(ea)));
+                const f16vec2 w16 = exp2(ee);
+                acc2[0]=fma(w16,f16vec2(A2.x),acc2[0]); acc2[1]=fma(w16,f16vec2(A2.y),acc2[1]); acc2[2]=fma(w16,f16vec2(A2.z),acc2[2]); acc2[3]=fma(w16,f16vec2(A2.w),acc2[3]);
+                acc2[4]=fma(w16,f16vec2(B2.x),acc2[4]); acc2[5]=fma(w16,f16vec2(B2.y),acc2[5]); acc2[6]=fma(w16,f16vec2(B2.z),acc2[6]); acc2[7]=fma(w16,f16vec2(B2.w),acc2[7]); acc2[8]=fma(w16,f16vec2(C2.x),acc2[8]);
+                wsum[0] += float(w16.x); wsum[1] += float(w16.y);
+            }
+#elif defined(OSR_ACO) && TAPS == 4
+            const int ti0 = ti_row0 + k;
+            f16vec4 A0 = s_col_mx[ti0], B0 = s_my_aj[ti0], C0 = s_az_an[ti0];
+            f16vec4 A1 = s_col_mx[ti0 + TW], B1 = s_my_aj[ti0 + TW], C1 = s_az_an[ti0 + TW];
+            {
+                const float16_t ea = dx2 * C0.y;
+                const f16vec2 dy = dy01 + float16_t(-1);
+                f16vec2 ee = fma(dxk * dy, f16vec2(C0.w), fma(dy * dy, f16vec2(C0.z), f16vec2(ea)));
+                const f16vec2 w16 = exp2(ee);
+                acc2[0]=fma(w16,f16vec2(A0.x),acc2[0]); acc2[1]=fma(w16,f16vec2(A0.y),acc2[1]); acc2[2]=fma(w16,f16vec2(A0.z),acc2[2]); acc2[3]=fma(w16,f16vec2(A0.w),acc2[3]);
+                acc2[4]=fma(w16,f16vec2(B0.x),acc2[4]); acc2[5]=fma(w16,f16vec2(B0.y),acc2[5]); acc2[6]=fma(w16,f16vec2(B0.z),acc2[6]); acc2[7]=fma(w16,f16vec2(B0.w),acc2[7]); acc2[8]=fma(w16,f16vec2(C0.x),acc2[8]);
+                wsum[0] += float(w16.x); wsum[1] += float(w16.y);
+            }
+            {
+                const float16_t ea = dx2 * C1.y;
+                const f16vec2 dy = dy01;
+                f16vec2 ee = fma(dxk * dy, f16vec2(C1.w), fma(dy * dy, f16vec2(C1.z), f16vec2(ea)));
+                const f16vec2 w16 = exp2(ee);
+                acc2[0]=fma(w16,f16vec2(A1.x),acc2[0]); acc2[1]=fma(w16,f16vec2(A1.y),acc2[1]); acc2[2]=fma(w16,f16vec2(A1.z),acc2[2]); acc2[3]=fma(w16,f16vec2(A1.w),acc2[3]);
+                acc2[4]=fma(w16,f16vec2(B1.x),acc2[4]); acc2[5]=fma(w16,f16vec2(B1.y),acc2[5]); acc2[6]=fma(w16,f16vec2(B1.z),acc2[6]); acc2[7]=fma(w16,f16vec2(B1.w),acc2[7]); acc2[8]=fma(w16,f16vec2(C1.x),acc2[8]);
+                wsum[0] += float(w16.x); wsum[1] += float(w16.y);
+            }
+            if (I.x > 0) {
+                f16vec4 A2 = s_col_mx[ti0 + 2 * TW], B2 = s_my_aj[ti0 + 2 * TW], C2 = s_az_an[ti0 + 2 * TW];
+                f16vec4 A3 = s_col_mx[ti0 + 3 * TW], B3 = s_my_aj[ti0 + 3 * TW], C3 = s_az_an[ti0 + 3 * TW];
+                {
+                    const float16_t ea = dx2 * C2.y;
+                    const f16vec2 dy = dy01 + float16_t(1);
+                    f16vec2 ee = fma(dxk * dy, f16vec2(C2.w), fma(dy * dy, f16vec2(C2.z), f16vec2(ea)));
+                    const f16vec2 w16 = exp2(ee);
+                    acc2[0]=fma(w16,f16vec2(A2.x),acc2[0]); acc2[1]=fma(w16,f16vec2(A2.y),acc2[1]); acc2[2]=fma(w16,f16vec2(A2.z),acc2[2]); acc2[3]=fma(w16,f16vec2(A2.w),acc2[3]);
+                    acc2[4]=fma(w16,f16vec2(B2.x),acc2[4]); acc2[5]=fma(w16,f16vec2(B2.y),acc2[5]); acc2[6]=fma(w16,f16vec2(B2.z),acc2[6]); acc2[7]=fma(w16,f16vec2(B2.w),acc2[7]); acc2[8]=fma(w16,f16vec2(C2.x),acc2[8]);
+                    wsum[0] += float(w16.x); wsum[1] += float(w16.y);
+                }
+                {
+                    const float16_t ea = dx2 * C3.y;
+                    const f16vec2 dy = dy01 + float16_t(2);
+                    f16vec2 ee = fma(dxk * dy, f16vec2(C3.w), fma(dy * dy, f16vec2(C3.z), f16vec2(ea)));
+                    const f16vec2 w16 = exp2(ee);
+                    acc2[0]=fma(w16,f16vec2(A3.x),acc2[0]); acc2[1]=fma(w16,f16vec2(A3.y),acc2[1]); acc2[2]=fma(w16,f16vec2(A3.z),acc2[2]); acc2[3]=fma(w16,f16vec2(A3.w),acc2[3]);
+                    acc2[4]=fma(w16,f16vec2(B3.x),acc2[4]); acc2[5]=fma(w16,f16vec2(B3.y),acc2[5]); acc2[6]=fma(w16,f16vec2(B3.z),acc2[6]); acc2[7]=fma(w16,f16vec2(B3.w),acc2[7]); acc2[8]=fma(w16,f16vec2(C3.x),acc2[8]);
+                    wsum[0] += float(w16.x); wsum[1] += float(w16.y);
+                }
+            }
+#else
             [[unroll]] for (int j = -1; j <= K1; ++j) {
                 int ti = (r8 + j - (r2 - 2)) * TW + (r6 + k - (r1 - 2));
                 f16vec4 A = s_col_mx[ti], B = s_my_aj[ti], C = s_az_an[ti];
@@ -595,9 +712,12 @@ void main() {
                 wsum[0] += float(w16.x);
                 wsum[1] += float(w16.y);
             }
+#endif
         }
+#ifndef OSR_ACO
         float16_t acc[2][9];
         [[unroll]] for (int c = 0; c < 9; ++c) acc[0][c] = acc2[c].x, acc[1][c] = acc2[c].y;
+#endif
 
         // 3. per row: candidates, history, blend, stores
 #if !RRL_CR_DIRECT && !(defined(TEX_HIST) && TEX_HIST != 0)
@@ -610,6 +730,17 @@ void main() {
 #else
         const float iw = rcp_rn(float(R.x)), ih = rcp_rn(float(R.y));
 #endif
+#ifdef OSR_ACO
+        [[dont_unroll]] for (int h = 0; h < 2; ++h) {
+            if (h == 1 && !odd) break;
+            const int y = h == 0 ? ye : yo;
+            const float fy = fma(syl, float(y) + 0.5, jy);
+            const float r = 1.0 / wsum[h];
+            vec3 nmv = mu(vec3(float((h == 0 ? acc2[3].x : acc2[3].y)), float((h == 0 ? acc2[4].x : acc2[4].y)), float((h == 0 ? acc2[5].x : acc2[5].y))), vec3(r));
+            // MV candidates: dilated (point, zero outside), non-dilated (filtered, clamp), eroded (point, clamp)
+            fx = fma(float(x) + 0.5, sxl, jx);
+            ivec2 pt = ivec2(int(floor(fx)), int(floor(fy)));
+#else
         [[unroll]] for (int h = 0; h < 2; ++h) {
             if (h == 1 && !odd) break;
             const int y = h == 0 ? ye : yo;
@@ -625,6 +756,7 @@ void main() {
 #endif
             // MV candidates: dilated (point, zero outside), non-dilated (filtered, clamp), eroded (point, clamp)
             ivec2 pt = ivec2(int(floor(fx)), int(floor(fy)));
+#endif
             vec2 mdil, mero;
             vec4 mn4;
             if (mv_hi != 0) {
@@ -637,7 +769,7 @@ void main() {
 #ifdef VIN
                 vec2 vh = texelFetch(rrl_views[2], qi + g_morg, 0).xy;
 #else
-                vec2 vh = vec2(RF32(a_mv).v[2 * (qi.y * O.x + qi.x)], RF32(a_mv).v[2 * (qi.y * O.x + qi.x) + 1]);
+                vec2 vh = vec2(RF32_RO(a_mv).v[2 * (qi.y * O.x + qi.x)], RF32_RO(a_mv).v[2 * (qi.y * O.x + qi.x) + 1]);
 #endif
                 mdil = vh, mero = vh, mn4 = vec4(vh, 0.0, 0.0);
             } else {
@@ -690,8 +822,20 @@ void main() {
 #else
             vec3 H = mu(vec3(e), hp);
 #endif
+#ifdef OSR_ACO
+            vec3 ncol = mu(vec3(float((h == 0 ? acc2[0].x : acc2[0].y)), float((h == 0 ? acc2[1].x : acc2[1].y)), float((h == 0 ? acc2[2].x : acc2[2].y))), vec3(r));
+            float ajy = mu(r, float((h == 0 ? acc2[7].x : acc2[7].y))), ajz = mu(r, float((h == 0 ? acc2[8].x : acc2[8].y)));
+#ifdef RRL_LDR
+            vec3 net = ncol;
+#else
+            vec3 net = dec3(ncol);
+#endif
+            float g = clamp(mu(mu(mu(float((h == 0 ? acc2[6].x : acc2[6].y)), gate), wsum[h]), r), 0.0, 1.0);
+            float omy = fma(-r, float((h == 0 ? acc2[7].x : acc2[7].y)), 1.0), omz = fma(-r, float((h == 0 ? acc2[8].x : acc2[8].y)), 1.0);   // 1 - ajab (fused)
+#else
             float g = clamp(mu(mu(gate, wsum[h]), ajx), 0.0, 1.0);
             float omy = fma(-r, float(acc[h][7]), 1.0), omz = fma(-r, float(acc[h][8]), 1.0);   // 1 - ajab (fused)
+#endif
             float a1 = fma(g, omy, ajy), a2 = fma(g, omz, ajz);
 #if defined(RRL_LDR) || defined(FAST)
             vec3 d = sb(net, hp);
@@ -724,7 +868,11 @@ void main() {
                 float v = fma(out2[ch], mx, 0.5);
 #else
 #ifdef FAST
+#ifdef OSR_ACO
+                float v = fma(log2(max(fma(out2[ch], 100.0, 1.0), 1e-4)), (K030103 * K036 * INV245) * mx, 0.5);
+#else
                 float v = fma(log2(max(fma(out2[ch], 100.0, 1.0), 1e-4)) * (K030103 * K036 * INV245), mx, 0.5);
+#endif
 #else
                 float v = fma(mu(enc(out2[ch]), INV245), mx, 0.5);
 #endif
@@ -756,6 +904,8 @@ void main() {
     for (int ch = 0; ch < 3; ++ch) {
 #ifdef RRL_LDR
         float v = m[ch];
+#elif defined(OSR_ACO)
+        float v = log2(max(fma(m[ch], 100.0, 1.0), 1e-4)) * uintBitsToFloat(0x3d352da5u);
 #else
         float v = mu(enc(m[ch]), INV245);
 #endif
@@ -773,6 +923,8 @@ void main() {
     for (int ch = 0; ch < 3; ++ch) {
 #ifdef RRL_LDR
         float v = m[ch];
+#elif defined(OSR_ACO)
+        float v = log2(max(fma(m[ch], 100.0, 1.0), 1e-4)) * uintBitsToFloat(0x3d352da5u);
 #else
         float v = mu(enc(m[ch]), INV245);
 #endif

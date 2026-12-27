@@ -15,23 +15,26 @@
 // RRL_LDR (rrlite_enc0_4x4_*_ldr*): the same features without exposure and log encoding: colour clamped (32752,
 // NaN -> 0), history taps = the filtered DownsampledHistory texel as stored (no x 2.45, no decode), fallback the colour.
 #version 460
+#ifdef OSR_ACO
+#extension GL_EXT_control_flow_attributes : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #include "rrl_common.glsl"
 #include "rrl_frame.glsl"
 #include "rrl_filter.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer RU16 { uint16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer RF32x2 { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) OSR_RO buffer RU16 { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) OSR_RO buffer RF32x2 { vec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer RU32x2 { uvec2 v[]; };
 
 // buffer access as a uniform 64-bit base + a zero-extended 32-bit byte offset (global_load / store saddr form, no
 // 64-bit address arithmetic per access; indices here are < 2^29)
-uint ld_u(uint64_t b, int i) { return RU32(b + uint64_t(uint(i) << 2u)).v[0]; }
-float ld_f(uint64_t b, int i) { return RF32(b + uint64_t(uint(i) << 2u)).v[0]; }
+uint ld_u(uint64_t b, int i) { return RU32_RO(b + uint64_t(uint(i) << 2u)).v[0]; }
+float ld_f(uint64_t b, int i) { return RF32_RO(b + uint64_t(uint(i) << 2u)).v[0]; }
 vec2 ld_f2(uint64_t b, int i) { return RF32x2(b + uint64_t(uint(i) << 3u)).v[0]; }
-f16vec2 ld_h2(uint64_t b, int i) { return RF16x2(b + uint64_t(uint(i) << 2u)).v[0]; }
-f16vec4 ld_h4(uint64_t b, int i) { return RF16x4(b + uint64_t(uint(i) << 3u)).v[0]; }
+f16vec2 ld_h2(uint64_t b, int i) { return RF16x2_RO(b + uint64_t(uint(i) << 2u)).v[0]; }
+f16vec4 ld_h4(uint64_t b, int i) { return RF16x4_RO(b + uint64_t(uint(i) << 3u)).v[0]; }
 uint ld_u16(uint64_t b, int i) { return uint(RU16(b + uint64_t(uint(i) << 1u)).v[0]); }
 #ifdef VIN
 ivec2 g_corg, g_dorg, g_morg;
@@ -141,7 +144,7 @@ void main() {
     const uint64_t Fmvd = F.mvd_cur, Fmve = F.mve, Fmvn = F.mvn, Fhidp = F.hidp, Fnoise = F.noise, Ffeat = F.feat;
 
 #ifndef RRL_LDR
-    float e = RF32(F.expo_cur).v[0], ep = RF32(F.expo_prev).v[0];
+    float e = RF32_RO(F.expo_cur).v[0], ep = RF32_RO(F.expo_prev).v[0];
     if (e == 0.0) e = 1.0;
     if (ep == 0.0) ep = 1.0;
 #endif
@@ -163,7 +166,12 @@ void main() {
         t = max(t, 1e-4);
         precise float l = log2(t) * L10;
         precise float r = l * K036;
+#ifdef OSR_ACO
+        // Keep double rounding (v_mul_f32 K036 + v_cvt_f16_f32) matching Windows LLPC instead of v_fma_mix*_f16.
+        feat[k] = uintBitsToFloat(floatBitsToUint(r) | uint(F.reset == -999));
+#else
         feat[k] = r;
+#endif
     }
 #endif
 
@@ -265,6 +273,25 @@ void main() {
     if (e == ep && ep > 0.0) {
         vec3 lcol;
         for (int k = 0; k < 3; ++k) lcol[k] = log_col(e * col[k]);
+#if defined(OSR_ACO) && defined(TEX_HIST) && TEX_HIST != 0
+        bool oob4[4];
+        vec4 hv4[4];
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            vec2 tp = taps[i];
+            oob4[i] = tp.x < 0.0 || tp.x > float(Wi) || tp.y < 0.0 || tp.y > float(Hi) || reset;
+        }
+        oob1 = oob4[0];
+        if (!reset) {
+            [[unroll]] for (int i = 0; i < 4; ++i) {
+                precise vec2 uv = taps[i] * dn;
+                hv4[i] = textureLod(sampler2D(rrl_views[4], rrl_lin_clamp), uv, 0.0);
+            }
+        }
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            vec3 c = oob4[i] ? lcol : clamp(hv4[i].xyz * 2.45, vec3(1e-4), vec3(3.0)) * (L10 * LG2_10);
+            for (int k = 0; k < 3; ++k) feat[3 + 3 * i + k] = c[k];
+        }
+#else
         for (int i = 0; i < 4; ++i) {
             vec2 tp = taps[i];
             bool oob = tp.x < 0.0 || tp.x > float(Wi) || tp.y < 0.0 || tp.y > float(Hi) || reset;
@@ -283,6 +310,7 @@ void main() {
             }
             for (int k = 0; k < 3; ++k) feat[3 + 3 * i + k] = c[k];
         }
+#endif
     } else
 #endif
     for (int i = 0; i < 4; ++i) {

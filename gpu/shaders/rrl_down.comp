@@ -13,6 +13,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef OSR_ACO
+#extension GL_KHR_shader_subgroup_basic : require
+#endif
 #include "rrl_common.glsl"
 #include "rrl_frame.glsl"
 #include "osr_pack.glsl"
@@ -53,7 +56,7 @@ float16_t wgt(int k, int parity) {      // tap k = 0..4 (centre - 2 .. centre + 
 f16vec3 ohr_at(RrlFrame F, int x, int y) {
     ivec2 I = F.internal;
     x = clamp(x, 0, I.x - 1), y = clamp(y, 0, I.y - 1);
-    uint u = RU32(F.ohr).v[y * I.x + x];
+    uint u = RU32_RO(F.ohr).v[y * I.x + x];
     const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
     precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
     return f16vec3(r, g, b);
@@ -105,7 +108,7 @@ float rz16(float x) { return min(uintBitsToFloat(floatBitsToUint(x) & 0xFFFFE000
 #endif
 #if RRL_DOWN_HOIST
 // render / output size, written by the host after the frame block (offset 352; IEEE division, as div_rn gives)
-layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlDownX { vec2 ascale; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) OSR_RO buffer RrlDownX { vec2 ascale; };
 #endif
 float alpha_at(RrlFrame F, int ox, int oy) {
     const ivec2 R = F.render;
@@ -126,17 +129,41 @@ float alpha_at(RrlFrame F, int ox, int oy) {
 #ifdef VIN
     return float(float16_t(texelFetch(rrl_views[0], ap + F.corg, 0).w));
 #else
-    return float(RF16x4(F.color + uint64_t(uint(ap.y * R.x + ap.x) << 3u)).v[0].w);
+    return float(RF16x4_RO(F.color + uint64_t(uint(ap.y * R.x + ap.x) << 3u)).v[0].w);
 #endif
 }
 #endif
 
 #define TS 28
 // 6 bytes/texel (f16vec2 RG + float16_t B, dropping unused .w padding): 7,392 B -> 7,680 B LDS (<= 8 KiB, 8 WG/CU on RDNA4)
+#if defined(OSR_ACO) && RRL_DOWN_UNROLL
+shared uvec2 s_tile[TS * TS];       // 784 * 8 = 6,272 B, explicit 8-byte aligned (prevents 6B scalarization)
+uvec2 pack_rgb16(f16vec3 c) {
+    return uvec2(uint(float16BitsToUint16(c.x)) | (uint(float16BitsToUint16(c.y)) << 16u),
+                 uint(float16BitsToUint16(c.z)));
+}
+f16vec3 unpack_rgb16(uvec2 p) {
+    return f16vec3(uint16BitsToFloat16(uint16_t(p.x & 0xFFFFu)),
+                   uint16BitsToFloat16(uint16_t(p.x >> 16u)),
+                   uint16BitsToFloat16(uint16_t(p.y)));
+}
+#ifndef OSR_GFX11
+uvec2 decode_ohr_aco(uint u) {
+    const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
+#ifdef FAST
+    float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+#else
+    precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+#endif
+    return pack_rgb16(f16vec3(float16_t(r), float16_t(g), float16_t(b)));
+}
+#endif
+#else
 shared f16vec2 s_in_rg[TS * TS];    // decoded texels RG (clamped as ohr_at)
 shared float16_t s_in_b[TS * TS];   // decoded texels B
 shared f16vec2 s_h_rg[TS * 16];     // horizontal filter RG: tile row r, output column lx
 shared float16_t s_h_b[TS * 16];    // horizontal filter B
+#endif
 
 void main() {
     RrlFrame F = RRL_F;
@@ -144,15 +171,58 @@ void main() {
     const int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y), li = int(gl_LocalInvocationIndex);
     const int X0 = 24 * int(gl_WorkGroupID.x) - 2, Y0 = 24 * int(gl_WorkGroupID.y) - 2;
 #ifdef RRL_DOWN_UNROLL
+#ifndef OSR_ACO
     // the alpha load goes out first: its latency hides behind the two filter passes
     const float alpha = alpha_at(F, int(gl_GlobalInvocationID.x), int(gl_GlobalInvocationID.y));
+#endif
     // thread (lx, ly) takes the texels (lx, ly), (lx + 16, ly), (lx, ly + 16), (lx + 16, ly + 16) of the tile: no divide by
     // 28, and the four loads are issued before the first decode
+#ifdef OSR_ACO
+#ifndef OSR_GFX11
+    // Issue all 4 clamped input loads in one clause; factor lx<12 / ly<12 checks (compile-time mask + 1 Wave3 skip)
+    // and reuse a single base LDS address with immediate offsets (0 / 128 / 3584 / 3712).
+    const uint64_t ohr = F.ohr;
+    const uint ix = uint(I.x & 0xFFFF);
+    const int x0 = clamp(X0 + lx, 0, I.x - 1), x1 = clamp(X0 + lx + 16, 0, I.x - 1);
+    const int y0 = clamp(Y0 + ly, 0, I.y - 1), y1 = clamp(Y0 + ly + 16, 0, I.y - 1);
+    const uint u0 = RU32_RO(ohr + uint64_t((uint(y0 & 0xFFFF) * ix + uint(x0)) << 2u)).v[0];
+    const uint u1 = RU32_RO(ohr + uint64_t((uint(y0 & 0xFFFF) * ix + uint(x1)) << 2u)).v[0];
+    const uint u2 = RU32_RO(ohr + uint64_t((uint(y1 & 0xFFFF) * ix + uint(x0)) << 2u)).v[0];
+    const uint u3 = RU32_RO(ohr + uint64_t((uint(y1 & 0xFFFF) * ix + uint(x1)) << 2u)).v[0];
+    s_tile[ly * TS + lx] = decode_ohr_aco(u0);
+    if (lx < TS - 16) s_tile[ly * TS + lx + 16] = decode_ohr_aco(u1);
+    if (ly < TS - 16) {
+        s_tile[(ly + 16) * TS + lx] = decode_ohr_aco(u2);
+        if (lx < TS - 16) s_tile[(ly + 16) * TS + lx + 16] = decode_ohr_aco(u3);
+    }
+#else
+    // Issue all 4 clamped input loads in one clause before decoding/storing (4x s_wait_loadcnt 0 -> progressive wait).
+    uint u4[4];
+    [[unroll]] for (int n = 0; n < 4; ++n) {
+        const int tx = lx + 16 * (n & 1), ty = ly + 16 * (n >> 1);
+        const int x = clamp(X0 + tx, 0, I.x - 1), y = clamp(Y0 + ty, 0, I.y - 1);
+        u4[n] = RU32_RO(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+    }
+    const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
+    [[unroll]] for (int n = 0; n < 4; ++n) {
+        const int tx = lx + 16 * (n & 1), ty = ly + 16 * (n >> 1);
+        if (tx < TS && ty < TS) {
+            const uint u = u4[n];
+#ifdef FAST
+            float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+#else
+            precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+#endif
+            s_tile[ty * TS + tx] = pack_rgb16(f16vec3(float16_t(r), float16_t(g), float16_t(b)));
+        }
+    }
+#endif
+#else
     [[unroll]] for (int n = 0; n < 4; ++n) {
         const int tx = lx + 16 * (n & 1), ty = ly + 16 * (n >> 1);
         if (tx < TS && ty < TS) {
             const int x = clamp(X0 + tx, 0, I.x - 1), y = clamp(Y0 + ty, 0, I.y - 1);
-            uint u = RU32(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+            uint u = RU32_RO(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
             const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
 #ifdef FAST
             float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
@@ -163,10 +233,11 @@ void main() {
             s_in_b[ty * TS + tx] = float16_t(b);
         }
     }
+#endif
 #else
     for (int i = li; i < TS * TS; i += 256) {
         const int x = clamp(X0 + i % TS, 0, I.x - 1), y = clamp(Y0 + i / TS, 0, I.y - 1);
-        uint u = RU32(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+        uint u = RU32_RO(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
         const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
         precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
         s_in_rg[i] = f16vec2(r, g);
@@ -175,8 +246,47 @@ void main() {
 #endif
     barrier();
     {   // horizontal: output column lx (parity lx & 1, as ox), tile rows r
+#if defined(OSR_ACO) && !defined(OSR_GFX11) && RRL_DOWN_UNROLL
+        // cxl - 2 = floor((16*gx + lx + 0.5)*1.5) - (24*gx - 2) - 2 = (3*lx + 1) >> 1 (exact integer identity)
+        const int hbase = ly * TS + ((3 * lx + 1) >> 1);
+        uvec2 t0[5], t1[5];
+        [[unroll]] for (int k = 0; k < 5; ++k) t0[k] = s_tile[hbase + k];
+        if (ly < TS - 16) {
+            [[unroll]] for (int k = 0; k < 5; ++k) t1[k] = s_tile[hbase + 16 * TS + k];
+        }
+        subgroupBarrier();
+        {
+            f16vec3 v[5];
+            [[unroll]] for (int k = 0; k < 5; ++k) v[k] = unpack_rgb16(t0[k]);
+            s_tile[ly * TS + lx] = pack_rgb16(filt5(v, lx & 1));
+        }
+        if (ly < TS - 16) {
+            f16vec3 v[5];
+            [[unroll]] for (int k = 0; k < 5; ++k) v[k] = unpack_rgb16(t1[k]);
+            s_tile[(ly + 16) * TS + lx] = pack_rgb16(filt5(v, lx & 1));
+        }
+#else
         const int cxl = int(floor((float(16 * int(gl_WorkGroupID.x) + lx) + 0.5) * 1.5)) - X0;   // centre in the tile
 #ifdef RRL_DOWN_UNROLL
+#ifdef OSR_ACO
+        uvec2 t0[5], t1[5];
+        [[unroll]] for (int k = 0; k < 5; ++k) t0[k] = s_tile[ly * TS + cxl + k - 2];
+        const int r1 = ly + 16;
+        if (r1 < TS) {
+            [[unroll]] for (int k = 0; k < 5; ++k) t1[k] = s_tile[r1 * TS + cxl + k - 2];
+        }
+        subgroupBarrier();
+        {
+            f16vec3 v[5];
+            [[unroll]] for (int k = 0; k < 5; ++k) v[k] = unpack_rgb16(t0[k]);
+            s_tile[ly * TS + lx] = pack_rgb16(filt5(v, lx & 1));
+        }
+        if (r1 < TS) {
+            f16vec3 v[5];
+            [[unroll]] for (int k = 0; k < 5; ++k) v[k] = unpack_rgb16(t1[k]);
+            s_tile[r1 * TS + lx] = pack_rgb16(filt5(v, lx & 1));
+        }
+#else
         [[unroll]] for (int n = 0; n < 2; ++n) {
             const int r = ly + 16 * n;
             if (r < TS) {
@@ -190,6 +300,7 @@ void main() {
                 s_h_b[r * 16 + lx] = hv.z;
             }
         }
+#endif
 #else
         for (int r = ly; r < TS; r += 16) {
             f16vec3 v[5];
@@ -202,26 +313,41 @@ void main() {
             s_h_b[r * 16 + lx] = hv.z;
         }
 #endif
+#endif
     }
     barrier();
     const int ox = int(gl_GlobalInvocationID.x), oy = int(gl_GlobalInvocationID.y);
     if (ox >= F.outsz.x || oy >= F.outsz.y) return;
+#if defined(OSR_ACO) && RRL_DOWN_UNROLL
+    const float alpha = alpha_at(F, ox, oy);
+#endif
+#if defined(OSR_ACO) && !defined(OSR_GFX11) && RRL_DOWN_UNROLL
+    // cy - 2 = floor((16*gy + ly + 0.5)*1.5) - (24*gy - 2) - 2 = (3*ly + 1) >> 1 (exact integer identity)
+    const int vbase = ((3 * ly + 1) >> 1) * TS + lx;
+    f16vec3 rows[5];
+    [[unroll]] for (int j = 0; j < 5; ++j) rows[j] = unpack_rgb16(s_tile[vbase + j * TS]);
+#else
     const int cy = int(floor((float(oy) + 0.5) * 1.5)) - Y0;
     f16vec3 rows[5];
     [[unroll]] for (int j = 0; j < 5; ++j) {
+#if defined(OSR_ACO) && RRL_DOWN_UNROLL
+        rows[j] = unpack_rgb16(s_tile[(cy + j - 2) * TS + lx]);
+#else
         const int idx = (cy + j - 2) * 16 + lx;
         rows[j] = f16vec3(s_h_rg[idx], s_h_b[idx]);
+#endif
     }
+#endif
     f16vec3 c = filt5(rows, oy & 1);
 #if defined(FAST) && !defined(RRL_LDR)
-    float e = RF32(F.expo_cur).v[0];
+    float e = RF32_RO(F.expo_cur).v[0];
     e = e == 0.0 ? 1.0 : e;
     const float s = 0.01 / e;
     const vec3 lin = vec3(dec_s(float(c.x), s), dec_s(float(c.y), s), dec_s(float(c.z), s));
 #elif defined(RRL_LDR)
     const vec3 lin = vec3(c);
 #else
-    float e = RF32(F.expo_cur).v[0];
+    float e = RF32_RO(F.expo_cur).v[0];
     e = e == 0.0 ? 1.0 : e;
     const float re = rcp_rn(e);
     precise vec3 lin = vec3(dec(float(c.x)), dec(float(c.y)), dec(float(c.z))) * re;
@@ -237,7 +363,7 @@ void main() {
 #ifdef VIN
     float alpha = float(float16_t(texelFetch(rrl_views[0], ap + F.corg, 0).w));
 #else
-    float alpha = float(RF16x4(F.color + uint64_t(uint(ap.y * R.x + ap.x) << 3u)).v[0].w);
+    float alpha = float(RF16x4_RO(F.color + uint64_t(uint(ap.y * R.x + ap.x) << 3u)).v[0].w);
 #endif
 #endif
 #if defined(FAST) && defined(VOUT)

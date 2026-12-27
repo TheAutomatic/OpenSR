@@ -17,7 +17,7 @@
 //   aniso f16x4 [h][w] (a^2, b^2, a b tanh, 0)         ajab, mvec u32 [h][w] UNORM8x4
 //   ih_* f16x4 [Hi][Wi] InternalHistory (log), ping-pong  ohr u32 [Hi][Wi] OutputHistRes 11:11:10 (log / 2.45)
 //   out f16x4 [oh][opitch] (alpha 1), or with ofmt != 0 the game's output format, rows opitch_b bytes apart (osr_pack)
-layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlFrame {
+layout(buffer_reference, scalar, buffer_reference_align = 8) OSR_RO buffer RrlFrame {
     ivec2 render;        // 0
     ivec2 net;           // 8
     ivec2 internal;      // 16
@@ -87,7 +87,7 @@ layout(push_constant, scalar) uniform RrlPush { OSR_PC0 uint64_t frame; } rrl_pu
 #define RRL_F RrlFrame(rrl_push.frame)
 #if defined(TEX_HIST) && TEX_HIST != 0
 // after rrl_down's (352) and rrl_post's (360, 368) values in the 512-byte frame slot
-layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlTexX {
+layout(buffer_reference, scalar, buffer_reference_align = 8) OSR_RO buffer RrlTexX {
     vec2 inv_max_render;   // 376: 1 / maximum render size (UV of the render-size history textures)
     vec2 inv_internal;     // 384: 1 / internal size (5-tap hardware Catmull-Rom)
 };
@@ -97,7 +97,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlTexX {
 #define RRL_FEAT_HOIST 1
 #endif
 #if RRL_FEAT_HOIST
-layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlFeatX {
+layout(buffer_reference, scalar, buffer_reference_align = 8) OSR_RO buffer RrlFeatX {
     vec2 s192;    // 392: internal / render
     vec2 s184;    // 400: render / internal
     vec2 inv_r;   // 408: 1 / render

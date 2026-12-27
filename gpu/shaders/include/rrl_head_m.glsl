@@ -118,7 +118,11 @@ void hm_cf(HM_U, int q, out float cf[17]) {
     [[unroll]] for (int k = 0; k < 17; ++k) {
         const int s = 17 * q + k;
 #if HMX_K
+#ifdef OSR_ACO
+        cf[k] = float(osr_qe4_pair(vec2(u[s >> 3][s & 7], 0.0)).x);
+#else
         cf[k] = float(floate4m3_t(clamp(u[s >> 3][s & 7], -448.0, 448.0)));
+#endif
 #else
         cf[k] = HM_E(s);
 #endif

@@ -115,7 +115,15 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer RE8 { floate
 #define WB RE8(p.wb8).v
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer RU4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer RU64 { uvec2 v[]; };
+#if defined(OSR_ACO) && defined(FAST) && !defined(FX_K32)
+floate4m3_t q8a(float16_t x) {
+    floate4m3_t r;
+    saturatedConvertEXT(r, x == x ? clamp(x, float16_t(-448.0), float16_t(448.0)) : float16_t(0.0));
+    return r;
+}
+#else
 floate4m3_t q8a(float16_t x) { return floate4m3_t(x == x ? clamp(x, float16_t(-448.0), float16_t(448.0)) : float16_t(0.0)); }
+#endif
 #define Q8M(x) q8m(x)
 float16_t q8m(float16_t x) { return x == x ? clamp(x, float16_t(-448.0), float16_t(448.0)) : float16_t(0.0); }   // before M8C()
 #define STQ(m, arr, off, st, lay) { M8C e_ = M8C(m); coopMatStore(e_, arr, off, st, lay); }
@@ -504,6 +512,22 @@ MA atr(MB b) { MA a; BTOA(a, b) return a; }
 #else
 // two pairs per four values: on LLPC (true16) a four-wide conversion costs two v_mov_b16 and a v_bfi more than two
 // pair conversions (measured -0.007 ms at M 1080p Q; the extra s_setreg are hidden at full occupancy)
+#ifdef OSR_ACO
+#define RRL_GJ96 2   // C=96 (6 tiles): 3x2 weight prefetch beats 2x3 on Mesa ACO (lower wait_loadcnt & code size)
+#else
+#define RRL_GJ96 3
+#endif
+#ifdef OSR_ACO
+fe4m3vec2 osr_qe4_pair(vec2 x) {
+    fe4m3vec2 r;
+    saturatedConvertEXT(r, mix(x, vec2(uintBitsToFloat(0x7FC00000u)), equal(abs(x), vec2(uintBitsToFloat(0x7F800000u)))));
+    return r;
+}
+#define OSR_E4_PAIR(x) osr_qe4_pair(x)
+fe4m3vec4 q4(vec4 v) { return fe4m3vec4(osr_qe4_pair(v.xy), osr_qe4_pair(v.zw)); }
+#define qa4_ q4
+#else
+#define OSR_E4_PAIR(x) fe4m3vec2(x)
 fe4m3vec4 q4(vec4 v) { v = clamp(v, vec4(-448.0), vec4(448.0)); return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw)); }
 // NOCL: the RMSNorm outputs, Q, O and the MLP hidden converted without the clamp. Only for weights whose bounds keep them
 // inside +-448: |x_i r| <= sqrt(C), so |W a| <= sqrt(C) ||W diag(g)||_2 per row (+ |b1|), O within max |V|; the runtime
@@ -512,6 +536,7 @@ fe4m3vec4 q4(vec4 v) { v = clamp(v, vec4(-448.0), vec4(448.0)); return fe4m3vec4
 fe4m3vec4 qa4_(vec4 v) { return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw)); }
 #else
 #define qa4_ q4
+#endif
 #endif
 #define qa4 qa4_
 // the four codes as one word, the two pairs joined as f16 halves: the LLPC writes the second conversion straight into the high
@@ -891,7 +916,11 @@ void stage_xf(int wx, int wy, out MC xf[C / 16]) {
             const uvec2 q0 = RU64(a0 + uint64_t(8 * hq)).v[0];
             const uint w0 = q0.x, w1 = q0.y, w2 = hq == 0 ? RU32(a0 + 16ul).v[0] : 0u;
             PUT4(bk[0], 0, w0) PUT4(bk[0], 4, w1) PUT4(bk[1], 0, w2)
+#ifdef OSR_ACO
+            [[unroll]] for (int i = 4; i < 8; ++i) bk[1][i] = uintBitsToFloate4m3EXT(uint8_t(0u));
+#else
             [[unroll]] for (int i = 4; i < 8; ++i) bk[1][i] = floate4m3_t(0.0);
+#endif
         }
 #else
         const uint64_t a0 = p.in_ + uint64_t(uint((py * iw + px) * 20) << 1u);
@@ -912,7 +941,11 @@ void stage_xf(int wx, int wy, out MC xf[C / 16]) {
             const uint w1 = w4(qa4_(vec4(unpackHalf2x16(q1.x), unpackHalf2x16(q1.y))));
             const uint w2 = hq == 0 ? w4(qa4_(vec4(unpackHalf2x16(q2.x), unpackHalf2x16(q2.y)))) : 0u;
             PUT4(bk[0], 0, w0) PUT4(bk[0], 4, w1) PUT4(bk[1], 0, w2)
+#ifdef OSR_ACO
+            [[unroll]] for (int i = 4; i < 8; ++i) bk[1][i] = uintBitsToFloate4m3EXT(uint8_t(0u));
+#else
             [[unroll]] for (int i = 4; i < 8; ++i) bk[1][i] = floate4m3_t(0.0);
+#endif
 #endif
         }
 #endif
@@ -925,7 +958,7 @@ void stage_xf(int wx, int wy, out MC xf[C / 16]) {
             mr[j] = coopMatMulAdd(a1, bk[1], mr[j]);
         }
 #else
-        const int GJ = C == 128 ? 2 : ((C / 16) % 4 == 0 ? 4 : 3);   // output tiles whose merge weights are loaded together
+        const int GJ = C == 128 ? 2 : ((C / 16) % 4 == 0 ? 4 : RRL_GJ96);   // output tiles whose merge weights are loaded together
         [[unroll]] for (int j0 = 0; j0 < C / 16; j0 += GJ) {
             uvec4 wm[GJ];
             [[unroll]] for (int u = 0; u < GJ; ++u) wm[u] = ldt(p.wb8p, mw, MK, 16 * (j0 + u), 32 * kc);
@@ -946,7 +979,7 @@ void stage_xf(int wx, int wy, out MC xf[C / 16]) {
 #ifdef RRL_H8
             const vec4 q = h8v4(v);
 #else
-            const vec4 q = vec4(vec2(fe4m3vec2(v.xy)), vec2(fe4m3vec2(v.zw)));   // two pairs: no v_mov_b16 / v_bfi of the four-wide conversion
+            const vec4 q = vec4(vec2(OSR_E4_PAIR(v.xy)), vec2(OSR_E4_PAIR(v.zw)));   // two pairs: no v_mov_b16 / v_bfi of the four-wide conversion
 #endif
             xf[j][i] = q.x; xf[j][i + 1] = q.y; xf[j][i + 2] = q.z; xf[j][i + 3] = q.w;
         }
@@ -1073,8 +1106,8 @@ void stage_xf2(int wx, int wy, out MC x0[C / 16], out MC x1[C / 16]) {
         [[unroll]] for (int i = 0; i < 8; i += 4) {
             const vec4 va = clamp(vec4(mr0[j][i], mr0[j][i + 1], mr0[j][i + 2], mr0[j][i + 3]), vec4(-6.28125), vec4(6.28125));
             const vec4 vb = clamp(vec4(mr1[j][i], mr1[j][i + 1], mr1[j][i + 2], mr1[j][i + 3]), vec4(-6.28125), vec4(6.28125));
-            const vec4 qa = vec4(vec2(fe4m3vec2(va.xy)), vec2(fe4m3vec2(va.zw)));
-            const vec4 qb = vec4(vec2(fe4m3vec2(vb.xy)), vec2(fe4m3vec2(vb.zw)));
+            const vec4 qa = vec4(vec2(OSR_E4_PAIR(va.xy)), vec2(OSR_E4_PAIR(va.zw)));
+            const vec4 qb = vec4(vec2(OSR_E4_PAIR(vb.xy)), vec2(OSR_E4_PAIR(vb.zw)));
             x0[j][i] = qa.x; x0[j][i + 1] = qa.y; x0[j][i + 2] = qa.z; x0[j][i + 3] = qa.w;
             x1[j][i] = qb.x; x1[j][i + 1] = qb.y; x1[j][i + 2] = qb.z; x1[j][i + 3] = qb.w;
         }
@@ -1090,7 +1123,7 @@ void stage_xf2(int wx, int wy, out MC x0[C / 16], out MC x1[C / 16]) {
     const int X0a = 4 * wx + (t & 3) - p.sx, Y0 = 4 * wy + (t >> 2) - p.sy;
     const int Xia = rrl_reflect(X0a, p.w), Xib = rrl_reflect(X0a + 4, p.w), Yi = rrl_reflect(Y0, p.h);
     const int mw = p.o_emb / 2, mb = p.fstride / 2, MK = 4 * MKIN, iw = 2 * p.w, ih = 2 * p.h;
-    const int GJ = (C / 16) % 4 == 0 ? 4 : 3;
+    const int GJ = (C / 16) % 4 == 0 ? 4 : RRL_GJ96;
     MC m0[C / 16], m1[C / 16];
     [[unroll]] for (int j = 0; j < C / 16; ++j) {
         GLD(m0[j], WFR, mb + 16 * j, 0, CM);
@@ -1125,8 +1158,8 @@ void stage_xf2(int wx, int wy, out MC x0[C / 16], out MC x1[C / 16]) {
         [[unroll]] for (int i = 0; i < 8; i += 4) {
             const vec4 va = clamp(vec4(m0[j][i], m0[j][i + 1], m0[j][i + 2], m0[j][i + 3]), vec4(-6.28125), vec4(6.28125));
             const vec4 vb = clamp(vec4(m1[j][i], m1[j][i + 1], m1[j][i + 2], m1[j][i + 3]), vec4(-6.28125), vec4(6.28125));
-            const vec4 qa = vec4(vec2(fe4m3vec2(va.xy)), vec2(fe4m3vec2(va.zw)));
-            const vec4 qb = vec4(vec2(fe4m3vec2(vb.xy)), vec2(fe4m3vec2(vb.zw)));
+            const vec4 qa = vec4(vec2(OSR_E4_PAIR(va.xy)), vec2(OSR_E4_PAIR(va.zw)));
+            const vec4 qb = vec4(vec2(OSR_E4_PAIR(vb.xy)), vec2(OSR_E4_PAIR(vb.zw)));
             x0[j][i] = qa.x; x0[j][i + 1] = qa.y; x0[j][i + 2] = qa.z; x0[j][i + 3] = qa.w;
             x1[j][i] = qb.x; x1[j][i + 1] = qb.y; x1[j][i + 2] = qb.z; x1[j][i + 3] = qb.w;
         }
@@ -1236,7 +1269,11 @@ void attn_xf(inout MC xf[C / 16], out MBB atb[C / 16]) {
 #ifdef RRL_H8
     MBB obs[2 * H];
 #endif
+#if defined(OSR_ACO) && C == 128
+    [[dont_unroll]] for (int hh = 0; hh < H; ++hh) {
+#else
     [[unroll]] for (int hh = 0; hh < H; ++hh) {
+#endif
         MAA qa[2]; MBB qb[2]; MA va[2];
 #ifdef RRL_H8   // the position bias of this head first, waited for only at the scores
         MC rpb;
@@ -1315,7 +1352,7 @@ void attn_xf(inout MC xf[C / 16], out MBB atb[C / 16]) {
 #else
         MBB ob[2];
         [[unroll]] for (int nt = 0; nt < 2; ++nt) q8b(coopMatMulAdd(va[nt], pb, zc), ob[nt]);
-        const int GJ = C == 128 ? 2 : ((C / 16) % 4 == 0 ? 4 : 3);
+        const int GJ = C == 128 ? 2 : ((C / 16) % 4 == 0 ? 4 : RRL_GJ96);
         [[unroll]] for (int j0 = 0; j0 < C / 16; j0 += GJ) {
             uvec4 wo[GJ];
             [[unroll]] for (int u = 0; u < GJ; ++u) wo[u] = ldt(WS8, O_WO, X, 16 * (j0 + u), 32 * hh);
@@ -1398,7 +1435,11 @@ void attn_xf2(inout MC x0[C / 16], inout MC x1[C / 16], out MBB atb0[C / 16], ou
     MAA at0[C / 16], at1[C / 16];
     MBB aq0[C / 16], aq1[C / 16];
     RMS_BIAS2(st + O_G1, st + O_BO, at0, aq0, at1, aq1)
+#if defined(OSR_ACO) && ((C == 96 && MODE == 2) || (C == 64 && MODE == 2 && !defined(HEADM)))
+    [[dont_unroll]] for (int hh = 0; hh < H; ++hh) {
+#else
     [[unroll]] for (int hh = 0; hh < H; ++hh) {
+#endif
         MAA qa0[2], qa1[2]; MBB qb0[2], qb1[2]; MA va0[2], va1[2];
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             MC r0 = zc, r1 = zc;
@@ -1457,7 +1498,7 @@ void attn_xf2(inout MC x0[C / 16], inout MC x1[C / 16], out MBB atb0[C / 16], ou
             q8b(coopMatMulAdd(va0[nt], pb0, zc), ob0[nt]);
             q8b(coopMatMulAdd(va1[nt], pb1, zc), ob1[nt]);
         }
-        const int GJ = (C / 16) % 4 == 0 ? 4 : 3;   // output tiles whose Wo loads go together
+        const int GJ = (C / 16) % 4 == 0 ? 4 : RRL_GJ96;   // output tiles whose Wo loads go together
         [[unroll]] for (int j0 = 0; j0 < C / 16; j0 += GJ) {   // Wo columns of this head (k tiles 2 hh, 2 hh + 1)
             uvec4 wo[GJ];
             [[unroll]] for (int u = 0; u < GJ; ++u) wo[u] = ldt(WOB(hh), O_WO, X, 16 * (j0 + u), 0);
@@ -1672,6 +1713,34 @@ void mlp_lds(inout MC x[C / 16], MBB b[C / 16], int st) {
         const uint bf = uint(j0 >> 5) & 1u;
         ldg((j0 + 32) & (HID - 1), g);   // the next slice (the last trip reloads slice 0, unused)
         MBB h[2];
+#ifdef OSR_ACO
+        uvec4 w1q[8];
+        [[unroll]] for (int q = 0; q < 8; ++q) w1q[q] = TWQ(bf, q);
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            MC r;
+            LDW(r, WBA(j0, nt), 0, CM);
+            [[unroll]] for (int k = 0; k < C / 32; ++k) {
+                MAA a0, a1;
+                ld2fa(w1q[(C / 32) * nt + k], a0, a1);
+                r = coopMatMulAdd(a0, b[2 * k], r);
+                r = coopMatMulAdd(a1, b[2 * k + 1], r);
+            }
+            [[unroll]] for (int i = 0; i < 8; i += 4) {
+                const uint q = w4(qa4_(gelu4(vec4(r[i], r[i + 1], r[i + 2], r[i + 3]))));
+                PUT4(h[nt], i, q)
+            }
+        }
+        [[unroll]] for (int j0_ = 0; j0_ < C / 16; j0_ += 4) {
+            uvec4 w2q[4];
+            [[unroll]] for (int u = 0; u < 4; ++u) w2q[u] = TWQ(bf, 8 + j0_ + u);
+            [[unroll]] for (int u = 0; u < 4; ++u) {
+                MAA a0, a1;
+                ld2fa(w2q[u], a0, a1);
+                x[j0_ + u] = coopMatMulAdd(a0, h[0], x[j0_ + u]);
+                x[j0_ + u] = coopMatMulAdd(a1, h[1], x[j0_ + u]);
+            }
+        }
+#else
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             MC r;
             LDW(r, WBA(j0, nt), 0, CM);
@@ -1692,6 +1761,7 @@ void mlp_lds(inout MC x[C / 16], MBB b[C / 16], int st) {
             x[j] = coopMatMulAdd(a0, h[0], x[j]);
             x[j] = coopMatMulAdd(a1, h[1], x[j]);
         }
+#endif
         sts(bf ^ 1u, g);
         barrier();
     }

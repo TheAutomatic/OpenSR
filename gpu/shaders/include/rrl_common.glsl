@@ -22,6 +22,23 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer RF16 { float
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer RF16x4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer RF16x2 { f16vec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer RU32x4 { uvec4 v[]; };
+#ifdef OSR_ACO
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU32_RO { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RF32_RO { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer RF16_RO { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RF16x4_RO { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RF16x2_RO { f16vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RU32x4_RO { uvec4 v[]; };
+#define OSR_RO readonly
+#else
+#define RU32_RO RU32
+#define RF32_RO RF32
+#define RF16_RO RF16
+#define RF16x4_RO RF16x4
+#define RF16x2_RO RF16x2
+#define RU32x4_RO RU32x4
+#define OSR_RO
+#endif
 
 // reflection without repeating the edge (block windows, network padding)
 int rrl_reflect(int i, int n) {
