@@ -196,7 +196,10 @@ class PolicyAndIngestTests(unittest.TestCase):
         self.assertEqual(records.kernel_layout("k_expo_v"), "views")
         self.assertEqual(records.kernel_layout("rrl_expo_v"), "views")
         self.assertEqual(records.kernel_layout("rrl_downx_io_v"), "views")
+        self.assertEqual(records.kernel_layout("rrl_downx_ot_io_tv"), "tex")
         self.assertEqual(records.kernel_layout("rrl_post3_b0xp_tv"), "tex")
+        self.assertEqual(records.kernel_layout("rrl_post3_b0xp_ot_tv"), "tex")
+        self.assertEqual(records.kernel_layout("rrl_post4_b0xp_ot_tbv"), "tex")
         self.assertEqual(records.kernel_layout("rrl_feat_f8_b0x_tbv"), "tex")
         self.assertEqual(records.kernel_layout("hl_output_p_tv"), "tex")
 
@@ -206,6 +209,10 @@ class PolicyAndIngestTests(unittest.TestCase):
         self.assertEqual(records.default_policy("rrl_blk96_2f8txf")["mode"], "cu")
         self.assertEqual(records.default_policy("rrl_post3_b0xp_tv")["wave"], 64)
         self.assertEqual(records.default_policy("rrl_post3_b0xp_tv")["mode"], "cu")
+        self.assertEqual(records.default_policy("rrl_post3_b0xp_ot_tv")["wave"], 64)
+        self.assertEqual(records.default_policy("rrl_post3_b0xp_ot_tv")["mode"], "cu")
+        self.assertEqual(records.default_policy("rrl_downx_ot_io_tv")["wave"], 64)
+        self.assertEqual(records.default_policy("rrl_downx_ot_io_tv")["mode"], "cu")
         self.assertEqual(records.default_policy("rrl_expo_v")["wave"], 32)
         self.assertEqual(records.default_policy("rrl_expo_v")["mode"], "cu")
 
@@ -217,6 +224,8 @@ class PolicyAndIngestTests(unittest.TestCase):
         self.assertEqual(records.default_policy("rrl_blk64_2f8txf")["mode"], "cu")
         self.assertEqual(records.default_policy("rrl_post4_b0xp_tv")["wave"], 64)
         self.assertEqual(records.default_policy("rrl_post4_b0xp_tv")["mode"], "cu")
+        self.assertEqual(records.default_policy("rrl_post4_b0xp_ot_tv")["wave"], 64)
+        self.assertEqual(records.default_policy("rrl_post4_b0xp_ot_tv")["mode"], "cu")
         self.assertEqual(records.default_policy("rrl_post4_ldr_b0x_tbv")["mode"], "cu")
 
     def test_preset_k_overrides_preserved(self):

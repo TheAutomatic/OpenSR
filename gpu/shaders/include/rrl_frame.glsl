@@ -80,6 +80,10 @@ layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D rrl_outs[2];
 layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs_p[2];   // the same UAVs, f32 data (osr_pack_value)
 #endif
 #endif
+#if defined(OHR_TEX) && OHR_TEX != 0
+layout(set = 0, binding = 0) uniform utexture2D rrl_ohr_s[16];
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D rrl_ohr_u[8];
+#endif
 #endif
 
 #ifndef RRL_FRAME_NO_PUSH        // kernels with push constants of their own read the block through an address they get

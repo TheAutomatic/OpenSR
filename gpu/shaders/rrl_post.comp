@@ -501,7 +501,10 @@ void main() {
     g_inv_mr = RTX.inv_max_render;
     g_inv_i = RTX.inv_internal;
 #endif
-    const uint64_t a_mve = F.mve, a_mv = F.mv, a_ohr = F.ohr;
+    const uint64_t a_mve = F.mve, a_mv = F.mv;
+#if !defined(OHR_TEX) || OHR_TEX == 0
+    const uint64_t a_ohr = F.ohr;
+#endif
 #if !defined(TEX_HIST) || TEX_HIST == 0
     const uint64_t a_mvd = F.mvd_cur, a_ihc = F.ih_cur, a_dsh = F.dsh;
 #endif
@@ -883,7 +886,11 @@ void main() {
 #ifdef RRL_RNA_CHECK
             if (g_bad) pk = 0u;
 #endif
+#if defined(OHR_TEX) && OHR_TEX != 0
+            imageStore(rrl_ohr_u[5], ivec2(x, y), uvec4(pk, 0u, 0u, 0u));
+#else
             st_u(a_ohr, rowi(y, I.x, x), pk);
+#endif
         }
     }
 

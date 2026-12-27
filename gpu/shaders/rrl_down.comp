@@ -181,14 +181,23 @@ void main() {
 #ifndef OSR_GFX11
     // Issue all 4 clamped input loads in one clause; factor lx<12 / ly<12 checks (compile-time mask + 1 Wave3 skip)
     // and reuse a single base LDS address with immediate offsets (0 / 128 / 3584 / 3712).
+#if !defined(OHR_TEX) || OHR_TEX == 0
     const uint64_t ohr = F.ohr;
     const uint ix = uint(I.x & 0xFFFF);
+#endif
     const int x0 = clamp(X0 + lx, 0, I.x - 1), x1 = clamp(X0 + lx + 16, 0, I.x - 1);
     const int y0 = clamp(Y0 + ly, 0, I.y - 1), y1 = clamp(Y0 + ly + 16, 0, I.y - 1);
+#if defined(OHR_TEX) && OHR_TEX != 0
+    const uint u0 = texelFetch(rrl_ohr_s[8], ivec2(x0, y0), 0).x;
+    const uint u1 = texelFetch(rrl_ohr_s[8], ivec2(x1, y0), 0).x;
+    const uint u2 = texelFetch(rrl_ohr_s[8], ivec2(x0, y1), 0).x;
+    const uint u3 = texelFetch(rrl_ohr_s[8], ivec2(x1, y1), 0).x;
+#else
     const uint u0 = RU32_RO(ohr + uint64_t((uint(y0 & 0xFFFF) * ix + uint(x0)) << 2u)).v[0];
     const uint u1 = RU32_RO(ohr + uint64_t((uint(y0 & 0xFFFF) * ix + uint(x1)) << 2u)).v[0];
     const uint u2 = RU32_RO(ohr + uint64_t((uint(y1 & 0xFFFF) * ix + uint(x0)) << 2u)).v[0];
     const uint u3 = RU32_RO(ohr + uint64_t((uint(y1 & 0xFFFF) * ix + uint(x1)) << 2u)).v[0];
+#endif
     s_tile[ly * TS + lx] = decode_ohr_aco(u0);
     if (lx < TS - 16) s_tile[ly * TS + lx + 16] = decode_ohr_aco(u1);
     if (ly < TS - 16) {
@@ -201,7 +210,11 @@ void main() {
     [[unroll]] for (int n = 0; n < 4; ++n) {
         const int tx = lx + 16 * (n & 1), ty = ly + 16 * (n >> 1);
         const int x = clamp(X0 + tx, 0, I.x - 1), y = clamp(Y0 + ty, 0, I.y - 1);
+#if defined(OHR_TEX) && OHR_TEX != 0
+        u4[n] = texelFetch(rrl_ohr_s[8], ivec2(x, y), 0).x;
+#else
         u4[n] = RU32_RO(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+#endif
     }
     const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
     [[unroll]] for (int n = 0; n < 4; ++n) {
@@ -222,7 +235,11 @@ void main() {
         const int tx = lx + 16 * (n & 1), ty = ly + 16 * (n >> 1);
         if (tx < TS && ty < TS) {
             const int x = clamp(X0 + tx, 0, I.x - 1), y = clamp(Y0 + ty, 0, I.y - 1);
+#if defined(OHR_TEX) && OHR_TEX != 0
+            uint u = texelFetch(rrl_ohr_s[8], ivec2(x, y), 0).x;
+#else
             uint u = RU32_RO(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+#endif
             const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
 #ifdef FAST
             float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
@@ -237,7 +254,11 @@ void main() {
 #else
     for (int i = li; i < TS * TS; i += 256) {
         const int x = clamp(X0 + i % TS, 0, I.x - 1), y = clamp(Y0 + i / TS, 0, I.y - 1);
+#if defined(OHR_TEX) && OHR_TEX != 0
+        uint u = texelFetch(rrl_ohr_s[8], ivec2(x, y), 0).x;
+#else
         uint u = RU32_RO(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+#endif
         const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
         precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
         s_in_rg[i] = f16vec2(r, g);

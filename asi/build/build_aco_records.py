@@ -49,7 +49,9 @@ KERNEL_OVERRIDES: dict[str, dict] = {
     "rrl_blk64_2f8txfhp":  {"wave": 32, "mode": "default", "b128": False},
     "rrl_feat_f8_b0x_tv":  {"wave": 64, "mode": "cu",      "b128": False},
     "rrl_post3_b0xp_tv":   {"wave": 64, "mode": "cu",      "b128": False},
+    "rrl_post3_b0xp_ot_tv": {"wave": 64, "mode": "cu",     "b128": False},
     "rrl_downx_io_v":      {"wave": 64, "mode": "cu",      "b128": False},
+    "rrl_downx_ot_io_tv":  {"wave": 64, "mode": "cu",      "b128": False},
     "rrl_expo_v":          {"wave": 32, "mode": "cu",      "b128": False},
     # --- Preset L (verified 15/15 bit-exact beating LLPC across 1080p/1440p/4K) ---
     "rrl_blk32_1_f8txfe8":  {"wave": 32, "mode": "cu",      "b128": False},
@@ -65,6 +67,7 @@ KERNEL_OVERRIDES: dict[str, dict] = {
     "rrl_blk64_2f8txfc":    {"wave": 32, "mode": "cu",      "b128": False},
     "rrl_fc3_64_32f8x":     {"wave": 32, "mode": "default", "b128": False},
     "rrl_post4_b0xp_tv":    {"wave": 64, "mode": "cu",      "b128": False},
+    "rrl_post4_b0xp_ot_tv": {"wave": 64, "mode": "cu",      "b128": False},
     # --- Preset K (verified 71/71 bit-exact beating LLPC across 1080p/1440p/4K) ---
     # 18 PaddedWindow blocks: wave32, CU mode, b128=1
     "blk_enc0":             {"wave": 32, "mode": "cu",      "b128": True},

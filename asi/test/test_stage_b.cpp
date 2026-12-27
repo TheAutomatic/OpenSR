@@ -641,11 +641,11 @@ static void test_rgb9e5_end_to_end(D3dEnv& env, const OsrApi& api, const std::ws
         }
     }
 
-    // Subresource guard: MipLevels=2 output with ALLOW_UNORDERED_ACCESS must safely fall back to copy-back
+    // Multi-mip RGB9E5 output with ALLOW_UNORDERED_ACCESS: mip 0 is stored in place via typed UAV (0 D3D12 Debug Layer errors)
     const std::wstring logMip = L"stageb_rgb9e5_mip2.log";
     auto rMip = run_rgb9e5_case(env, api, dlss, spv_dir, cache_dir, OSR_PRESET_M, 641, 361, 1283, 721, false, true, 2, logMip);
-    CHECK(rMip.ok && rMip.nonfinite == 0 && rMip.log_text.find("inputs through views, output copied") != std::string::npos,
-          "RGB9E5 subresource guard: MipLevels=2 output safely falls back to SW pack_rgb9e5 + copy-back");
+    CHECK(rMip.ok && rMip.nonfinite == 0 && rMip.log_text.find("inputs through views, output stored in place") != std::string::npos,
+          "RGB9E5 multi-mip: MipLevels=2 output stores mip 0 in place via typed UAV with 0 D3D12 errors");
 }
 
 // Test 3: Multi-context lifecycle, DRS resolution switching, and device recreation on v0.1.4 runtime
