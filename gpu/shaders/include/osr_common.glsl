@@ -31,8 +31,12 @@ int reflect_i(int i, int n) {
 }
 
 float gelu_poly(float x) {     // constants of the PTX (0x3ED306EB, 0x3DA60DD6), docs/FASE2-K.md section 3
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+    return x * clamp(fma(x, max(fma(-uintBitsToFloat(0x3DA60DD6u), abs(x), uintBitsToFloat(0x3ED306EBu)), 0.25), 0.5), 0.0, 1.0);
+#else
     float t = clamp(x, -2.0, 2.0);
     return x * (0.5 + t * (uintBitsToFloat(0x3ED306EBu) - uintBitsToFloat(0x3DA60DD6u) * abs(t)));
+#endif
 }
 
 // activations between layers: f16 (default) or f32 (ACT32, precision experiments)

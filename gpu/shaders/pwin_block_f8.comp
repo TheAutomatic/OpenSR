@@ -32,7 +32,11 @@ layout(local_size_x = 256) in;
 #define RM gl_CooperativeMatrixLayoutRowMajor
 #define CM gl_CooperativeMatrixLayoutColumnMajor
 
+#ifdef OSR_ACO
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RU4 { uvec4 v[]; };
+#else
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer RU4 { uvec4 v[]; };
+#endif
 
 layout(push_constant) uniform PC {
     OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
@@ -93,11 +97,23 @@ const int S_WM   = S_W2 + R_W2;
 
 const int KV_HALVES = (LIN != 0) ? 4096 : 8192;
 
+#if defined(OSR_ACO) && !LIN && C >= 128
+#define ACO_OVLP 1
+shared SH_A {
+    float16_t xs[64 * C];
+    float16_t kv[KV_HALVES];
+};
+shared SH_E {
+    float16_t xs_p4_[64 * C];
+    floate4m3_t obuf[4096];
+};
+#else
 shared SH_A {
     float16_t xs[64 * C];
     float16_t kv[KV_HALVES];
     floate4m3_t obuf[4096];
 };
+#endif
 shared SH_B {
     float16_t xs_p1_[64 * C];
     float sf_red[KV_HALVES / 2];
@@ -111,10 +127,42 @@ shared SH_D {
     uint ebuf_u[KV_HALVES / 2];
 };
 
+#ifdef OSR_ACO
+float aco_b(float x) { return uintBitsToFloat(floatBitsToUint(x) | uint(p.w < 0)); }
+MC aco_sc_bi(MC r, MC sc, MC bi) {
+    MC o;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        precise float m = r[i] * sc[i];
+        precise float s = m + bi[i];
+        o[i] = aco_b(s);
+    }
+    return o;
+}
+MC aco_sc_bi_xh(MC r, MC sc, MC bi, MH xh) {
+    MC o;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        precise float m = r[i] * sc[i];
+        precise float s = m + bi[i];
+        precise float t = s + float(xh[i]);
+        o[i] = aco_b(t);
+    }
+    return o;
+}
+#endif
+
+#ifdef OSR_ACO
+fe4m3vec2 aco_qe4(vec2 x) {
+    fe4m3vec2 r;
+    saturatedConvertEXT(r, x);
+    return r;
+}
+fe4m3vec4 q4(vec4 v) { return fe4m3vec4(aco_qe4(v.xy), aco_qe4(v.zw)); }
+#else
 fe4m3vec4 q4(vec4 v) {
     v = clamp(v, vec4(-448.0), vec4(448.0));
     return fe4m3vec4(fe4m3vec2(v.xy), fe4m3vec2(v.zw));
 }
+#endif
 #ifdef OSR_ACO
 uint w4(fe4m3vec4 q) { return pack32(floate4m3BitsToUintEXT(q)); }
 #define E8(w, k) uintBitsToFloate4m3EXT(unpack8(w)[k])
@@ -194,14 +242,22 @@ void main() {
             MC sc, bi;
             GLD(sc, SF, S_WU + n0, 0, CM);
             GLD(bi, UB, n0, 0, CM);
+#ifdef OSR_ACO
+            r = aco_sc_bi(r, sc, bi);
+#else
             r = r * sc + bi;
+#endif
             int m = int(lane & 15u);
             [[unroll]] for (int i = 0; i < 8; ++i) {
                 int n = n0 + 8 * int(lane >> 4) + i;
                 int pos = n / C, c = n % C;
                 int qx = 2 * (m & 3) + (pos & 1), qy = 2 * (m >> 2) + (pos >> 1);
                 int x_idx = AN(qy * 8 + qx, c);
+#ifdef OSR_ACO
+                xs[x_idx] = float16_t(aco_b(float(float16_t(r[i])) + float(xs[x_idx])));
+#else
                 xs[x_idx] = float16_t(float(float16_t(r[i])) + float(xs[x_idx]));
+#endif
             }
         }
         barrier();
@@ -248,7 +304,11 @@ void main() {
 
     Fa SF = Fa(p.sf8);
     int hb = int(half_);
+#if defined(OSR_ACO) && H > 2
+    [[dont_unroll]] for (int hp = 0; hp < H / 2; ++hp) {
+#else
     for (int hp = 0; hp < H / 2; ++hp) {
+#endif
         int hh = 2 * hp + hb;
 #if !LIN
         MB qb[2];
@@ -296,7 +356,14 @@ void main() {
             r += tw[t];
             [[unroll]] for (int i = 0; i < 8; ++i) {
                 float z = clamp(r[i], -CAP, CAP);
+#ifdef OSR_ACO
+                precise float z2 = z * z;
+                precise float zD = z + D;
+                precise float c3z2 = C3 * z2;
+                r[i] = exp2(fma(c3z2, z, zD));
+#else
                 r[i] = exp2(z + C3 * z * z * z + D);
+#endif
             }
             tw[t] = r;
         }
@@ -308,6 +375,21 @@ void main() {
         MB pb[4];
         [[unroll]] for (int t = 0; t < 4; ++t)
             [[unroll]] for (int i = 0; i < 8; ++i) pb[t][i] = float16_t(tw[t][i] * inv);
+#ifdef ACO_OVLP
+        M8C oe2[2];
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            MC o = MC(0.0);
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                MA a;
+                coopMatLoad(a, kv, 4096 + hb * 2048 + (2 * k + nt) * 256, 16, RM);
+                o = coopMatMulAdd(a, pb[k], o);
+            }
+            f32_to_m8c(o, S_O, oe2[nt]);
+        }
+        barrier();
+        [[unroll]] for (int nt = 0; nt < 2; ++nt)
+            coopMatStore(oe2[nt], obuf, hb * 2048 + (2 * int(s) + nt) * 256, 16, RM);
+#else
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             MC o = MC(0.0);
             [[unroll]] for (int k = 0; k < 4; ++k) {
@@ -319,6 +401,7 @@ void main() {
             f32_to_m8c(o, S_O, oe);
             coopMatStore(oe, obuf, hb * 2048 + (2 * int(s) + nt) * 256, 16, RM);
         }
+#endif
 #else
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             int rv0 = 2 * X + 32 * hh + 16 * nt;
@@ -363,7 +446,9 @@ void main() {
                 wacc[jj] = coopMatMulAdd(wo1, ob1, wacc[jj]);
             }
         }
-#if H > 2
+#ifdef ACO_OVLP
+        barrier();
+#elif H > 2
         if (hp + 1 < H / 2) barrier();
 #endif
     }
@@ -378,7 +463,11 @@ void main() {
             GLD(sc, SF, S_WO + 16 * j, 0, CM);
             GLD(bi, BO, 16 * j, 0, CM);
             coopMatLoad(xh, xs, AN(16 * int(s), 16 * j), 16, CM);
+#ifdef OSR_ACO
+            MC x1 = aco_sc_bi_xh(wacc[jj], sc, bi, xh);
+#else
             MC x1 = wacc[jj] * sc + bi + MC(xh);
+#endif
             coopMatStore(MH(x1), xs, AN(16 * int(s), 16 * j), 16, CM);
             M8C x1q;
             f32_to_m8c(x1, S_X1, x1q);
@@ -412,7 +501,11 @@ void main() {
                 MC sc, bi;
                 GLD(sc, SF, S_W1 + n0 + 16 * nt, 0, CM);
                 GLD(bi, B1, n0 + 16 * nt, 0, CM);
+#ifdef OSR_ACO
+                r = aco_sc_bi(r, sc, bi);
+#else
                 r = r * sc + bi;
+#endif
                 [[unroll]] for (int i = 0; i < 8; ++i) r[i] = gelu_poly(r[i]);
                 f32_to_mbb(r, S_H, hb2[nt]);
             }
@@ -454,9 +547,17 @@ void main() {
             GLD(sc, SF, S_W2 + 16 * j, 0, CM);
             GLD(bi, B2, 16 * j, 0, CM);
             coopMatLoad(xh, xs, AN(16 * int(s), 16 * j), 16, CM);
+#ifdef OSR_ACO
+            out_t[jj] = aco_sc_bi_xh(out_t[jj], sc, bi, xh);
+#else
             out_t[jj] = out_t[jj] * sc + bi + MC(xh);
+#endif
         }
     }
+#if defined(OSR_ACO) && defined(FUSE_MERGE)
+    // Ensure hb==1 finishes reading sf_red before hb==0 writes aliased ebuf_u.
+    barrier();
+#endif
 
     // 5. Output y_<layer> directly from registers (+ stage for FUSE_MERGE)
     {
@@ -499,7 +600,11 @@ void main() {
             MC sc, bi;
             GLD(sc, SF, S_WM + n0, 0, CM);
             GLD(bi, MBIAS, n0, 0, CM);
+#ifdef OSR_ACO
+            r = aco_sc_bi(r, sc, bi);
+#else
             r = r * sc + bi;
+#endif
             int m = int(lane & 15u), n = n0 + 8 * int(lane >> 4);
             int px = bx + (m & 3), py = by + (m >> 2);
             if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)

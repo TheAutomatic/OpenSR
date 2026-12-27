@@ -80,6 +80,9 @@ shared float sf[(SFM > SFW ? SFM : SFW) * 256];
 shared float16_t hd[16 * 4 * C];      // MLP hidden of the 16 tokens, 16-neuron tiles of 256 (row stride 16)
 shared float rs[64];
 
+#ifdef OSR_ACO
+float aco_b(float x) { return uintBitsToFloat(floatBitsToUint(x) | uint(p.w < 0)); }
+#endif
 const float CAP = 21.640625;
 
 void main() {
@@ -189,11 +192,18 @@ void main() {
                     int q = q0 + 16 * (i >> 2) + 2 * (i & 3);         // token of pixel m = 8 (l >> 4) + i
 #endif
                     float u = r[i] + ub;
+#ifdef OSR_ACO
+                    u = aco_b(u);
+#endif
 #ifndef IN32
                     u = float(TOACT(u));
 #endif
                     int x = AN(q, c);
+#ifdef OSR_ACO
+                    an[x] = float16_t(aco_b(u + float(an[x])));
+#else
                     an[x] = float16_t(u + float(an[x]));
+#endif
                 }
             }
         }
@@ -316,7 +326,14 @@ void main() {
             const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
             for (int i = 0; i < r.length(); ++i) {
                 float z = clamp(r[i], -CAP, CAP);
+#ifdef OSR_ACO
+                precise float z2 = z * z;
+                precise float zD = z + D;
+                precise float c3z2 = C3 * z2;
+                r[i] = exp2(fma(c3z2, z, zD));
+#else
                 r[i] = exp2(z + C3 * z * z * z + D);
+#endif
             }
             coopMatStore(r, sf, 16 * nt, 64, RM);
         }
@@ -464,9 +481,21 @@ void main() {
             int px = bx + (m & 3), py = by + (m >> 2);
             uint e0 = wv * 256u + uint(16 * m + (n - n0));
             if ((m >> 2) == tb && px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+#ifdef OSR_ACO
+            {
+                uvec4 mb0 = U4a(p.wb + p.o_bf).v[uint(n) >> 2];
+                uvec4 mb1 = U4a(p.wb + p.o_bf).v[(uint(n) >> 2) + 1u];
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(
+                    aco_b(sf[e0] + uintBitsToFloat(mb0.x)), aco_b(sf[e0 + 1] + uintBitsToFloat(mb0.y)),
+                    aco_b(sf[e0 + 2] + uintBitsToFloat(mb0.z)), aco_b(sf[e0 + 3] + uintBitsToFloat(mb0.w)),
+                    aco_b(sf[e0 + 4] + uintBitsToFloat(mb1.x)), aco_b(sf[e0 + 5] + uintBitsToFloat(mb1.y)),
+                    aco_b(sf[e0 + 6] + uintBitsToFloat(mb1.z)), aco_b(sf[e0 + 7] + uintBitsToFloat(mb1.w)));
+            }
+#else
                 U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(sf[e0] + MBIAS.v[n], sf[e0 + 1] + MBIAS.v[n + 1],
                     sf[e0 + 2] + MBIAS.v[n + 2], sf[e0 + 3] + MBIAS.v[n + 3], sf[e0 + 4] + MBIAS.v[n + 4],
                     sf[e0 + 5] + MBIAS.v[n + 5], sf[e0 + 6] + MBIAS.v[n + 6], sf[e0 + 7] + MBIAS.v[n + 7]);
+#endif
             subgroupBarrier();
         }
     }

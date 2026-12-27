@@ -127,6 +127,9 @@ layout(push_constant) uniform PC {
 #else
 #define CWAVE
 #endif
+#ifdef OSR_ACO
+float aco_b(float x) { return uintBitsToFloat(floatBitsToUint(x) | uint(p.w < 0)); }
+#endif
 shared float16_t L[LN];
 
 void main() {
@@ -196,11 +199,18 @@ void main() {
                     int q = q0 + 16 * (i >> 2) + 2 * (i & 3);
 #endif
                     float u = r[i] + ub;
+#ifdef OSR_ACO
+                    u = aco_b(u);
+#endif
 #ifndef IN32
                     u = float(TOACT(u));
 #endif
                     int x = AN(q, c);
+#ifdef OSR_ACO
+                    L[x] = float16_t(aco_b(u + float(L[x])));
+#else
                     L[x] = float16_t(u + float(L[x]));
+#endif
                 }
             }
         }
@@ -450,7 +460,11 @@ void main() {
     }
     float w2s[NT][8];
     [[unroll]] for (int j = 0; j < NT; ++j) w2s[j] = osr_ws(p.wbt, p.o_w2, C, 4 * C, 16 * j);
+#ifdef OSR_ACO
+    [[dont_unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+#else
     [[unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+#endif
         float g[NB][2][8];
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
             int ri[NB][8];
@@ -507,7 +521,11 @@ void main() {
             MADDTO(acc[b * NT + j], b2);
         }
     }
+#ifdef OSR_ACO
+    [[dont_unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+#else
     [[unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+#endif
         MB hb[NB * 2];
 #if TMK
         MA w1_[2][NT];
@@ -574,7 +592,11 @@ void main() {
 #if OSR_FRAG
 #define P2(b, r) { ROWS8F(t_, r) int q = 16 * (NB * int(s) + b) + int(lane & 15u);                 int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;                 if (n < 40 && Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h)                     U4a(p.out2 + uint64_t(uint((Yi * p.w + Xi) * 40 + n) * 2u)).v[0] = PK8(t_[0] + PB.v[n], t_[1] + PB.v[n + 1],                         t_[2] + PB.v[n + 2], t_[3] + PB.v[n + 3], t_[4] + PB.v[n + 4], t_[5] + PB.v[n + 5], t_[6] + PB.v[n + 6], t_[7] + PB.v[n + 7]); }
 #else
+#ifdef OSR_ACO
+#define P2(b, r) { int q = 16 * (NB * int(s) + b) + int(lane & 15u);                 int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;                 if (n < 40 && Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h)                     U4a(p.out2 + uint64_t(uint((Yi * p.w + Xi) * 40 + n) * 2u)).v[0] = PK8(aco_b(r[0] + PB.v[n]), aco_b(r[1] + PB.v[n + 1]),                         aco_b(r[2] + PB.v[n + 2]), aco_b(r[3] + PB.v[n + 3]), aco_b(r[4] + PB.v[n + 4]), aco_b(r[5] + PB.v[n + 5]), aco_b(r[6] + PB.v[n + 6]), aco_b(r[7] + PB.v[n + 7])); }
+#else
 #define P2(b, r) { int q = 16 * (NB * int(s) + b) + int(lane & 15u);                 int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;                 if (n < 40 && Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h)                     U4a(p.out2 + uint64_t(uint((Yi * p.w + Xi) * 40 + n) * 2u)).v[0] = PK8(r[0] + PB.v[n], r[1] + PB.v[n + 1],                         r[2] + PB.v[n + 2], r[3] + PB.v[n + 3], r[4] + PB.v[n + 4], r[5] + PB.v[n + 5], r[6] + PB.v[n + 6], r[7] + PB.v[n + 7]); }
+#endif
 #endif
             FORB(D0)
 #if TMK
@@ -656,8 +678,13 @@ void main() {
 #define rt r
 #endif
             if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+#ifdef OSR_ACO
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(aco_b(rt[0] + MBIAS.v[n]), aco_b(rt[1] + MBIAS.v[n + 1]),
+                    aco_b(rt[2] + MBIAS.v[n + 2]), aco_b(rt[3] + MBIAS.v[n + 3]), aco_b(rt[4] + MBIAS.v[n + 4]), aco_b(rt[5] + MBIAS.v[n + 5]), aco_b(rt[6] + MBIAS.v[n + 6]), aco_b(rt[7] + MBIAS.v[n + 7]));
+#else
                 U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(rt[0] + MBIAS.v[n], rt[1] + MBIAS.v[n + 1],
                     rt[2] + MBIAS.v[n + 2], rt[3] + MBIAS.v[n + 3], rt[4] + MBIAS.v[n + 4], rt[5] + MBIAS.v[n + 5], rt[6] + MBIAS.v[n + 6], rt[7] + MBIAS.v[n + 7]);
+#endif
 #undef rt
         }
     }

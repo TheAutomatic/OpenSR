@@ -65,6 +65,9 @@ shared float16_t hu[16 * CIN];        // up input: the window's 4x4 low resoluti
 #endif
 shared float rs[64];
 
+#ifdef OSR_ACO
+float aco_b(float x) { return uintBitsToFloat(floatBitsToUint(x) | uint(p.w < 0)); }
+#endif
 const float CAP = 21.640625;
 
 void main() {
@@ -98,7 +101,7 @@ void main() {
         for (int n0 = 16 * int(wv); n0 < 4 * C; n0 += 16 * NW) {
             float ub = UB.v[n0 + int(lane & 15u)];
             MC r = CF(0.0);
-#ifndef NOUPPF
+#if !defined(NOUPPF) && !defined(OSR_ACO)
             // B05: the up weight tiles of this pass loaded together before the products (the compiler otherwise
             // waits for each load right before its product); subgroupBarrier keeps them there. Same products, order
             MB wu_[CIN / 16];
@@ -108,6 +111,17 @@ void main() {
                 MA a;
                 coopMatLoad(a, hu, AM(0, k), 16, RM);
                 r = coopMatMulAdd(a, wu_[k / 16], r);
+            }
+#elif defined(OSR_ACO) && !defined(NOUPPF)
+            [[unroll]] for (int k = 0; k < CIN; k += 32) {
+                MB w0, w1;
+                MA a0, a1;
+                GLD(w0, WU, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+                GLD(w1, WU, p.o_wf / 2 + n0 * CIN + k + 16, CIN, CM);
+                coopMatLoad(a0, hu, AM(0, k), 16, RM);
+                coopMatLoad(a1, hu, AM(0, k + 16), 16, RM);
+                r = coopMatMulAdd(a0, w0, r);
+                r = coopMatMulAdd(a1, w1, r);
             }
 #else
             [[unroll]] for (int k = 0; k < CIN; k += 16) {
@@ -131,11 +145,18 @@ void main() {
                 int q = q0 + 16 * (i >> 2) + 2 * (i & 3);
 #endif
                 float u = r[i] + ub;
+#ifdef OSR_ACO
+                u = aco_b(u);
+#endif
 #ifndef IN32
                 u = float(TOACT(u));
 #endif
                 int x = AN(q, c);
+#ifdef OSR_ACO
+                an[x] = float16_t(aco_b(u + float(an[x])));
+#else
                 an[x] = float16_t(u + float(an[x]));
+#endif
             }
         }
     }
@@ -224,7 +245,14 @@ void main() {
             const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
             for (int i = 0; i < r.length(); ++i) {
                 float z = clamp(r[i], -CAP, CAP);
+#ifdef OSR_ACO
+                precise float z2 = z * z;
+                precise float zD = z + D;
+                precise float c3z2 = C3 * z2;
+                r[i] = exp2(fma(c3z2, z, zD));
+#else
                 r[i] = exp2(z + C3 * z * z * z + D);
+#endif
             }
             tw[t] = r;
         }

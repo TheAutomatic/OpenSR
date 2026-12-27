@@ -158,8 +158,17 @@ uvec2 hl_pk4(f16vec4 v) { return uvec2(packFloat2x16(v.xy), packFloat2x16(v.zw))
 #define HlOutQ HlOutP
 #endif
 
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+// Tightened 23x24 layout for sColor (4416 B) and sDepth (2208 B, omitted when MVHI), while keeping sLum at power-of-2
+// stride 32 (3072 B) so hl_filter keeps zero-multiply addressing -> <= 9696 B LDS (<= 10 KB, 6 wg/CU on RDNA4)
+shared f16vec4 sColor[23 * 24];
+#ifndef MVHI
+shared float sDepth[23 * 24];
+#endif
+#else
 shared f16vec4 sColor[24 * 32];   // rows of 32 (24 used): a shift per index, the same index for the three arrays
 shared float sDepth[24 * 32];
+#endif
 // the tile's luma (sColor.x) for the filter, rows of 32: [row][col] at 0, [col][row] at 768, so the 3 taps along the
 // minor axis are consecutive for either major axis (constant offsets, no per-tap index multiply)
 shared float16_t sLum[2 * 24 * 32];
@@ -183,8 +192,13 @@ float hmul(float a, float b) { precise float16_t r = float16_t(a) * float16_t(b)
 // reciprocal and quotient by the hardware reciprocal (1 ulp), without the Newton step of the PTX rcp.approx
 float rcpn(float x) { return 1.0 / x; }
 float divn(float a, float b) { return a * rcpn(b); }
-// __hdiv: f32 quotient rounded to f16
+// __hdiv: f32 quotient rounded to f16 (LLPC narrows f16 inputs to v_rcp_f16 + v_mul_f16)
+#ifdef OSR_ACO
+float aco_b(float x, uint z0) { return uintBitsToFloat(floatBitsToUint(x) | z0); }
+float hdiv(float a, float b) { return float(float16_t(a) * (float16_t(1.0) / float16_t(b))); }
+#else
 float hdiv(float a, float b) { return H(a * rcpn(b)); }
+#endif
 
 // history tone map, inverse: x / (1 - x) below 0.999, exponential tail above
 float inv_tm(float x) {
@@ -200,8 +214,13 @@ float inv_tm(float x) {
 // forward tone map factor: 1 / (1 + x) below 1000, logarithmic tail above
 float fwd_tm(float x) {
     if (x < 1000.0) return rcpn(x + 1.0);
+#ifdef OSR_ACO
+    precise float l = log2(fma(x, 9.0, 1.0)) * uintBitsToFloat(0x3D9DBAC0u);
+    precise float t = l + uintBitsToFloat(0xBC4FAE29u);
+#else
     float l = log2(fma(x, 9.0, 1.0)) * uintBitsToFloat(0x3F317218u);
     float t = l * (1.0 / 9.0) + uintBitsToFloat(0xBC4FAE29u);
+#endif
     return rcpn(x) * t;
 }
 
@@ -264,6 +283,9 @@ void main() {
     // compiler turns every later read of P into a vector load waited on in place (a dozen round trips at the end)
     const uint64_t luma_o = P.luma_o, chroma_o = P.chroma_o, outp = P.outp, hidden_o = P.hidden_o, pdl = P.pdl;
     const ivec2 obase = P.obase, osize = P.osize;
+#ifdef OSR_ACO
+    const uint z0_aco = uint(P.nw < 0);
+#endif
     const int opitch = P.opitch, nw = P.nw, nh = P.nh, chw = P.chw, ofmt = P.ofmt;
 #ifdef VIEWS
     const int odirect = P.odirect;
@@ -328,14 +350,27 @@ void main() {
         float tcg = (k1 * Cg) * k;
         f16vec4 sc = f16vec4(ty_, tco, tcg, c.w);
 #endif
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+        int cd_at = hl_mul16(row, 24) + col;
+        sColor[cd_at] = sc;
+#else
         sColor[at] = sc;
+#endif
         sLum[at] = sc.x;
         sLum[768 + 33 + col * 32 + row] = sc.x;
         ivec2 dp = min(max(ivec2(col, row) + dt0, dlo), dhi);
 #if !defined(MVHI) && defined(VIEWS)
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+        sDepth[cd_at] = texelFetch(hl_views[HL_V_DEPTH], dp, 0).x;
+#else
         sDepth[at] = texelFetch(hl_views[HL_V_DEPTH], dp, 0).x;
+#endif
 #elif !defined(MVHI)
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+        sDepth[cd_at] = HlF32(hl_el(P.depth, hl_mul16(dp.y, P.pitch) + dp.x, 4u)).v[0];
+#else
         sDepth[at] = HlF32(hl_el(P.depth, hl_mul16(dp.y, P.pitch) + dp.x, 4u)).v[0];
+#endif
 #endif
     }
     barrier();
@@ -360,10 +395,17 @@ void main() {
     }
 #else
     {
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+        int si = hl_mul16(ry - t0y - 1, 24) + (rx - t0x - 1);
+        float d0 = sDepth[si];
+        float d1 = sDepth[si - 25], d4 = sDepth[si + 25];   // (-1,-1), (+1,+1)
+        float d2 = sDepth[si - 23], d3 = sDepth[si + 23];   // (+1,-1), (-1,+1)
+#else
         int si = (ry - t0y) * 32 + (rx - t0x);
         float d0 = sDepth[si];
         float d1 = sDepth[si - 33], d4 = sDepth[si + 33];   // (-1,-1), (+1,+1)
         float d2 = sDepth[si - 31], d3 = sDepth[si + 31];   // (+1,-1), (-1,+1)
+#endif
         ivec2 o = hl_dilate(d0, d1, d2, d3, d4, P.dinv != 0);
         int dxo = o.x, dyo = o.y;
         int mx0 = P.mrect.x, my0 = P.mrect.y;
@@ -552,7 +594,11 @@ void main() {
                 float x = lx4[s];
                 float kx = k2 * x;
                 float om = 1.0 - x;
+#ifdef OSR_ACO
+                tails = tails || !(x < uintBitsToFloat(0x3F7FBE88u) && kx < fma(-1000.0, x, 1000.0));
+#else
                 tails = tails || !(x < uintBitsToFloat(0x3F7FBE88u) && kx < om * 1000.0);
+#endif
                 lh[s] = kx * rcpn(fma(k2m1, x, 1.0));
             }
             if (tails) {
@@ -560,7 +606,11 @@ void main() {
                     float x = lx4[s];
                     float kx = k2 * x;
                     float om = 1.0 - x;
+#ifdef OSR_ACO
+                    if (!(x < uintBitsToFloat(0x3F7FBE88u) && kx < fma(-1000.0, x, 1000.0))) {
+#else
                     if (!(x < uintBitsToFloat(0x3F7FBE88u) && kx < om * 1000.0)) {
+#endif
                         float xe = k2 * (x * inv_tm(x));
                         lh[s] = xe * fwd_tm(xe);
                     }
@@ -599,20 +649,33 @@ void main() {
     float omage = 1.0 - age;
     float blendc = fma(cf, omage, age);         // f343
     float cf2 = cf * cf;
+#if defined(OSR_ACO) && defined(TEX_HIST) && TEX_HIST != 0
+    float agen = fma(age, fma(-cf, cf, 1.0), cf2);      // f344 (match LLPC contraction of 1 - cf*cf)
+#else
     float agen = fma(age, 1.0 - cf2, cf2);      // f344
+#endif
     float agenew = max(divn(agen, agen + 1.0), P.alphamin);
 
     // current colour: bilinear of the tile at the pixel centre (f16 arithmetic)
     float tcx = fma(pcx, P.scale.x, P.jitofs.x) - float(t0x);
     float tcy = fma(pcy, P.scale.y, P.jitofs.y) - float(t0y);
+#ifdef OSR_ACO
+    float hx = H(aco_b(tcx, z0_aco)), hy = H(aco_b(tcy, z0_aco));
+#else
     float hx = H(tcx), hy = H(tcy);
+#endif
     int bx = int(floor(hx)), by = int(floor(hy));
     float fx = hl_satn(hsub(hx, float(bx))), fy = hl_satn(hsub(hy, float(by)));
     float gx = hsub(1.0, fx), gy = hsub(1.0, fy);
     vec4 cb;
     {
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+        int si = hl_mul16(by - 1, 24) + (bx - 1);
+        vec4 q00 = vec4(sColor[si]), q10 = vec4(sColor[si + 1]), q01 = vec4(sColor[si + 24]), q11 = vec4(sColor[si + 25]);
+#else
         int si = by * 32 + bx;
         vec4 q00 = vec4(sColor[si]), q10 = vec4(sColor[si + 1]), q01 = vec4(sColor[si + 32]), q11 = vec4(sColor[si + 33]);
+#endif
         float w00 = hmul(gx, gy), w10 = hmul(fx, gy), w01 = hmul(gx, fy), w11 = hmul(fx, fy);
         cb = hfma(q11, vec4(w11), hfma(q01, vec4(w01), hfma(q10, vec4(w10), hmul(q00, vec4(w00)))));
     }
@@ -635,11 +698,24 @@ void main() {
     bool ymaj = float16BitsToUint16(e1h.x) == 0us;      // major axis = y (bit test, as the original)
 
     // the 4 luma sample positions in tile coordinates (f16)
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+    precise float fx_o = float(ox), fy_o = float(oy);
+    precise float sx0 = fma(fma(fx_o, 2.0, 0.5), P.hscale.x, P.jitofs.x) - float(t0x);
+    precise float sx1 = fma(fma(fx_o, 2.0, 1.5), P.hscale.x, P.jitofs.x) - float(t0x);
+    precise float sy0 = fma(fma(fy_o, 2.0, 0.5), P.hscale.y, P.jitofs.y) - float(t0y);
+    precise float sy1 = fma(fma(fy_o, 2.0, 1.5), P.hscale.y, P.jitofs.y) - float(t0y);
+    f16vec2 lsx = f16vec2(aco_b(sx0, z0_aco), aco_b(sx1, z0_aco)), lsy = f16vec2(aco_b(sy0, z0_aco), aco_b(sy1, z0_aco));
+#else
     precise float sx0 = fma(float(2 * ox) + 0.5, P.hscale.x, P.jitofs.x) - float(t0x);
     precise float sx1 = fma(float(2 * ox + 1) + 0.5, P.hscale.x, P.jitofs.x) - float(t0x);
     precise float sy0 = fma(float(2 * oy) + 0.5, P.hscale.y, P.jitofs.y) - float(t0y);
     precise float sy1 = fma(float(2 * oy + 1) + 0.5, P.hscale.y, P.jitofs.y) - float(t0y);
+#ifdef OSR_ACO
+    f16vec2 lsx = f16vec2(aco_b(sx0, z0_aco), aco_b(sx1, z0_aco)), lsy = f16vec2(aco_b(sy0, z0_aco), aco_b(sy1, z0_aco));
+#else
     f16vec2 lsx = f16vec2(sx0, sx1), lsy = f16vec2(sy0, sy1);
+#endif
+#endif
     f16vec2 smaj = ymaj ? lsy : lsx, smin = ymaj ? lsx : lsy;
 
     float u = ymaj ? hy : hx, v = ymaj ? hx : hy;
@@ -680,7 +756,11 @@ void main() {
     vec4 wfoot = vec4(ymaj ? wf : wf.xzyw);
     float wsum2 = hadd(hadd(wfoot.x, wfoot.z), hadd(wfoot.y, wfoot.w));
     float wavg = hmul(H(0.25), wsum2);
+#ifdef OSR_ACO
+    float bh = H(fma(aco_b(cf, z0_aco), omage, age));
+#else
     float bh = H(blendc);
+#endif
     float bh2 = hadd(H(0.1), hmul(H(0.9), bh));
     float c60 = P.hc.x, c60i = P.hc.y;
     float lo = hmul(hsub(bh, c60), c60i), hi2 = hmul(hsub(bh2, c60), c60i);
@@ -699,10 +779,20 @@ void main() {
     precise vec4 lt = fma(lnew + uintBitsToFloat(0xBF7D70A4u), vec4(1000.0), vec4(uintBitsToFloat(0x3F7D70A4u)));
     vec4 lst = max(lnew, lt);
 #if defined(TEX_HIST) && TEX_HIST != 0
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+    // Prevent ACO from hoisting 2*ox / 2*oy above hl_filter (keeps wave64 peak <= 60 VGPR -> 6 wg/CU)
+    int z_ox = int(floatBitsToUint(ycur.x) & z0_aco);
+    int ox_f = ox | z_ox, oy_f = oy | z_ox;
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox_f, 2 * oy_f), vec4(float(float16_t(lst.x)), 0.0, 0.0, 0.0));
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox_f + 1, 2 * oy_f), vec4(float(float16_t(lst.y)), 0.0, 0.0, 0.0));
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox_f, 2 * oy_f + 1), vec4(float(float16_t(lst.z)), 0.0, 0.0, 0.0));
+    imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox_f + 1, 2 * oy_f + 1), vec4(float(float16_t(lst.w)), 0.0, 0.0, 0.0));
+#else
     imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox, 2 * oy), vec4(float(float16_t(lst.x)), 0.0, 0.0, 0.0));
     imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox + 1, 2 * oy), vec4(float(float16_t(lst.y)), 0.0, 0.0, 0.0));
     imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox, 2 * oy + 1), vec4(float(float16_t(lst.z)), 0.0, 0.0, 0.0));
     imageStore(hl_outs[HL_O_LUMA], ivec2(2 * ox + 1, 2 * oy + 1), vec4(float(float16_t(lst.w)), 0.0, 0.0, 0.0));
+#endif
 #elif defined(OSR_RDNA2)
     int lw = 2 * chw;
     HlU32(hl_el(luma_o, (hl_mul16(2 * oy, lw) + 2 * ox) >> 1, 4u)).v[0] = packFloat2x16(f16vec2(lst.xy));

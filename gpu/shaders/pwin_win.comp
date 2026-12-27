@@ -38,6 +38,9 @@ layout(push_constant) uniform PC {
     uint64_t hob_, hxb_, wbt;
 } p;
 
+#ifdef OSR_ACO
+float aco_b(float x) { return uintBitsToFloat(floatBitsToUint(x) | uint(p.w < 0)); }
+#endif
 shared float16_t L[1024];   // 4 tiles of 16 x 16
 
 void main() {
@@ -113,7 +116,11 @@ void main() {
                 acc[b * NT + j] = acc[b * NT + j] + b2;
             }
         }
+#ifdef OSR_ACO
+        [[dont_unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 16) {
+#else
         [[unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 16) {
+#endif
             MA w1[NT], w2[NT];
             [[unroll]] for (int k = 0; k < NT; ++k) GLD(w1[k], WT, TT(p.o_w1, C, n0, 16 * k), 16, RM);
             MC b1;
@@ -159,7 +166,11 @@ void main() {
             }
             r = r + bf;
             if (in2)
+#ifdef OSR_ACO
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * 64 + n0 + 8 * lh) * 2u)).v[0] = PK8(aco_b(r[0]), aco_b(r[1]), aco_b(r[2]), aco_b(r[3]), aco_b(r[4]), aco_b(r[5]), aco_b(r[6]), aco_b(r[7]));
+#else
                 U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * 64 + n0 + 8 * lh) * 2u)).v[0] = PK8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+#endif
         }
     }
 }

@@ -238,6 +238,9 @@ shared float rs[64];
 #define W1L CM
 #endif
 
+#ifdef OSR_ACO
+float aco_b(float x) { return uintBitsToFloat(floatBitsToUint(x) | uint(p.w < 0)); }
+#endif
 const float CAP = 21.640625;
 
 #ifdef LDSPAD   // measurement only: LDS taken so that the 9070 runs as few workgroups per CU as an RX 6000
@@ -326,11 +329,18 @@ void main() {
                     int q = q0 + 16 * (i >> 2) + 2 * (i & 3);         // token of pixel m = 8 (l >> 4) + i
 #endif
                     float u = r[i] + ub;
+#ifdef OSR_ACO
+                    u = aco_b(u);
+#endif
 #ifndef IN32
                     u = float(TOACT(u));
 #endif
                     int x = AN(q, c);
+#ifdef OSR_ACO
+                    an[x] = float16_t(aco_b(u + float(an[x])));
+#else
                     an[x] = float16_t(u + float(an[x]));
+#endif
                 }
             }
 #else
@@ -603,7 +613,14 @@ void main() {
             const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
             for (int i = 0; i < r.length(); ++i) {
                 float z = clamp(r[i], -CAP, CAP);
+#ifdef OSR_ACO
+                precise float z2 = z * z;
+                precise float zD = z + D;
+                precise float c3z2 = C3 * z2;
+                r[i] = exp2(fma(c3z2, z, zD));
+#else
                 r[i] = exp2(z + C3 * z * z * z + D);
+#endif
             }
             tw[t] = r;
         }
@@ -841,7 +858,14 @@ void main() {
                 const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
                 for (int i = 0; i < r.length(); ++i) {
                     float z = clamp(r[i], -CAP, CAP);
+#ifdef OSR_ACO
+                    precise float z2 = z * z;
+                    precise float zD = z + D;
+                    precise float c3z2 = C3 * z2;
+                    r[i] = exp2(fma(c3z2, z, zD));
+#else
                     r[i] = exp2(z + C3 * z * z * z + D);
+#endif
                 }
             }
             coopMatStore(r, sf, (16 * s) * 64 + 16 * nt, 64, RM);
@@ -1180,7 +1204,11 @@ void main() {
 #endif
 #ifdef LIN16
     // even chunks in qkv (f16 units: the same tiles at twice the offset), odd ones in sf
+#ifdef OSR_ACO
+#define PH_ST(m_, n0_, t_) { MH _phm = (m_); if (((n0_) & 32) == 0) coopMatStore(_phm, qkv, 2 * OHT(s, t_), 2 * OHS, OL); else coopMatStore(_phm, sf, OHT(s, t_), OHS, OL); }
+#else
 #define PH_ST(m_, n0_, t_) { if (((n0_) & 32) == 0) coopMatStore(m_, qkv, 2 * OHT(s, t_), 2 * OHS, OL); else coopMatStore(m_, sf, OHT(s, t_), OHS, OL); }
+#endif
 #define PH_LD(a_, n0_, t_) { if (((n0_) & 32) == 0) coopMatLoad(a_, qkv, 2 * OHT(s, t_), 2 * OHS, RM); else coopMatLoad(a_, sf, OHT(s, t_), OHS, RM); }
 #else
 #define PH_ST(m_, n0_, t_) coopMatStore(m_, PHA, PHB(n0_) + PHT(s, t_), PHS, OL);
@@ -1421,8 +1449,13 @@ void main() {
 #define rt r
 #endif
             if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+#ifdef OSR_ACO
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(aco_b(rt[0] + MBIAS.v[n]), aco_b(rt[1] + MBIAS.v[n + 1]),
+                    aco_b(rt[2] + MBIAS.v[n + 2]), aco_b(rt[3] + MBIAS.v[n + 3]), aco_b(rt[4] + MBIAS.v[n + 4]), aco_b(rt[5] + MBIAS.v[n + 5]), aco_b(rt[6] + MBIAS.v[n + 6]), aco_b(rt[7] + MBIAS.v[n + 7]));
+#else
                 U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(rt[0] + MBIAS.v[n], rt[1] + MBIAS.v[n + 1],
                     rt[2] + MBIAS.v[n + 2], rt[3] + MBIAS.v[n + 3], rt[4] + MBIAS.v[n + 4], rt[5] + MBIAS.v[n + 5], rt[6] + MBIAS.v[n + 6], rt[7] + MBIAS.v[n + 7]);
+#endif
 #undef rt
         }
         if (false)
@@ -1444,9 +1477,15 @@ void main() {
                 int px = bx + (m & 3), py = by + (m >> 2);
                 uint e0 = g * 256u + uint(16 * m + (n - n0));
                 if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+#ifdef OSR_ACO
+                    U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(aco_b(sf[e0] + MBIAS.v[n]), aco_b(sf[e0 + 1] + MBIAS.v[n + 1]),
+                        aco_b(sf[e0 + 2] + MBIAS.v[n + 2]), aco_b(sf[e0 + 3] + MBIAS.v[n + 3]), aco_b(sf[e0 + 4] + MBIAS.v[n + 4]),
+                        aco_b(sf[e0 + 5] + MBIAS.v[n + 5]), aco_b(sf[e0 + 6] + MBIAS.v[n + 6]), aco_b(sf[e0 + 7] + MBIAS.v[n + 7]));
+#else
                     U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(sf[e0] + MBIAS.v[n], sf[e0 + 1] + MBIAS.v[n + 1],
                         sf[e0 + 2] + MBIAS.v[n + 2], sf[e0 + 3] + MBIAS.v[n + 3], sf[e0 + 4] + MBIAS.v[n + 4],
                         sf[e0 + 5] + MBIAS.v[n + 5], sf[e0 + 6] + MBIAS.v[n + 6], sf[e0 + 7] + MBIAS.v[n + 7]);
+#endif
             }
 #else
             for (int e = int(lane); e < 256; e += 32) {

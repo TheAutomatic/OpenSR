@@ -105,6 +105,54 @@ ivec2 render_px(HlInQ P, float px, float py) {
     return ivec2(hl_round(xj), hl_round(yj));
 }
 
+#ifdef OSR_ACO
+ivec2 aco_dilate(float d0, float d1, float d2, float d3, float d4, bool inv) {
+    precise float a = (d1 + d4) * 0.5;
+    precise float b = (d2 + d3) * 0.5;
+    float m = d0;
+    ivec2 o = ivec2(0);
+    if (inv) {
+        precise float t = d0 * uintBitsToFloat(0x3A83126Fu);
+        precise float at = a - t;
+        precise float bt = b - t;
+        bool act = (d0 < at || d0 < bt);
+        if (d1 > m) { m = d1; o = ivec2(-1, -1); }
+        if (d2 > m) { m = d2; o = ivec2(1, -1); }
+        if (d3 > m) { m = d3; o = ivec2(-1, 1); }
+        if (d4 > m) { o = ivec2(1, 1); }
+        return act ? o : ivec2(0);
+    } else {
+        precise float at = fma(d0, uintBitsToFloat(0x3A83126Fu), a);
+        precise float bt = fma(d0, uintBitsToFloat(0x3A83126Fu), b);
+        bool act = (d0 > at || d0 > bt);
+        if (d1 < m) { m = d1; o = ivec2(-1, -1); }
+        if (d2 < m) { m = d2; o = ivec2(1, -1); }
+        if (d3 < m) { m = d3; o = ivec2(-1, 1); }
+        if (d4 < m) { o = ivec2(1, 1); }
+        return act ? o : ivec2(0);
+    }
+}
+ivec2 aco_dilate_off(HlInQ P, int rx, int ry) {
+    int x0 = P.drect.x, y0 = P.drect.y, xm = P.drect.z, ym = P.drect.w;
+    int cx = hl_clampi(x0, rx, 0, xm), cy = hl_clampi(y0, ry, 0, ym);
+    int lx = hl_clampi(x0, rx, -1, xm), hx = hl_clampi(x0, rx, 1, xm);
+    int ly = hl_clampi(y0, ry, -1, ym), hy = hl_clampi(y0, ry, 1, ym);
+    float d0 = depth_at(P, cx, cy);
+    float d1 = depth_at(P, lx, ly), d2 = depth_at(P, hx, ly), d3 = depth_at(P, lx, hy), d4 = depth_at(P, hx, hy);
+    return aco_dilate(d0, d1, d2, d3, d4, P.dinv != 0);
+}
+vec2 aco_mv_fetch(HlInQ P, int rx, int ry, ivec2 o) {
+    int mx0 = P.mrect.x, my0 = P.mrect.y;
+    int qx = mx0 + rx + o.x, qy = my0 + ry + o.y;
+    int ix = hl_clampi(mx0, qx, 0, P.mrect.z);
+    int iy = hl_clampi(my0, qy, 0, P.mrect.w);
+    vec2 v = mv_at(P, ix, iy);
+    precise float vx = P.mvscale.x * (v.x + P.mvoff.x);
+    precise float vy = P.mvscale.y * (v.y + P.mvoff.y);
+    return vec2(vx, vy);
+}
+#endif
+
 // motion vector (output pixels) at render pixel r with depth dilation; rx / ry may come from different samples
 vec2 dilated_mv(HlInQ P, int rx, int ry) {
     int x0 = P.drect.x, y0 = P.drect.y, xm = P.drect.z, ym = P.drect.w;
@@ -142,6 +190,38 @@ vec2 mv_hi(HlInQ P, int px, int py) {
 // reciprocal and quotient by the hardware reciprocal (1 ulp), without the Newton step of the PTX rcp.approx
 float rcpn(float x) { precise float r = 1.0 / x; return r; }
 float divn(float a, float b) { precise float r = a * rcpn(b); return r; }
+
+#ifdef OSR_ACO
+vec3 hist_fetch(HlInQ P, float px, float py) {
+    precise float u = px * P.histuv.x;
+    precise float v = py * P.histuv.y;
+#if defined(TEX_HIST) && TEX_HIST != 0
+    return hl_bilin4_hw(HL_V_CHROMA, u, v).xyz;
+#else
+    return hl_bilin4(P.chroma, P.chw, P.chh, u, v).xyz;
+#endif
+}
+vec3 hist_inv_tm(vec3 h, float k3) {
+#ifdef LDR
+    return h;
+#else
+    precise float k;
+    if (h.x < uintBitsToFloat(0x3F7FBE88u)) {
+        precise float o = 1.0 - h.x;
+        k = rcpn(o);
+    } else {
+        precise float e = (h.x + uintBitsToFloat(0x3C4FAE29u)) * 9.0 * uintBitsToFloat(0x3FB8AA3Bu);
+        precise float n = exp2(e) + -1.0;
+        precise float dd = h.x * 9.0;
+        k = divn(n, dd);
+    }
+    precise float a = k3 * (h.x * k);
+    precise float b = k3 * (h.y * k);
+    precise float c = k3 * (h.z * k);
+    return vec3(a, b, c);
+#endif
+}
+#endif
 
 // inverse of the history tone map, times the exposure ratio
 vec3 hist_sample(HlInQ P, float px, float py, float k3) {
@@ -215,6 +295,15 @@ void main() {
     mv[1] = mv_hi(P, qx + 1, qy);
     mv[2] = mv_hi(P, qx, qy + 1);
     mv[3] = mv_hi(P, qx + 1, qy + 1);
+#elif defined(OSR_ACO)
+    ivec2 do0 = aco_dilate_off(P, r00.x, r00.y);
+    ivec2 do1 = aco_dilate_off(P, rx1, r00.y);
+    ivec2 do2 = aco_dilate_off(P, r00.x, ry1);
+    ivec2 do3 = aco_dilate_off(P, rx1, ry1);
+    mv[0] = aco_mv_fetch(P, r00.x, r00.y, do0);
+    mv[1] = aco_mv_fetch(P, rx1, r00.y, do1);
+    mv[2] = aco_mv_fetch(P, r00.x, ry1, do2);
+    mv[3] = aco_mv_fetch(P, rx1, ry1, do3);
 #else
     mv[0] = dilated_mv(P, r00.x, r00.y);
     mv[1] = dilated_mv(P, rx1, r00.y);
@@ -225,6 +314,23 @@ void main() {
     vec3 hist[4];
     vec2 fuv[4];
     float fcx = (float(nx) + 0.5) * 4.0, fcy = (float(ny) + 0.5) * 4.0;
+#ifdef OSR_ACO
+    vec3 hraw[4];
+    for (int s = 0; s < 4; ++s) {
+        precise float px = ((s & 1) != 0 ? cx1 : cx0) + mv[s].x;
+        precise float py = ((s & 2) != 0 ? cy1 : cy0) + mv[s].y;
+        precise float u = px * P.uvscale.x;
+        precise float v = P.uvscale.y * py;
+        invalid = invalid || out01(u, v);
+        hraw[s] = hist_fetch(P, px, py);
+        precise float fu = (fcx + mv[s].x) * P.feeduv.x;
+        precise float fv = (fcy + mv[s].y) * P.feeduv.y;
+        fuv[s] = vec2(fu, fv);
+    }
+    for (int s = 0; s < 4; ++s) {
+        hist[s] = hist_inv_tm(hraw[s], k3);
+    }
+#else
     for (int s = 0; s < 4; ++s) {
         precise float px = ((s & 1) != 0 ? cx1 : cx0) + mv[s].x;
         precise float py = ((s & 2) != 0 ? cy1 : cy0) + mv[s].y;
@@ -236,6 +342,7 @@ void main() {
         precise float fv = (fcy + mv[s].y) * P.feeduv.y;
         fuv[s] = vec2(fu, fv);
     }
+#endif
 
     // 3x3 render neighbourhood of the quad centre
     ivec2 rc = render_px(P, float(qx) + 1.0, float(qy) + 1.0);
@@ -306,6 +413,13 @@ void main() {
     precise vec3 rng = mx - mn;
     precise vec3 half_ = rng * 0.5;
     precise vec3 den = vec3(fma(rng.x, 8.0, 1.0), fma(rng.y, 8.0, 1.0), fma(rng.z, 8.0, 1.0));
+#ifdef OSR_ACO
+    int sel = 2 * j0 + 1 - j1;
+    ivec2 rp = render_px(P, float(qx + 1 - j1) + 0.5, float(qy + j0) + 0.5);
+    int px_ = hl_clampi(x0, rp.x, 0, P.crect.z), py_ = hl_clampi(y0, rp.y, 0, P.crect.w);
+    vec3 c = hl_fincol(color_at(P, px_, py_));
+    vec4 feed = hl_bilin4(P.hidden, P.nw, P.nh, fuv[sel].x, fuv[sel].y);
+#endif
     float acc = 0.0;
     for (int s = 0; s < 4; ++s) {
         vec3 h = hist[s];
@@ -325,11 +439,15 @@ void main() {
     precise float disagree = acc * 0.25;
 
     // the pixel this lane writes and its history sample
+#ifndef OSR_ACO
     int sel = 2 * j0 + 1 - j1;                                // which of the 4 samples (and motion vectors)
+#endif
     float hy = hist[sel].x;
+#ifndef OSR_ACO
     ivec2 rp = render_px(P, float(qx + 1 - j1) + 0.5, float(qy + j0) + 0.5);
     int px_ = hl_clampi(x0, rp.x, 0, P.crect.z), py_ = hl_clampi(y0, rp.y, 0, P.crect.w);
     vec3 c = hl_fincol(color_at(P, px_, py_));
+#endif
 #ifdef LDR
     float R = c.x, G = c.y, B = c.z;
 #else
@@ -338,7 +456,9 @@ void main() {
     precise float B = k1 * c.z;
 #endif
     precise float Yc = fma(B, 0.25, fma(R, 0.25, G * 0.5));
+#ifndef OSR_ACO
     vec4 feed = hl_bilin4(P.hidden, P.nw, P.nh, fuv[sel].x, fuv[sel].y);
+#endif
     float ch3 = disagree, yh = hy;
     if (invalid) { ch3 = 0.0; yh = Yc; feed = vec4(0.0); }
     // sum of the four lanes (xor 3, then xor 1, as the PTX)

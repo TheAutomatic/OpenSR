@@ -63,6 +63,17 @@ float wg_sum(float v) {
 }
 
 void main() {
+#ifdef OSR_ACO
+    if (p.mode == 2) {
+        if (gl_LocalInvocationIndex != 0u || gl_WorkGroupID.x != 0u) return;
+#ifdef VIEWS
+        wire(p.src == 1 ? texelFetch(views[8], p.org, 0).x : 0.0);
+#else
+        wire(p.src == 1 ? F32(p.expo).v[5] : 0.0);
+#endif
+        return;
+    }
+#endif
     if (p.mode == 0) {
         int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
         float v = 0.0;
@@ -91,6 +102,7 @@ void main() {
         const float a = p.mid * exp2(s * -1.4426950);
         F32(p.expo).v[6] = a;
         wire(a);
+#ifndef OSR_ACO
     } else {
         if (gl_LocalInvocationIndex != 0u || gl_WorkGroupID.x != 0u) return;
 #ifdef VIEWS
@@ -99,4 +111,7 @@ void main() {
         wire(p.src == 1 ? F32(p.expo).v[5] : 0.0);
 #endif
     }
+#else
+    }
+#endif
 }
