@@ -2,8 +2,10 @@
 OpenSR for OptiScaler 10 — 简易安装说明 (Win64 D3D12)
 ====================================================================
 
-支持显卡：AMD Radeon RX 9000 系列 (RDNA4)；实验性支持 RX 7000 / RDNA3 / RDNA3.5
-前提条件：已先安装官方 OptiScaler 10（推荐 nightly v10.0.0-pre1 5685a918 或更新版本）
+支持显卡：AMD Radeon RX 9000 系列 (RDNA 4，启用全套离线纯 ACO 管线，支持 RX 9070 / 9060 全系)；
+          实验性支持 RX 7000 / RDNA 3 / RDNA 3.5（自动使用 shaders-gfx11/，非 ACO 路径）
+前提条件：已先安装官方 OptiScaler 10（推荐 nightly v10.0.0-pre1 或更新版本）
+※ 也可使用 RedOtter 启动器一键安装与更新：https://github.com/TheAutomatic/dlss-5-amd-project
 ※ 本压缩包不包含任何 NVIDIA 专有文件或模型权重。
 
 --------------------------------------------------------------------
@@ -19,11 +21,13 @@ OpenSR for OptiScaler 10 — 简易安装说明 (Win64 D3D12)
   ├── OptiScaler/
   │   └── plugins/
   │       └── opensr-amd.asi          <-- OpenSR 插件
-  └── opensr-amd/                     <-- 着色器、语言包与许可文件（必须保留）
-      ├── shaders/                    (RDNA4 着色器)
-      ├── shaders-gfx11/              (RDNA3 / RDNA3.5 着色器)
+  └── opensr-amd/                     <-- 着色器、ACO 管线、语言包与许可文件（必须保留）
+      ├── aco/                        (仅 RDNA 4 / RX 9000 系列：gfx1201 + gfx1200 离线纯 ACO 管线)
+      ├── shaders/                    (RDNA 4 着色器)
+      ├── shaders-gfx11/              (RDNA 3 / RDNA 3.5 着色器，非 ACO)
       ├── lang/                       (多语言包：English / 简体中文 / 日本語 / 한국어 / Português (Brasil))
       │   └── fonts/                  (可选中文字体说明与 SIL OFL 许可)
+      ├── compat.json                 (RedOtter 安装器布局清单，layoutSchema 2)
       └── OpenSR_*.txt / *.md
 
 --------------------------------------------------------------------
@@ -83,4 +87,6 @@ OpenSR 需要读取玩家本机的 nvngx_dlss.dll 来加载模型权重：
   * 质量 / 平衡 / DLAA             -> Preset K（或直接用原厂 FSR 4）
 - HistoryFilter：默认关闭（走 AMD 硬件纹理采样，速度最快且画质与 N 卡几乎无差）；
   仅在需要逐 bit 对照 NVIDIA Blackwell 软件滤波时再开启。
+- PresetKExperimental（实验性极速模式，仅 RDNA 4）：默认关闭（Preset K 默认走无损纯 FP16）；
+  在插件界面勾选或在 [Plugin.opensr-amd] 中设 PresetKExperimental=true 后启用 FP8 WMMA + PDL16 + 线性域 Catmull-Rom 快速路径，可进一步提速并节省约 24 MiB 显存（4K）。
 - 许可与版权声明详见 opensr-amd/ 目录下的 OpenSR_LICENSE.txt（PolyForm Noncommercial 1.0.0）、OpenSR_NOTICE.txt、OpenSR_MIT-PERMISSION.md 与 OpenSR_THIRD_PARTY.md（本插件完全免费供非商业使用，严禁倒卖或收费分发）。

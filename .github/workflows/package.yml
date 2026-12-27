@@ -5,6 +5,8 @@ on:
   push:
     tags:
       - 'v*'
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       package_name:
@@ -13,7 +15,7 @@ on:
         default: ''
         type: string
       draft_tag:
-        description: 'Optional tag name (e.g. v0.1.5m1) to attach/create a draft prerelease without pushing a git tag'
+        description: 'Optional tag name (e.g. v0.1.6-preview) to attach/create a draft prerelease without pushing a git tag'
         required: false
         default: ''
         type: string
@@ -23,6 +25,7 @@ permissions:
 
 jobs:
   build-and-package:
+    if: github.event_name != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -138,6 +141,9 @@ jobs:
           with zipfile.ZipFile(zips[0]) as zf:
               asi_data = zf.read("OptiScaler/plugins/opensr-amd.asi")
               assert sign_pe.has_authenticode_signature(asi_data), "opensr-amd.asi is missing Authenticode signature"
+              compat = json.loads(zf.read("opensr-amd/compat.json").decode("utf-8"))
+              assert compat.get("component") == "opensr" and compat.get("layoutSchema") == 2, f"unexpected compat.json: {compat}"
+              assert compat.get("acoTargets") == ["gfx1201", "gfx1200"], f"unexpected acoTargets: {compat}"
               names = zf.namelist()
               top_rdna4 = [n for n in names if n.startswith("opensr-amd/shaders/") and n.count("/") == 2 and n.endswith(".spv")]
               spv_hashes = {f"{bar.fnv(zf.read(n)):016x}" for n in top_rdna4}
@@ -166,7 +172,7 @@ jobs:
 
   github-release:
     needs: build-and-package
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -178,7 +184,7 @@ jobs:
           name: OpenSR-OptiScaler-Package
           path: dist
 
-      - name: Publish GitHub Release
+      - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -191,12 +197,21 @@ jobs:
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*.zip dist/*.sha256 --clobber
           else
+            extra_flags=()
+            if [[ "$TAG" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" dist/*.zip dist/*.sha256 \
               --draft \
+              "${extra_flags[@]}" \
               --title "OpenSR ${TAG} (OptiScaler Plugin)" \
               --generate-notes
           fi
 
+  sync-redotter-manifest:
+    if: github.event_name == 'release' && github.event.action == 'published' && !github.event.release.draft
+    runs-on: ubuntu-24.04
+    steps:
       - name: Notify RedOtter manifest sync
         continue-on-error: true
         env:

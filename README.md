@@ -1,104 +1,112 @@
-# OpenSR-ASI (`opensr-amd.asi`)
-
-English | [简体中文](README.zh-CN.md) | [Português (Brasil)](README.pt-BR.md)
+<div align="center">
+  <h1>OpenSR-ACO</h1>
+  <p>AMD Radeon DLSS 超分辨率插件（RDNA 4 纯 ACO 优化版）</p>
+  <p>
+    <a href="https://github.com/TheAutomatic/OpenSR-ACO/releases"><img src="https://img.shields.io/github/v/release/TheAutomatic/OpenSR-ACO?include_prereleases&label=Release&color=007ec6" alt="Release" /></a>
+    <a href="https://github.com/TheAutomatic/OpenSR-ACO/releases"><img src="https://img.shields.io/github/downloads/TheAutomatic/OpenSR-ACO/total?label=Downloads&color=4c1" alt="Downloads" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64-555555" alt="Platform: Windows x64" />
+    <img src="https://img.shields.io/badge/GPU-AMD%20RDNA%204%20(ACO)%20%7C%20RDNA%203%2F3.5-ED1C24" alt="GPU: AMD RDNA 4 (ACO) | RDNA 3/3.5" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial-007ec6" alt="License: PolyForm Noncommercial" /></a>
+  </p>
+  <p><strong>简体中文</strong> · <a href="README.en.md">English</a> · <a href="README.pt-BR.md">Português (Brasil)</a></p>
+</div>
 
 > [!IMPORTANT]
-> **Source-Available · Completely Free · No Resale or Stripped Attribution**: Original works, modifications, the standalone ASI plugin (`opensr-amd.asi`), packaging tools, and compiled release binaries by `TheAutomatic` in this repository are licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)** for personal, noncommercial use only—commercial resale, paid bundles/groups/downloads, and paid installation/tuning services are strictly prohibited. **Noncommercial forks and derivative works must comply with [NOTICE](NOTICE)**: you may credit your own modifications, but MUST preserve attribution for the original author (`TheAutomatic`), all upstream authors (including [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR), [TheAutomatic/OpenRR-ASI](https://github.com/TheAutomatic/OpenRR-ASI), and [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)), the official repository URL (`https://github.com/TheAutomatic/OpenSR`), and all `Required Notice:` lines; stripping attribution or altering binary metadata/version numbers to claim original authorship is prohibited. If you paid for this software, request a refund immediately! See [License](#license).
+> **源码公开 · 完全免费 · 严禁倒卖与抹除署名**
+> - **非商业免费授权**：本仓库由 `TheAutomatic` 编写/修改的代码、构建与离线 ACO 工具链及编译发行产物基于 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 授权，仅限个人非商业使用；**严禁有偿售卖、收费整合包/网盘/群分发或付费代安装/代调试**（如付费购买请立即申请退款并举报卖家！）。
+> - **二改须保留署名**：二次修改与衍生分发须严格遵守 **[NOTICE](NOTICE)**——允许署二改作者名，但必须完整保留原始作者（`TheAutomatic`）与全部上游作者（[OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR)、[TheAutomatic/OtterRR](https://github.com/TheAutomatic/OtterRR)、[mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD) 等）署名、官方仓库链接及 `Required Notice:` 声明，严禁移除署名或篡改二进制信息/版本号冒充原创。详见[许可证](#许可证)。
 
-This repository (`https://github.com/TheAutomatic/OpenSR`, **`asi-plugin`** branch) is a **standalone pure-ASI plugin fork** of [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR) targeting **official, unmodified [OptiScaler](https://github.com/optiscaler/OptiScaler) v0.10 nightly** (`opensr-amd.asi`, with no external `OpenSrRuntime.dll`). It runs NVIDIA DLSS Super Resolution networks (Presets K, L, and M) on AMD Radeon RX 9000 series (RDNA4) and, experimentally, RX 7000 / RDNA3 / RDNA3.5 GPUs in D3D12 games.
+本项目基于 [Matheus Ferreira (`@MatheusFerreiraS`)](https://github.com/MatheusFerreiraS) 的上游 **[OpenSR](https://github.com/OpenNeuralRendering/OpenSR)**（面向官方 **[OptiScaler](https://github.com/optiscaler/OptiScaler)** 的原生 `.asi` 插件），配套 **[RedOtter](https://github.com/TheAutomatic/dlss-5-amd-project)** 开箱即用。本仓库相对上游做了定向优化，**重点在于 RDNA 4 全套计算内核离线转写 Mesa ACO 及性能调优**。
 
-For background on OpenSR's upstream clean-room kernels, network architecture, and original benchmark methodology, see [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR).
+> 基础网络实现、功能演进与各版本详细改动请直接参阅上游仓库：**[OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR)**。
 
-## What This Fork Implements
+---
 
-- **Single self-contained `opensr-amd.asi` plugin**: Statically compiles the OpenSR runtime into a single MinGW-w64 `.asi` binary with zero external `OpenSrRuntime.dll` dependency and 20 lazy-resolved Vulkan entry points. Registers natively via OptiScaler Plugin API v3 (`OptiPluginInit` -> `RegisterProvider("OpenSR", OptiProvider_Dlss)` + `PLUGINS -> OpenSR` tab), stores settings cleanly via host `[Plugin.opensr-amd]` in `OptiScaler.ini`, and removes legacy MinHook NGX interception and the standalone sidebar overlay.
-- **P0/P1 lifecycle & platform hardening**: UTF-8 wide Win32 path handling (`CP_UTF8` -> `WCHAR`), `create_carrier_root_signature()`, `D3DKMTQueryAdapterInfo` anti-spoofing real-LUID AMD detection, real `ID3D12Fence`-backed GPU retirement proof with exit-state guards (no detached sleep teardown), PE/ELF bounds validation, and dual-architecture staging for both RDNA4 (`opensr-amd/shaders/`, 223 SPIR-V kernels) and RDNA3/3.5 (`opensr-amd/shaders-gfx11/`, 172 SPIR-V kernels + `rdna3.txt`).
-- **`R9G9B9E5_SHAREDEXP` (DXGI 67) & Tier 1 cache optimizations**: Zero-copy SRV direct read + hardware typed UAV direct write with bit-exact software `osr_ingest`/`pack_rgb9e5` fallback across Presets K, L, and M (including odd dimensions, HDR, and multi-mip subresource guards); zero-allocation `ModelRrl::evaluate()` hot path, `(content SHA-256 + preset + device instance)` `SharedWeights` isolation, LUID + device/compiler-identity `tlay_probe()` cache invalidation, and single-batch coalesced weight uploads.
-- **RDNA4 Preset M / L performance optimizations**: Wave64 `post`/`down` shaders, `MFUSE=2` `stage_xf2` weight sharing, lossless `HEADM` even/odd deduplication, per-resource `AccessTracker` barrier coalescing, PAL ELF swizzled `Texture2D` + hardware 5-tap `textureLod` history sampling, and `rrl_down` 6B/texel LDS packing. Measured on RX 9070 XT (`nvngx_dlss.dll 310.9.1.0`): **4K Perf M `-12.2%`**, **4K UPerf M `-16.8%`**, **4K Perf L `-9.0%`**, while `HistoryFilter=1` remains bit-exact (`999.00 dB`) at **`-6.7%`** (see [docs/opensr-m-perf-optimization-plan.md](docs/opensr-m-perf-optimization-plan.md)).
-- **OpenRR-aligned zero-hook multi-language UI**: Ships `English`, `简体中文` (`zh-CN`), `日本語` (`ja`), `한국어` (`ko`), and `Português (Brasil)` (`pt-BR`) with Windows UI auto-detection, safe English fallback when OptiScaler lacks a CJK font, and a one-click **`Configure CJK Font in OptiScaler.ini`** button in `PLUGINS -> OpenSR`.
+## 相对上游的主要优化
 
-## Requirements
+- **⚡ RDNA 4（RX 9000 系列）全套纯 ACO 离线管线 + 模板 ELF 拼接**<br>
+  全部 356 个 RDNA 4 着色器通过离线 Mesa ACO 预编译打包，同时包含 **`gfx1201`（RX 9070 / 9070 XT 等）** 与 **`gfx1200`（RX 9060 / 9060 XT 等）** 两套机器码（运行时按显卡自动匹配，**未锁定特定型号**）。通过模板 ELF 拼接实现**冷启动零逐核 LLPC 编译**，RX 9070 XT 空缓存冷启动较原版提速 **6×–29×**。
 
-- **OptiScaler**: Official **OptiScaler v0.10 nightly** supporting Plugin API v3 (`RegisterProvider` / `RegisterTab`, verified against `v10.0.0-pre1_20261129_5685a918`).
-- **GPU**: AMD Radeon RX 9000 series (RDNA4). RX 7000 / RDNA3 / RDNA3.5 GPUs are experimentally supported via `opensr-amd/shaders-gfx11/`. RX 6000 and older are not supported.
-- **Driver**: Current AMD Adrenalin driver on Windows 64-bit.
-- **Game**: D3D12 game supporting DLSS Super Resolution.
-- **User-supplied `nvngx_dlss.dll`**: `310.5.3` or newer for Presets K, L, and M (`310.2.1` / `310.3.0` support K only; `310.1` and `2.x` are rejected). This repository and its release packages do **not** include any NVIDIA binaries or model weights.
+- **🎯 Preset K / L / M 全线 ACO 内核调优（100% 逐比特一致）**<br>
+  在严格保持与原版逐比特一致（`0-ULP`）的前提下，对 Preset K、L、M 全部热路径算子完成 ACO 专项调优。RX 9070 XT 稳态实测较原版 LLPC 提速：**Preset K（纯 FP16）+4.0%–8.0%**、**Preset L +2.0%–2.5%**、**Preset M +2.7%–3.2%**。
 
-## Install and Use
+- **🛡️ RDNA 3 兼容加固与运行时精简**<br>
+  新增构建期二进制 `SPV_EXT_float8` 零泄漏扫描并清理 `shaders-gfx11/` 的 FP8 泄漏核，同步收敛冗余核预加载与 Vulkan 查询重置范围。
 
-1. Install official **OptiScaler v0.10 nightly** into your game's main executable directory (where `OptiScaler.dll` or its renamed proxy such as `dxgi.dll` lives).
-2. Extract the release package next to `OptiScaler.dll` / `dxgi.dll`:
-   ```text
-   <Game Directory>/
-   ├── dxgi.dll                  (OptiScaler v0.10 nightly)
-   ├── OptiScaler.ini
-   ├── OptiScaler/
-   │   └── plugins/
-   │       └── opensr-amd.asi    (OpenSR standalone plugin)
-   └── opensr-amd/               (required shaders, languages & legal notices)
-       ├── shaders/              (RDNA4 SPIR-V + aco.txt)
-       ├── shaders-gfx11/        (RDNA3 / RDNA3.5 SPIR-V + rdna3.txt)
-       ├── lang/                 (English, zh-CN, ja, ko, pt-BR + fonts/)
-       └── OpenSR_*.txt / *.md
-   ```
-3. In `OptiScaler.ini`, enable ASI plugins and select OpenSR as the DX12 upscaler:
-   ```ini
-   [Plugins]
-   LoadAsiPlugins=true
+- **🧪 Preset K 默认纯 FP16 无损与可选实验极速档**<br>
+  RDNA 4 下 Preset K 默认启用纯 FP16 无损路径（`0-ULP`）；提供默认关闭的 `Experimental Fast Mode (Preset K)`（`[Plugin.opensr-amd] PresetKExperimental = true`）开关，按需启用 FP8 WMMA、折叠 16 通道 PDL 头（`PDL16`）与线性域 Catmull-Rom 快速路径，RX 9070 XT 实测可额外提速 **+10.2%–13.2%** 并节省约 **24 MiB** 显存（4K）。
 
-   [Upscalers]
-   Dx12Upscaler=OpenSR
-   ```
-4. **`nvngx_dlss.dll` lookup**: If the game already includes `nvngx_dlss.dll` 310.5.3+ (beside the game `.exe`, `OptiScaler.dll`, or inside engine plugin subfolders), OpenSR finds it automatically. If the game ships an older DLL (or none), place your legitimate copy of `nvngx_dlss.dll` 310.5.3+ at `opensr-amd/nvngx_dlss.dll`—this takes priority without overwriting original game files.
-5. Press **Insert** in game to open OptiScaler's menu -> **PLUGINS -> OpenSR** to configure Preset (`Auto` / `K` / `L` / `M`), `Fast Profile`, `RTX History Filter`, `Auto Exposure`, `Language`, and one-click CJK font setup.
+> [!NOTE]
+> **硬件适用范围说明**：离线纯 ACO 管线**仅适用于 AMD RDNA 4（Radeon RX 9000 系列，涵盖 RX 9070 / 9060 等全系显卡）**；AMD RX 7000 / RDNA 3 / 3.5 显卡会自动切换至独立的 `shaders-gfx11/`（FP16 WMMA，非 ACO）路径运行，RX 6000 及更早架构不在本发行包支持范围内。
 
-### Settings (`[Plugin.opensr-amd]` in `OptiScaler.ini`)
+---
 
-| Option | Values | Description |
-|---|---|---|
-| `Enabled` | `true` (default), `false` | Registers OpenSR as an OptiScaler DX12 DLSS provider (restart required when toggling) |
-| `Preset` | `auto` (default), `K`, `L`, `M` | `K` is lightest; `L` and `M` are RRLite presets (sharper, more GPU time); `auto` follows the game / OptiScaler hint |
-| `Fast` | `true` (default), `false` | Uses the faster RRLite kernel profile for Presets L / M (`false` = exact profile) |
-| `HistoryFilter` | `false` (default), `true` | `false` uses the faster hardware/fast history filter; `true` runs the measured RTX software history filter |
-| `AutoExposure` | `auto` (default), `true`, `false` | Controls DLSS auto-exposure (`auto` follows the game's `InitFlags`) |
-| `Language` | `auto` (default), `en`, `zh-CN`, `ja`, `ko`, `pt-BR` | UI language (`auto` follows Windows UI language) |
+## 安装与使用
 
-## Building (`asi-plugin`)
+### 方式一：使用 RedOtter 图形化启动器一键安装（推荐）
 
-Requires `x86_64-w64-mingw32-g++`, `python3`, and `glslangValidator` (e.g. Ubuntu / WSL):
+推荐使用 **[RedOtter (`dlss-5-amd-project`)](https://github.com/TheAutomatic/dlss-5-amd-project)** 一键完成 OpenSR 部署、更新与校验。
 
-```bash
-OPENSR_CLEAN_STAGE=1 bash asi/build/build_asi.sh
+### 方式二：手动解压安装
+
+1. 确保游戏主程序目录已安装官方 **OptiScaler Nightly（v0.10+，支持 Plugin API v3）**。
+2. 将发布包解压至 `OptiScaler.dll` / `dxgi.dll` 同级目录（覆盖升级前建议先清理旧的 `opensr-amd/shaders/`、`opensr-amd/shaders-gfx11/` 与 `opensr-amd/aco/`）：
+
+```text
+<游戏主程序目录>/
+├── dxgi.dll                        # 官方 OptiScaler Nightly (v0.10+)
+├── OptiScaler.ini
+├── OptiScaler/
+│   └── plugins/
+│       └── opensr-amd.asi          # OpenSR 插件
+└── opensr-amd/                     # 着色器、ACO 管线、语言包与许可文件（必须保留）
+    ├── aco/                        # RDNA 4 (RX 9000 系列) 离线纯 ACO 管线 (gfx1201 / gfx1200)
+    ├── shaders/                    # RDNA 4 着色器
+    ├── shaders-gfx11/              # RDNA 3 / 3.5 着色器（非 ACO）
+    ├── lang/                       # English / 简体中文 / 日本語 / 한국어 / pt-BR + fonts/
+    ├── compat.json                 # RedOtter 布局清单 (layoutSchema 2)
+    └── OpenSR_*.txt / *.md
 ```
 
-The self-contained output is staged to `build/asi/stage/` (`OptiScaler/plugins/opensr-amd.asi`, `opensr-amd/shaders/`, `opensr-amd/shaders-gfx11/`, `opensr-amd/lang/`, and all legal notices), with detached debug symbols in `build/asi/opensr-amd.debug` and test suites (`test_opensr_units.exe`, `test_stage_b.exe`, `test_optiscaler_harness.exe`) in `build/asi/`.
+3. 在 `OptiScaler.ini` 中启用 ASI 插件并选择 OpenSR：
 
-## Known Limits
+```ini
+[Plugins]
+LoadAsiPlugins=true
 
-- Win64 D3D12 only (Vulkan and D3D11 are not supported).
-- OpenSR is not used when render resolution exceeds output resolution.
-- RDNA3 / RDNA3.5 (`shaders-gfx11/`) support is experimental and limited by hardware FP16 matrix throughput (no FP8).
+[Upscalers]
+Dx12Upscaler=OpenSR
+```
 
-## Related Projects
+4. **`nvngx_dlss.dll` 说明**：预设 K / L / M 需用户自备合法的 `nvngx_dlss.dll`（`310.5.3` 及以上；游戏目录已有新版时会自动识别，否则放入 `opensr-amd/nvngx_dlss.dll` 即可优先加载）。本仓库与发布包**不包含**任何 NVIDIA 文件或模型权重。
+5. 游戏内按 `Insert` → **`PLUGINS -> OpenSR`** 即可切换 Preset（`Auto` / `K` / `L` / `M`）、界面语言及一键配置中文字体。
 
-- [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR): Upstream OpenSR repository (Matheus Ferreira / OpenNR).
-- [TheAutomatic/OpenRR-ASI](https://github.com/TheAutomatic/OpenRR-ASI): Standalone OptiScaler ASI plugin fork for DLSS Ray Reconstruction on AMD.
-- [TheAutomatic/OpenFG](https://github.com/TheAutomatic/OpenFG): Standalone OptiScaler ASI plugin fork for DLSS Frame Generation on AMD.
-- [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD): PAL binary parser and ASI shell reference.
+---
 
-## License
+## 从源码构建
 
-### Free Distribution, Anti-Resale & Attribution Requirements
-This fork is **permanently free** for personal, educational, research, and other noncommercial uses. **Commercial resale, paid redistribution, paid bundles/downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!**
+Linux / WSL（需 `x86_64-w64-mingw32-g++`、`python3`、`glslangValidator` 及 `asi/build/ci/prepare_ci_deps.sh` 准备的 Mesa 26.3.3 离线捕获环境）：
 
-Noncommercial forks, repackages, and derivative works **must comply with [NOTICE](NOTICE)**: you may credit your own modifications, but MUST preserve original author attribution (`TheAutomatic`), all upstream copyright notices, the official repository URL, and all `Required Notice:` lines intact. Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.
+```bash
+OPENSR_CLEAN_STAGE=1 OPENSR_BUILD_ACO=1 OPENSR_PACKAGE_ZIP=1 bash asi/build/build_asi.sh
+```
 
-This project **does not welcome or license** Anthropic, PBC, its affiliates, employees, crawlers (including ClaudeBot), or models/services to access, scrape, or train on this repository; see [NOTICE](NOTICE) for full terms.
+---
 
-### License Scope & Upstream Attributions
-- **[This repository (TheAutomatic/OpenSR, `asi-plugin`)](https://github.com/TheAutomatic/OpenSR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see [NOTICE](NOTICE)): OpenSR-ASI modifications, standalone ASI plugin (`opensr-amd.asi`), build/packaging tooling, and compiled release binaries.
-- **[Upstream OpenSR (OpenNeuralRendering/OpenSR)](https://github.com/OpenNeuralRendering/OpenSR)** — Copyright (c) 2026 OpenNR: used, modified, and sublicensed by `TheAutomatic` under MIT terms pursuant to the named permission grant in [`MIT-PERMISSION.md`](MIT-PERMISSION.md) (preserved unmodified). That named MIT grant applies solely to `TheAutomatic` and `mochizuki0323` and does not grant MIT or commercial rights to third parties from this repository; unmodified upstream OpenSR is distributed by upstream under `GPL-3.0-or-later`.
-- **Third-Party Components** (`mochizuki0323/DLSSNR-AMD`, OptiScaler Plugin SDK, MinHook 1.3.4 + HDE, Khronos Vulkan-Headers, Mesa RADV/ACO, Google Noto Sans CJK SC) retain their respective open-source licenses; see [NOTICE](NOTICE) and [`THIRD_PARTY.md`](THIRD_PARTY.md).
+## 相关项目
 
-> This repository and its release archives contain **zero** proprietary NVIDIA binaries (such as `nvngx_dlss.dll`), extracted neural network weights, or OptiScaler binaries. NVIDIA, DLSS, and AMD Radeon are trademarks of their respective owners; this project is unofficial and unaffiliated with NVIDIA, AMD, or OptiScaler.
+- [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR)：上游 OpenSR 原仓库（基础功能与版本变更日志）。
+- [TheAutomatic/OtterRR](https://github.com/TheAutomatic/OtterRR)：AMD Radeon 光线重建（Ray Reconstruction）OptiScaler 插件。
+- [TheAutomatic/dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-project)：RedOtter 图形化一键安装与管理启动器。
+- [TheAutomatic/OpenFG](https://github.com/TheAutomatic/OpenFG)：AMD Radeon DLSS 帧生成（Frame Generation）OptiScaler 插件。
+- [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)：PAL 二进制解析与 ASI 外壳参考项目。
+
+---
+
+## 许可证
+
+- **本仓库新增修改、离线 ACO 构建与打包工具链及编译发行产物** — **[PolyForm Noncommercial License 1.0.0](LICENSE)**（详见 **[NOTICE](NOTICE)**）：永久免费供个人非商业使用，严禁商业倒卖或抹除署名；本仓库不向 Anthropic, PBC 及其关联方、爬虫或模型/服务授予任何许可（见 [NOTICE](NOTICE)）。
+- **上游 OpenSR**（[OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR)，Copyright (c) 2026 OpenNR）— `TheAutomatic` 依据 [`MIT-PERMISSION.md`](MIT-PERMISSION.md) 中具名 MIT 授权使用、修改并再许可（该具名授权不向第三方授予 MIT 或商业许可；未修改上游代码由上游按 `GPL-3.0-or-later` 分发）。
+- **第三方开源组件**（`DLSSNR-AMD`、OptiScaler Plugin SDK、MinHook、Khronos Vulkan-Headers、Mesa RADV/ACO、Noto Sans CJK SC 等）保留各自开源许可，详见 [`THIRD_PARTY.md`](THIRD_PARTY.md)。
+
+> 本仓库与发布包不包含任何 NVIDIA 专有二进制文件、模型权重或 OptiScaler 二进制文件。NVIDIA、DLSS 与 AMD Radeon 商标归各自所有者所有；本项目为非官方社区插件。

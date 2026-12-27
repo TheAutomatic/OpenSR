@@ -1,104 +1,112 @@
-# OpenSR-ASI (`opensr-amd.asi`)
-
-[English](README.md) | [简体中文](README.zh-CN.md) | Português (Brasil)
+<div align="center">
+  <h1>OpenSR-ACO</h1>
+  <p>Plugin DLSS Super Resolution para AMD Radeon (Edição RDNA 4 Pure-ACO)</p>
+  <p>
+    <a href="https://github.com/TheAutomatic/OpenSR-ACO/releases"><img src="https://img.shields.io/github/v/release/TheAutomatic/OpenSR-ACO?include_prereleases&label=Release&color=007ec6" alt="Release" /></a>
+    <a href="https://github.com/TheAutomatic/OpenSR-ACO/releases"><img src="https://img.shields.io/github/downloads/TheAutomatic/OpenSR-ACO/total?label=Downloads&color=4c1" alt="Downloads" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64-555555" alt="Platform: Windows x64" />
+    <img src="https://img.shields.io/badge/GPU-AMD%20RDNA%204%20(ACO)%20%7C%20RDNA%203%2F3.5-ED1C24" alt="GPU: AMD RDNA 4 (ACO) | RDNA 3/3.5" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial-007ec6" alt="License: PolyForm Noncommercial" /></a>
+  </p>
+  <p><a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <strong>Português (Brasil)</strong></p>
+</div>
 
 > [!IMPORTANT]
-> **Código Aberto para Uso Não Comercial · Totalmente Gratuito · Proibida Revenda ou Remoção de Créditos**: Os trabalhos originais, modificações, o plugin ASI autônomo (`opensr-amd.asi`), ferramentas de empacotamento e binários compilados por `TheAutomatic` neste repositório são licenciados sob a **[PolyForm Noncommercial License 1.0.0](LICENSE)** apenas para uso pessoal e não comercial — revenda comercial, pacotes/grupos/downloads pagos e serviços pagos de instalação ou configuração são estritamente proibidos. **Forks e obras derivadas não comerciais devem cumprir [NOTICE](NOTICE)**: você pode creditar suas próprias alterações, mas DEVE preservar a atribuição ao autor original (`TheAutomatic`), a todos os autores upstream ([OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR), [TheAutomatic/OpenRR-ASI](https://github.com/TheAutomatic/OpenRR-ASI) e [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)), o URL oficial do repositório (`https://github.com/TheAutomatic/OpenSR`) e todas as linhas `Required Notice:`. Se você pagou por este software, peça reembolso imediatamente! Veja [Licença](#licença).
+> **Código disponível · Totalmente gratuito · Proibida revenda ou remoção de créditos**
+> - **Licença gratuita e não comercial**: O código, o ferramental de build/empacotamento ACO offline e os binários compilados escritos ou modificados por `TheAutomatic` neste repositório são licenciados sob a **[PolyForm Noncommercial License 1.0.0](LICENSE)** apenas para uso pessoal e não comercial — **revenda comercial, pacotes/grupos/downloads pagos e serviços pagos de instalação ou ajuste são estritamente proibidos** (se você pagou por este software, peça reembolso imediatamente!).
+> - **Créditos obrigatórios em forks**: Modificações não comerciais e distribuições derivadas DEVEM cumprir o **[NOTICE](NOTICE)** — você pode creditar suas próprias alterações, mas DEVE preservar os créditos do autor original (`TheAutomatic`), de todos os autores upstream ([OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR), [TheAutomatic/OtterRR](https://github.com/TheAutomatic/OtterRR), [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD), etc.), o link do repositório oficial e todas as linhas `Required Notice:`. É proibido remover créditos ou alterar metadados/versões binárias para reivindicar autoria original. Veja [Licença](#licença).
 
-Este repositório (`https://github.com/TheAutomatic/OpenSR`, branch **`asi-plugin`**) é um **fork de plugin ASI puro e autônomo** de [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR) voltado ao **[OptiScaler](https://github.com/optiscaler/OptiScaler) v0.10 nightly oficial e sem modificações** (`opensr-amd.asi`, sem `OpenSrRuntime.dll` externo). Ele executa as redes NVIDIA DLSS Super Resolution (presets K, L e M) em GPUs AMD Radeon RX 9000 (RDNA4) e, experimentalmente, RX 7000 / RDNA3 / RDNA3.5 em jogos D3D12.
+Baseado no projeto upstream **[OpenSR](https://github.com/OpenNeuralRendering/OpenSR)** de [Matheus Ferreira (`@MatheusFerreiraS`)](https://github.com/MatheusFerreiraS) (plugin `.asi` nativo para o **[OptiScaler](https://github.com/optiscaler/OptiScaler)** oficial, pronto para uso com o **[RedOtter](https://github.com/TheAutomatic/dlss-5-amd-project)**), este repositório aplica otimizações direcionadas — **com foco na conversão dos kernels de computação RDNA 4 para Mesa ACO offline e ajuste de desempenho**.
 
-Para detalhes sobre os kernels clean-room do OpenSR upstream, arquitetura das redes e metodologia original de benchmark, consulte [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR).
+> Para recursos de base, detalhes de arquitetura e changelogs de versão do upstream, consulte diretamente **[OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR)**.
 
-## O Que Este Fork Implementa
+---
 
-- **Plugin `opensr-amd.asi` único e autônomo**: Compila estaticamente o runtime do OpenSR em um único binário `.asi` via MinGW-w64, sem dependência externa de `OpenSrRuntime.dll` e com 20 pontos de entrada Vulkan resolvidos sob demanda. Registra-se nativamente pela OptiScaler Plugin API v3 (`OptiPluginInit` -> `RegisterProvider("OpenSR", OptiProvider_Dlss)` + aba `PLUGINS -> OpenSR`), salva configurações via host `[Plugin.opensr-amd]` em `OptiScaler.ini` e remove a interceptação NGX legada com MinHook e a barra lateral antiga.
-- **Reforços P0/P1 de ciclo de vida e plataforma**: Caminhos Win32 UTF-8 wide (`CP_UTF8` -> `WCHAR`), `create_carrier_root_signature()`, detecção AMD real por LUID via `D3DKMTQueryAdapterInfo` (resistente a spoofing), prova real de conclusão de GPU via `ID3D12Fence` com proteções de encerramento de processo, validação de limites PE/ELF e empacotamento duplo RDNA4 (`opensr-amd/shaders/`, 223 kernels SPIR-V) + RDNA3/3.5 (`opensr-amd/shaders-gfx11/`, 172 kernels SPIR-V + `rdna3.txt`).
-- **Suporte a `R9G9B9E5_SHAREDEXP` (DXGI 67) e otimizações de cache Tier 1**: Leitura direta SRV zero-copy + escrita direta por typed UAV em hardware com fallback bit-exato em software (`osr_ingest`/`pack_rgb9e5`) para Presets K, L e M (incluindo dimensões ímpares, HDR e proteção multi-mip); caminho quente `ModelRrl::evaluate()` sem alocações, isolamento de `SharedWeights` por `(SHA-256 do conteúdo + preset + instância do dispositivo)`, invalidação de `tlay_probe()` por LUID/dispositivo/compilador e uploads de pesos agrupados em lote único.
-- **Otimizações de desempenho RDNA4 para Presets M / L**: Shaders `post`/`down` em Wave64, compartilhamento de pesos `stage_xf2` (`MFUSE=2`), deduplicação sem perdas de `HEADM`, agrupamento de barreiras `AccessTracker` por recurso, histórico em `Texture2D` swizzled via PAL ELF + amostragem linear em hardware 5-tap `textureLod`, e empacotamento LDS de 6B/texel em `rrl_down`. Medido na RX 9070 XT (`nvngx_dlss.dll 310.9.1.0`): **4K Perf M `-12,2%`**, **4K UPerf M `-16,8%`**, **4K Perf L `-9,0%`**, preservando `HistoryFilter=1` bit-exato (`999,00 dB`) em **`-6,7%`** (veja [docs/opensr-m-perf-optimization-plan.md](docs/opensr-m-perf-optimization-plan.md)).
-- **Interface multilíngue zero-hook alinhada ao OpenRR**: Inclui `English`, `简体中文` (`zh-CN`), `日本語` (`ja`), `한국어` (`ko`) e `Português (Brasil)` (`pt-BR`) com detecção automática do idioma do Windows, fallback seguro para inglês quando o OptiScaler não possui fonte CJK e botão de um clique **`Configure CJK Font in OptiScaler.ini`** em `PLUGINS -> OpenSR`.
+## Principais otimizações sobre o upstream
 
-## Requisitos
+- **⚡ Pipeline Pure-ACO offline completo para RDNA 4 (série RX 9000) e template-ELF splicing**<br>
+  Todos os 356 kernels de computação RDNA 4 são compilados offline com Mesa ACO fixado tanto para **`gfx1201` (RX 9070 / 9070 XT, etc.)** quanto para **`gfx1200` (RX 9060 / 9060 XT, etc.)**, com seleção automática em tempo de execução (**sem trava para um único modelo**). O template-ELF splicing elimina a compilação LLPC por shader na inicialização em RDNA 4 (**cold start 6×–29× mais rápido** na RX 9070 XT).
 
-- **OptiScaler**: **OptiScaler v0.10 nightly** oficial com suporte à Plugin API v3 (`RegisterProvider` / `RegisterTab`, validado em `v10.0.0-pre1_20261129_5685a918`).
-- **GPU**: AMD Radeon série RX 9000 (RDNA4). GPUs RX 7000 / RDNA3 / RDNA3.5 têm suporte experimental via `opensr-amd/shaders-gfx11/`. RX 6000 e anteriores não são suportadas.
-- **Driver**: Driver AMD Adrenalin recente no Windows 64 bits.
-- **Jogo**: Jogo D3D12 com suporte a DLSS Super Resolution.
-- **`nvngx_dlss.dll` fornecido pelo usuário**: Versão `310.5.3` ou mais nova para Presets K, L e M (`310.2.1` / `310.3.0` suportam apenas K; `310.1` e `2.x` são recusados). Este repositório e seus pacotes **não** incluem nenhum binário ou peso da NVIDIA.
+- **🎯 Ajuste de kernels ACO bit-exato nos Presets K, L e M**<br>
+  Todos os kernels críticos dos Presets K, L e M são ajustados para ACO mantendo paridade estrita **`0-ULP` bit-exata** com o LLPC upstream. Ganhos em regime permanente vs LLPC na RX 9070 XT: **Preset K (FP16 puro) +4.0%–8.0%**, **Preset L +2.0%–2.5%**, **Preset M +2.7%–3.2%**.
 
-## Instalação e Uso
+- **🛡️ Endurecimento RDNA 3 e limpezas de runtime**<br>
+  Adiciona verificação binária de zero vazamento de `SPV_EXT_float8` no build e remove shaders FP8 vazados de `shaders-gfx11/`, além de reduzir pré-carregamentos inalcançáveis e resets redundantes de queries Vulkan.
 
-1. Instale o **OptiScaler v0.10 nightly** oficial na pasta do executável principal do jogo (onde fica `OptiScaler.dll` ou o proxy renomeado, como `dxgi.dll`).
-2. Extraia o pacote de lançamento ao lado de `OptiScaler.dll` / `dxgi.dll`:
-   ```text
-   <Pasta do Jogo>/
-   ├── dxgi.dll                  (OptiScaler v0.10 nightly)
-   ├── OptiScaler.ini
-   ├── OptiScaler/
-   │   └── plugins/
-   │       └── opensr-amd.asi    (Plugin autônomo OpenSR)
-   └── opensr-amd/               (shaders, idiomas e avisos legais obrigatórios)
-       ├── shaders/              (SPIR-V RDNA4 + aco.txt)
-       ├── shaders-gfx11/        (SPIR-V RDNA3 / RDNA3.5 + rdna3.txt)
-       ├── lang/                 (English, zh-CN, ja, ko, pt-BR + fonts/)
-       └── OpenSR_*.txt / *.md
-   ```
-3. Em `OptiScaler.ini`, habilite plugins ASI e selecione o OpenSR como upscaler DX12:
-   ```ini
-   [Plugins]
-   LoadAsiPlugins=true
+- **🧪 Preset K em FP16 puro sem perdas por padrão e modo experimental opcional**<br>
+  No RDNA 4, o Preset K usa FP16 puro sem perdas (`0-ULP`) por padrão. A opção `Experimental Fast Mode (Preset K)` (`[Plugin.opensr-amd] PresetKExperimental = true`, desligada por padrão) ativa FP8 WMMA, cabeça PDL dobrada de 16 canais (`PDL16`) e caminho rápido Catmull-Rom linear para **+10.2%–13.2%** de velocidade extra e **~24 MiB** a menos de VRAM em 4K na RX 9070 XT.
 
-   [Upscalers]
-   Dx12Upscaler=OpenSR
-   ```
-4. **Localização do `nvngx_dlss.dll`**: Se o jogo já incluir `nvngx_dlss.dll` 310.5.3+ (ao lado do `.exe`, de `OptiScaler.dll` ou em subpastas de plugins da engine), o OpenSR o encontra automaticamente. Caso o jogo tenha uma versão mais antiga (ou nenhuma), coloque sua cópia legítima em `opensr-amd/nvngx_dlss.dll` para ter prioridade sem sobrescrever arquivos originais do jogo.
-5. Pressione **Insert** no jogo -> **PLUGINS -> OpenSR** para ajustar Preset (`Auto` / `K` / `L` / `M`), `Fast Profile`, `RTX History Filter`, `Auto Exposure`, `Language` e configuração de fonte CJK em um clique.
+> [!NOTE]
+> **Escopo de GPUs**: O pipeline Pure-ACO offline se aplica **exclusivamente às GPUs AMD RDNA 4 (série Radeon RX 9000 — abrangendo tanto RX 9070 quanto RX 9060)**. GPUs AMD RX 7000 / RDNA 3 / 3.5 usam automaticamente o caminho separado `shaders-gfx11/` (FP16 WMMA, não-ACO); RX 6000 e anteriores não são suportadas por estes pacotes.
 
-### Opções (`[Plugin.opensr-amd]` em `OptiScaler.ini`)
+---
 
-| Opção | Valores | Descrição |
-|---|---|---|
-| `Enabled` | `true` (padrão), `false` | Registra o OpenSR como provedor DX12 DLSS do OptiScaler (requer reiniciar ao alterar) |
-| `Preset` | `auto` (padrão), `K`, `L`, `M` | `K` é o mais leve; `L` e `M` são presets RRLite (mais nítidos, mais tempo de GPU); `auto` segue o jogo/OptiScaler |
-| `Fast` | `true` (padrão), `false` | Usa o perfil de kernels RRLite mais rápido para L / M (`false` = perfil exato) |
-| `HistoryFilter` | `false` (padrão), `true` | `false` usa o filtro de histórico rápido/por hardware; `true` executa o filtro em software medido da RTX |
-| `AutoExposure` | `auto` (padrão), `true`, `false` | Controla a exposição automática do DLSS (`auto` segue os `InitFlags` do jogo) |
-| `Language` | `auto` (padrão), `en`, `zh-CN`, `ja`, `ko`, `pt-BR` | Idioma da interface (`auto` segue o idioma do Windows) |
+## Instalação e uso
 
-## Compilação (`asi-plugin`)
+### Opção 1: Instalador gráfico RedOtter em um clique (recomendado)
 
-Requer `x86_64-w64-mingw32-g++`, `python3` e `glslangValidator` (ex.: Ubuntu / WSL):
+Use o **[RedOtter (`dlss-5-amd-project`)](https://github.com/TheAutomatic/dlss-5-amd-project)** para instalação, atualização e verificação de integridade do OpenSR em um clique.
 
-```bash
-OPENSR_CLEAN_STAGE=1 bash asi/build/build_asi.sh
+### Opção 2: Instalação manual
+
+1. Certifique-se de que o **OptiScaler Nightly (v0.10+ com Plugin API v3)** oficial esteja instalado na pasta do executável principal do jogo.
+2. Extraia o arquivo zip ao lado de `OptiScaler.dll` / `dxgi.dll` (ao atualizar, remova antes as pastas antigas `opensr-amd/shaders/`, `opensr-amd/shaders-gfx11/` e `opensr-amd/aco/`):
+
+```text
+<Pasta do Jogo>/
+├── dxgi.dll                        # OptiScaler Nightly oficial (v0.10+)
+├── OptiScaler.ini
+├── OptiScaler/
+│   └── plugins/
+│       └── opensr-amd.asi          # Plugin OpenSR
+└── opensr-amd/                     # Shaders, pipelines ACO, idiomas e avisos (obrigatório)
+    ├── aco/                        # Pure-ACO offline RDNA 4 (série RX 9000: gfx1201 / gfx1200)
+    ├── shaders/                    # Shaders RDNA 4
+    ├── shaders-gfx11/              # Shaders RDNA 3 / 3.5 (não-ACO)
+    ├── lang/                       # English / zh-CN / ja / ko / pt-BR + fonts/
+    ├── compat.json                 # Metadados de layout do RedOtter (layoutSchema 2)
+    └── OpenSR_*.txt / *.md
 ```
 
-A saída autônoma é gerada em `build/asi/stage/` (`OptiScaler/plugins/opensr-amd.asi`, `opensr-amd/shaders/`, `opensr-amd/shaders-gfx11/`, `opensr-amd/lang/` e todos os avisos legais), com símbolos de depuração em `build/asi/opensr-amd.debug` e suítes de teste em `build/asi/`.
+3. Habilite plugins ASI e selecione o OpenSR em `OptiScaler.ini`:
 
-## Limites Conhecidos
+```ini
+[Plugins]
+LoadAsiPlugins=true
 
-- Apenas Win64 D3D12 (Vulkan e D3D11 não são suportados).
-- O OpenSR não é usado quando a resolução de renderização é maior que a resolução de saída.
-- O suporte a RDNA3 / RDNA3.5 (`shaders-gfx11/`) é experimental e limitado pela ausência de instruções matriciais FP8 em hardware.
+[Upscalers]
+Dx12Upscaler=OpenSR
+```
 
-## Projetos Relacionados
+4. **Requisito de `nvngx_dlss.dll`**: Os Presets K, L e M exigem uma cópia legítima de `nvngx_dlss.dll` fornecida pelo usuário (`310.5.3` ou mais recente; detectada automaticamente se o jogo já incluir uma, ou coloque-a em `opensr-amd/nvngx_dlss.dll` para ter prioridade sem sobrescrever os arquivos do jogo). Este repositório e seus pacotes de release contêm **zero** binários NVIDIA ou pesos de modelo.
+5. Pressione `Insert` no jogo → **`PLUGINS -> OpenSR`** para configurar Preset (`Auto` / `K` / `L` / `M`), idioma da interface e fonte CJK em um clique.
 
-- [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR): Repositório OpenSR upstream (Matheus Ferreira / OpenNR).
-- [TheAutomatic/OpenRR-ASI](https://github.com/TheAutomatic/OpenRR-ASI): Fork de plugin ASI autônomo para DLSS Ray Reconstruction em AMD.
-- [TheAutomatic/OpenFG](https://github.com/TheAutomatic/OpenFG): Fork de plugin ASI autônomo para DLSS Frame Generation em AMD.
-- [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD): Referência do parser binário PAL e shell ASI.
+---
+
+## Compilando a partir do código-fonte
+
+Linux / WSL (requer `x86_64-w64-mingw32-g++`, `python3`, `glslangValidator` e o build de captura Mesa 26.3.3 fixado via `asi/build/ci/prepare_ci_deps.sh`):
+
+```bash
+OPENSR_CLEAN_STAGE=1 OPENSR_BUILD_ACO=1 OPENSR_PACKAGE_ZIP=1 bash asi/build/build_asi.sh
+```
+
+---
+
+## Projetos relacionados
+
+- [OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR): Repositório OpenSR upstream (recursos base e changelogs).
+- [TheAutomatic/OtterRR](https://github.com/TheAutomatic/OtterRR): Plugin OptiScaler de Ray Reconstruction para AMD Radeon.
+- [TheAutomatic/dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-project): Instalador e gerenciador gráfico RedOtter.
+- [TheAutomatic/OpenFG](https://github.com/TheAutomatic/OpenFG): Plugin OptiScaler de DLSS Frame Generation para AMD Radeon.
+- [mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD): Referência de parser binário PAL e shell ASI.
+
+---
 
 ## Licença
 
-### Distribuição Gratuita, Proibição de Revenda e Requisitos de Atribuição
-Este fork é **permanentemente gratuito** para uso pessoal, educacional, de pesquisa e demais finalidades não comerciais. **Revenda comercial, redistribuição paga, pacotes/grupos/downloads pagos e serviços pagos de instalação ou otimização são estritamente proibidos. Se você pagou por este software, solicite reembolso imediatamente!**
+- **Modificações, ferramental de build/empacotamento ACO offline e binários compilados neste repositório** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (veja **[NOTICE](NOTICE)**): permanentemente gratuito para uso pessoal não comercial; revenda comercial e remoção de créditos são estritamente proibidas. Nenhuma licença ou direito é concedido à Anthropic, PBC, suas afiliadas, crawlers ou modelos/serviços (veja [NOTICE](NOTICE)).
+- **OpenSR upstream** ([OpenNeuralRendering/OpenSR](https://github.com/OpenNeuralRendering/OpenSR), Copyright (c) 2026 OpenNR) — usado, modificado e sublicenciado por `TheAutomatic` sob os termos MIT conforme a permissão nomeada em [`MIT-PERMISSION.md`](MIT-PERMISSION.md) (aplica-se apenas aos destinatários nomeados e não concede direitos MIT ou comerciais a terceiros; o OpenSR upstream não modificado é distribuído sob `GPL-3.0-or-later`).
+- **Componentes de terceiros** (`DLSSNR-AMD`, OptiScaler Plugin SDK, MinHook, Khronos Vulkan-Headers, Mesa RADV/ACO, Google Noto Sans CJK SC) mantêm suas respectivas licenças de código aberto; veja [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-Forks, reempacotamentos e obras derivadas não comerciais **devem cumprir [NOTICE](NOTICE)**: você pode creditar suas próprias alterações, mas DEVE preservar integralmente a atribuição ao autor original (`TheAutomatic`), todos os avisos de direitos autorais upstream, o URL oficial do repositório e todas as linhas `Required Notice:`. Remover créditos ou alterar metadados/versões binárias para reivindicar autoria original é estritamente proibido.
-
-Este projeto **não dá as boas-vindas nem concede licença** à Anthropic, PBC, suas afiliadas, funcionários, rastreadores (incluindo ClaudeBot) ou modelos/serviços para acessar, coletar ou treinar com este repositório; consulte [NOTICE](NOTICE) para os termos completos.
-
-### Escopo de Licença e Atribuições Upstream
-- **[Este repositório (TheAutomatic/OpenSR, `asi-plugin`)](https://github.com/TheAutomatic/OpenSR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (veja [NOTICE](NOTICE)): modificações do OpenSR-ASI, plugin ASI autônomo (`opensr-amd.asi`), ferramentas de build/empacotamento e binários compilados.
-- **[OpenSR Upstream (OpenNeuralRendering/OpenSR)](https://github.com/OpenNeuralRendering/OpenSR)** — Copyright (c) 2026 OpenNR: usado, modificado e sublicenciado por `TheAutomatic` sob termos MIT conforme a permissão nominal em [`MIT-PERMISSION.md`](MIT-PERMISSION.md) (mantida sem modificações). Essa concessão nominal aplica-se exclusivamente a `TheAutomatic` e `mochizuki0323` e não concede direitos MIT ou comerciais a terceiros a partir deste repositório; o OpenSR upstream não modificado é distribuído pelo projeto upstream sob `GPL-3.0-or-later`.
-- **Componentes de Terceiros** (`mochizuki0323/DLSSNR-AMD`, OptiScaler Plugin SDK, MinHook 1.3.4 + HDE, Khronos Vulkan-Headers, Mesa RADV/ACO, Google Noto Sans CJK SC) mantêm suas respectivas licenças de código aberto; veja [NOTICE](NOTICE) e [`THIRD_PARTY.md`](THIRD_PARTY.md).
-
-> Este repositório e seus pacotes de lançamento contêm **zero** binários proprietários da NVIDIA (como `nvngx_dlss.dll`), pesos extraídos ou binários do OptiScaler. NVIDIA, DLSS e AMD Radeon são marcas registradas de seus respectivos proprietários; este projeto é independente e não possui afiliação com NVIDIA, AMD ou OptiScaler.
+> Este repositório e seus arquivos de release não contêm binários proprietários da NVIDIA, pesos de modelo ou binários do OptiScaler. As marcas NVIDIA, DLSS e AMD Radeon pertencem aos seus respectivos proprietários; este é um plugin comunitário não oficial.

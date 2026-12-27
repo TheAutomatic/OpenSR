@@ -207,6 +207,22 @@ cp -- NOTICE "$stage/opensr-amd/OpenSR_NOTICE.txt"
 cp -- MIT-PERMISSION.md "$stage/opensr-amd/OpenSR_MIT-PERMISSION.md"
 cp -- THIRD_PARTY.md "$stage/opensr-amd/OpenSR_THIRD_PARTY.md"
 cp -- asi/package/README_OpenSR.txt "$stage/README_OpenSR.txt"
+if [[ "$build_aco" == "1" ]]; then
+    cat > "$stage/opensr-amd/compat.json" <<'EOF'
+{
+  "component": "opensr",
+  "layoutSchema": 2,
+  "acoTargets": ["gfx1201", "gfx1200"]
+}
+EOF
+else
+    cat > "$stage/opensr-amd/compat.json" <<'EOF'
+{
+  "component": "opensr",
+  "layoutSchema": 1
+}
+EOF
+fi
 
 # Post-stage completeness & integrity audit (RDNA4 + ACO 1:1 coverage + RDNA3 + i18n + legal + release hygiene)
 python3 - "$stage" "$build_aco" "${OPENSR_BUILD_GFX11:-1}" <<'PY'
@@ -286,6 +302,7 @@ required = [
     "opensr-amd/OpenSR_NOTICE.txt",
     "opensr-amd/OpenSR_MIT-PERMISSION.md",
     "opensr-amd/OpenSR_THIRD_PARTY.md",
+    "opensr-amd/compat.json",
 ]
 if build_gfx11:
     required += [
@@ -299,6 +316,13 @@ for rel in required:
     p = stage / rel
     if not p.is_file() or p.stat().st_size == 0:
         raise SystemExit(f"FATAL: missing required staged asset: {p}")
+
+compat_doc = json.loads((stage / "opensr-amd/compat.json").read_text(encoding="utf-8"))
+expected_schema = 2 if build_aco else 1
+if compat_doc.get("component") != "opensr" or compat_doc.get("layoutSchema") != expected_schema:
+    raise SystemExit(f"FATAL: unexpected compat.json metadata: {compat_doc} (expected layoutSchema={expected_schema})")
+if build_aco and compat_doc.get("acoTargets") != ["gfx1201", "gfx1200"]:
+    raise SystemExit(f"FATAL: unexpected compat.json acoTargets: {compat_doc.get('acoTargets')}")
 
 # Reject forbidden files / leaked test-only env strings
 files = sorted(p for p in stage.rglob("*") if p.is_file())
@@ -410,7 +434,7 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
         if [[ "$exact_tag" == v* ]]; then
             pkg_name="OpenSR-${exact_tag}-OptiScaler"
         else
-            pkg_name="OpenSR-v0.1.5-${stamp}-OptiScaler"
+            pkg_name="OpenSR-v0.1.6-${stamp}-OptiScaler"
         fi
     fi
     mkdir -p -- dist
@@ -503,6 +527,14 @@ with zipfile.ZipFile(zip_path, "r") as zf:
                 bad_gfx11_bin.append(f"{n}: {', '.join(hits)}")
         if bad_gfx11_bin:
             raise SystemExit(f"FATAL: zip RDNA3 shaders-gfx11/ binary FP8/SPV_EXT_float8 leakage in {len(bad_gfx11_bin)} SPV(s): {bad_gfx11_bin[:5]}")
+    assert "opensr-amd/compat.json" in names, "missing opensr-amd/compat.json in package"
+    compat_zip = json.loads(zf.read("opensr-amd/compat.json").decode("utf-8"))
+    expected_schema = 2 if build_aco else 1
+    assert compat_zip.get("component") == "opensr" and compat_zip.get("layoutSchema") == expected_schema, (
+        f"zip compat.json mismatch: {compat_zip} (expected layoutSchema={expected_schema})"
+    )
+    if build_aco:
+        assert compat_zip.get("acoTargets") == ["gfx1201", "gfx1200"], f"zip compat.json acoTargets mismatch: {compat_zip}"
     if build_aco:
         spv_hashes = {f"{bar.fnv(zf.read(n)):016x}" for n in top_rdna4}
         for target in ("gfx1201", "gfx1200"):

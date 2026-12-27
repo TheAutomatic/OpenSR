@@ -109,6 +109,10 @@ def _populate_minimal_stage(stage: Path) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(f"placeholder:{rel}\n", encoding="utf-8")
 
+    compat_p = stage / "opensr-amd/compat.json"
+    compat_p.parent.mkdir(parents=True, exist_ok=True)
+    compat_p.write_text('{"component": "opensr", "layoutSchema": 1}\n', encoding="utf-8")
+
     rdna4_names = [
         "osr_pack.spv",
         "hl_output_p_v.spv",

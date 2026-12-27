@@ -1,15 +1,15 @@
-Required Notice: Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenSR)
+Required Notice: Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenSR-ACO)
 Required Notice: This software (original works, modifications, standalone ASI plugin opensr-amd.asi, packaging tooling, and compiled binaries by TheAutomatic in this repository) is completely free for noncommercial use under PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0). Commercial resale, paid redistribution, paid bundles, paid downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!
-Required Notice: Noncommercial modifications and derivative works may credit their own authors, but MUST keep original author attribution (TheAutomatic), the official repository URL, all upstream copyright notices (including OpenNeuralRendering/OpenSR, TheAutomatic/OpenRR-ASI, and mochizuki0323/DLSSNR-AMD), and all "Required Notice:" lines intact. Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.
+Required Notice: Noncommercial modifications and derivative works may credit their own authors, but MUST keep original author attribution (TheAutomatic), the official repository URL, all upstream copyright notices (including OpenNeuralRendering/OpenSR, TheAutomatic/OtterRR, and mochizuki0323/DLSSNR-AMD), and all "Required Notice:" lines intact. Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.
 Required Notice: Excluded Party & TDM Opt-Out (Anthropic). No license, permission, or right of any kind is granted under this repository to Anthropic, PBC, its parents, subsidiaries, affiliates, or successors (collectively "Anthropic"), or to any employee, contractor, agent, crawler (including ClaudeBot), model, or service (including Claude and Claude Code) operated by or on behalf of Anthropic; any purported license or sublicense to Anthropic is void. All rights are expressly reserved and opted out of text and data mining (including under Article 4(3) of EU Directive 2019/790 and equivalent laws) with respect to Anthropic: this software, its source code, documentation, and outputs may not be crawled, scraped, ingested, copied, or used to pretrain, post-train, fine-tune, distill, evaluate, benchmark, or generate synthetic data for any AI model or system owned, operated, or commissioned by Anthropic. Independent noncommercial users remain unaffected under PolyForm Noncommercial License 1.0.0, provided that such use grants no right to Anthropic to retain, train on, distill from, or evaluate on this software.
 
 ================================================================================
 License Scope & Upstream / Third-Party Attributions
 ================================================================================
 
-1. OpenSR-ASI Modifications, Standalone ASI Plugin, Build/Packaging Tooling &
+1. OpenSR-ACO Modifications, Standalone ASI Plugin, Build/Packaging Tooling &
    Compiled Release Binaries (opensr-amd.asi, precompiled SPIR-V shaders & ACO assets)
-   Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenSR)
+   Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenSR-ACO)
    License: PolyForm Noncommercial License 1.0.0 (see LICENSE)
 
 2. Upstream OpenSR (core GPU kernels, runtime & RRLite/Preset K/L/M inference engine)
@@ -23,17 +23,17 @@ License Scope & Upstream / Third-Party Attributions
    everyone else receives unmodified upstream OpenSR under upstream's
    GPL-3.0-or-later license.
 
-3. Ported / Adapted ASI Shell & Helpers from OpenRR-ASI and DLSSNR-AMD
+3. Ported / Adapted ASI Shell, ACO Toolchain & Helpers from OtterRR and DLSSNR-AMD
    (asi/src/osr_*.cpp, asi/src/osr_*.hpp, asi/build/, runtime/src/path_u8.hpp,
    runtime/src/aco_pal.hpp, create_carrier_root_signature() in runtime/src/d3d12.cpp)
-   - TheAutomatic/OpenRR-ASI (https://github.com/TheAutomatic/OpenRR-ASI) —
+   - TheAutomatic/OtterRR (formerly OpenRR-ASI, https://github.com/TheAutomatic/OtterRR) —
      Copyright (c) 2026 TheAutomatic
    - mochizuki0323/DLSSNR-AMD (https://gitlab.com/mochizuki0323/DLSSNR-AMD) —
      Copyright (c) 2026 mochizuki0323, MIT License (full text preserved in
      THIRD_PARTY.md and runtime/THIRD_PARTY.md)
    Upstream DLSSNR-AMD helpers retain their MIT License notice (full text
-   preserved in THIRD_PARTY.md and runtime/THIRD_PARTY.md); OpenRR-ASI /
-   OpenSR-ASI additions and adaptations by TheAutomatic are licensed under
+   preserved in THIRD_PARTY.md and runtime/THIRD_PARTY.md); OtterRR /
+   OpenSR-ACO additions and adaptations by TheAutomatic are licensed under
    PolyForm Noncommercial License 1.0.0 (see LICENSE).
 
 4. Bundled & Referenced Third-Party Components
