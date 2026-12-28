@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -39,7 +40,8 @@ struct Buffer {
     void* map = nullptr;   // upload buffers: persistently mapped
 };
 
-// a w x h box of a game texture (from its x, y) and the buffer rows, `pitch` bytes apart, of `texel` bytes a texel
+// a w x h box of a game texture (from its x, y) and the buffer rows, `pitch` bytes apart, of `texel` bytes a texel (or, on the
+// Vulkan host, a stand_in image)
 struct TexCopy {
     const OsrTexture* tex;
     const Buffer* buf;
@@ -124,6 +126,10 @@ void store_elf(const std::wstring& cache, const std::string& spv_path, uint32_t 
 constexpr uint32_t kRootDwords = 62;
 constexpr uint32_t kMaxPushBytes = 61 * 4;
 constexpr uint64_t kWeightsUbo = 4ull << 20;   // the uniform buffer of include/osr_lane.glsl
+// The driver's ELF is not one this build knows, or the driver refuses ours: the context takes the Vulkan executor.
+struct ElfRefused : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk_elf);
 void elf_threads(const std::vector<uint8_t>& elf, uint32_t t[3]);
 // EF_AMDGPU_MACH of the driver's pipeline ELF (0x48 gfx1200, 0x4e gfx1201); 0 when it is not an AMDGPU ELF
@@ -169,7 +175,13 @@ public:
     bool init_views(std::string& why);
     bool viewable(ID3D12Resource* r, uint32_t dxgi_format) const;
     void view(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format, uint32_t state);
-    void view(const OsrVkImage& im, uint32_t index, uint32_t layout);   // Vulkan host
+    void view(const OsrVkImage& im, uint32_t index, uint32_t layout, bool own);   // Vulkan host; own: a stand_in
+    Buffer create_tex(uint32_t w, uint32_t h, uint32_t dxgi_format);     // Vulkan host: an image of ours, in GENERAL
+    void view(const Buffer& tex, uint32_t index);                        // of create_tex
+    // our own copy of a game's image: `own` (made, or made again larger, at need) as the image in its place, for the first w x h
+    // texels. False where the device has no such image
+    bool stand_in(const OsrVkImage& im, uint32_t w, uint32_t h, bool out, Buffer& own, OsrVkImage& as);
+    void changed();   // a create_tex image goes from written to read or back: a barrier before the next dispatch
     void stamp_list(ID3D12GraphicsCommandList* cl, uint32_t query, bool first);
     uint64_t frequency = 1;   // timestamp ticks per second
     bool profile = false;     // OSR_VK_PROFILE: every dispatch timed (last_profile)
@@ -225,7 +237,8 @@ public:
     bool host() const { return host_; }
     void bind_host(void* cmd, uint32_t slot);   // a frame into the game's command buffer until unbind()
     void copy_images(const std::vector<TexCopy>& cs, bool to_image) { vx_->copy_images(cs, to_image); }
-    void view(const OsrVkImage& im, uint32_t index, uint32_t layout) { vx_->view(im, index, layout); }
+    bool stand_in(const OsrVkImage& im, uint32_t w, uint32_t h, bool out, Buffer& own, OsrVkImage& as) { return vx_->stand_in(im, w, h, out, own, as); }
+    void view(const OsrVkImage& im, uint32_t index, uint32_t layout, bool own) { vx_->view(im, index, layout, own); }
     std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);   // from the cache, else compiled
     bool elf_cached(const std::string& spv_path, uint32_t subgroup) const;          // in the cache (no compile)
     VkCompiler& compiler();                                                         // the Vulkan device, made if missing
@@ -282,6 +295,8 @@ public:
     bool views_native() const { return vdev_ && vdev_ != dev_; }   // made by the device under a layer's
     void srv(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format, uint32_t state = 0);   // state: its D3D12 state while the kernels run (Vulkan executor)
     void uav(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format);   // index kViewSrvs or kViewSrvs + 1
+    void srv(const Buffer& tex, uint32_t index, uint32_t dxgi_format);   // of create_tex
+    void uav(const Buffer& tex, uint32_t index, uint32_t dxgi_format);
 
     // buffer rows `pitch` apart -> texture (0, 0) w x h, the texture to COPY_DEST and back
     void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, ID3D12Resource* tex, uint32_t state, uint32_t w, uint32_t h,

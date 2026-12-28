@@ -13,6 +13,7 @@ struct DeviceInfo {
     // OSR_VK_VIEWS=1: partially bound descriptors and storage images without a format, for the *_v kernels. Off by
     // default: a game's images in OpenRR's descriptors hung the GPU in Indiana Jones (its docs/FASE23-VULKAN.md 11.3)
     bool views = false;
+    bool binaries = false;   // VK_KHR_pipeline_binary: the kernels compiled apart from the game's driver profile (vk_twin.hpp)
 };
 
 // out = in plus our extensions, features and one queue; features already in the game's chain are switched on in place

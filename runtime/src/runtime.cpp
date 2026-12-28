@@ -13,6 +13,7 @@
 #include "context.hpp"
 #include "embed.hpp"
 #include "fmt_x.hpp"
+#include "selftest_mark.hpp"
 #include "vk_host.hpp"
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -156,6 +158,7 @@ fs::path resolve_spv_dir(const fs::path& base) {
 int gpu_family(const std::vector<uint8_t>& elf, const std::string& gpu) {
     if (const char* f = getenv("OSR_FORCE_RDNA2"); f && !strcmp(f, "1")) return 2;
     const uint32_t mach = elf_mach(elf);
+    if (!mach) throw ElfRefused("the driver's pipeline ELF is not an AMDGPU one");
     if (mach == 0x48 || mach == 0x4e) return 4;
     for (uint32_t m : {0x41u, 0x46u, 0x47u, 0x44u, 0x43u, 0x4au, 0x55u, 0x58u})
         if (mach == m) return 3;
@@ -200,6 +203,8 @@ OsrContext::~OsrContext() {
     if (gpu) {
         if (model) model->destroy(*this);
         for (auto& [n, x] : b)
+            if (x.res) gpu->destroy(x);
+        for (Buffer& x : own)
             if (x.res) gpu->destroy(x);
         if (prm.res) gpu->destroy(prm);
         for (auto& [n, x] : k) gpu->destroy(x);
@@ -276,16 +281,27 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     }
     // without the AMD D3D12 driver (Linux through Proton) the kernels run on the Vulkan executor, which also gives the
     // GPU family (RADV has no pipeline ELF); so does the Vulkan host on RADV, else the driver's ELF as on D3D12
-    const bool no_ext = !host && !gpu->amd_ext();
+    // with the AMD driver but ELFs it does not take, or not ones this build knows (safe): the same
+    const bool no_ext = !host && (!gpu->amd_ext() || !safe.empty());
     if (no_ext) {
-        log("no AMD D3D12 driver extension: Vulkan executor");
+        if (safe.empty()) log("no AMD D3D12 driver extension: Vulkan executor");
+        else log("the driver's own compiler and the Vulkan executor, slower (%s)", safe.c_str());
         if (!gpu->init_vk(osr::u8::text(spv / L"osr_pack.spv"), [this](const char* s) { log("%s", s); }, e))
             throw std::runtime_error("Vulkan executor: " + e);
     }
     // OSR_FORCE_RDNA2=1 (tests): the RX 6000 set on any GPU, also on the Vulkan host
     const char* f2 = getenv("OSR_FORCE_RDNA2");
     const bool force2 = host && f2 && !strcmp(f2, "1");
-    if (const int fam = force2 ? 2 : no_ext || (host && gpu->vk_mesa()) ? gpu->vk_family() : gpu_family(gpu->elf_of(osr::u8::text(spv / L"osr_pack.spv"), 32), gpu_name); fam != 4) {   // the ELF the context loads anyway
+    auto family = [&] {
+        if (no_ext || (host && gpu->vk_mesa())) return gpu->vk_family();
+        try {
+            return gpu_family(gpu->elf_of(osr::u8::text(spv / L"osr_pack.spv"), 32), gpu_name);   // the ELF the context loads anyway
+        } catch (const ElfRefused&) {
+            if (!host) throw;
+            return gpu->vk_family();
+        }
+    };
+    if (const int fam = force2 ? 2 : family(); fam != 4) {
         spv = family_dir(spv, fam);
         log("%s GPU: kernels from %s", fam == 2 ? "RX 6000 (RDNA2)" : "RX 7000 (RDNA3)", osr::u8::text(spv).c_str());
     } else if (rdna3_set(spv) && !fs::exists(spv / L"lds.txt")) {   // the layout-free test set runs anywhere
@@ -307,17 +323,39 @@ void OsrContext::create(const OsrCreateInfo& ci) {
             throw std::runtime_error("Vulkan executor: " + e);
     }
 
-    // common buffers: ingested inputs, output
-    const uint64_t R = uint64_t(mw) * mh;
-    const uint64_t RM = (flags & OSR_CREATE_MV_LOW_RES) ? R : uint64_t(ow) * oh;   // motion vectors at render or output size
-    mk("color", R * 8), mk("depth", R * 4), mk("mv", RM * 8), mk("expo", 256);
-    mk("out", uint64_t(opitch) * oh * 8);
+    // before any other kernel: the PSOs' check, the views' below
+    std::optional<SelfTestMark> mark;
+    if (!host && !gpu->vk()) {
+        mark.emplace(ad.cache, dev);
+        if (mark->left) {
+            log("to try the D3D12 self-test again delete %s", osr::u8::text(mark->run).c_str());
+            throw ElfRefused("the D3D12 self-test never ended on this driver");
+        }
+        try {
+            K("osr_ingest");
+        } catch (const ElfRefused&) {
+            throw;
+        } catch (...) {
+            mark->stuck = gpu->stuck();
+            throw;
+        }
+    }
+
+    mk("expo", 256);
+    for (const char* n : {"color", "depth", "mv", "out"}) b[n];   // staging
     prm = gpu->create_upload(uint64_t(D3dGpu::kSlots) * kSlotBytes);
     if (model->views(flags)) {   // inputs and output through views of the game's textures, the copies as the reserve
         std::string why;
         if (const char* ev = getenv("OSR_DIRECT"); ev && !strcmp(ev, "0")) why = "turned off (OSR_DIRECT=0)";
         else if (host && (rdna3 || rdna2)) why = "Vulkan host: not tried on this GPU";
-        else if (gpu->init_views(why) && !host) {   // the host's were compared with the copies on RX 9000 only (osr_rt_validate_vk)
+        else if (gpu->init_views(why); host) {   // our own textures; the game's images only when asked
+            sets_ok = why.empty();
+            // 1: of the game's own images; 2: of our copies only; 0: none, copies through buffers
+            const char* vv = getenv("OSR_VK_VIEWS");
+            in_place = vv && *vv ? !strcmp(vv, "1") : (options & OSR_OPTION_VK_USAGE) != 0;
+            if (sets_ok && vv && !strcmp(vv, "0")) why = "turned off (OSR_VK_VIEWS=0)";
+        }
+        else if (why.empty()) {   // the host's were compared with the copies on RX 9000 only (osr_rt_validate_vk)
             // the views' check depends on the driver, not on the context: once per adapter in the process (a game
             // recreates the feature on every resolution or mode change)
             static std::mutex vm;
@@ -328,16 +366,19 @@ void OsrContext::create(const OsrCreateInfo& ci) {
             auto it = verdicts.find(key);
             why = it != verdicts.end() ? it->second : (verdicts[key] = check_views());
         }
-        views_ok = why.empty();
-        if (views_ok) log(model->views_in(flags) ? "views: colour / depth / motion read from the game's textures, output stored into it%s"
-                                                 : "views: output stored into the game's texture%s", host ? "" : gpu->views_native() ? " (check passed; descriptors by the device under a layer's)" : " (check passed)");
+        views_ok = why.empty(), sets_ok |= views_ok;
+        if (views_ok && host) log(in_place ? "views: of the game's images, of our copies where their usage is not known" : "views: of our copies of the game's images");
+        else if (views_ok) log(model->views_in(flags) ? "views: colour / depth / motion read from the game's textures, output stored into it%s"
+                                                      : "views: output stored into the game's texture%s", gpu->views_native() ? " (check passed; descriptors by the device under a layer's)" : " (check passed)");
         else log("views: copies (%s)", why.c_str());
     }
+    if (mark) mark->passed = true, mark->stuck = gpu->stuck(), mark.reset();
+    if (!views_ok) staging(true, true);
     model->create(*this, ci.dlss_path);
     K("osr_ingest");
     if (fmtx = fs::exists(spv / L"osr_fmtx.spv"); fmtx) K("osr_fmtx");
     else log("osr_fmtx.spv is not in %s: the less common texture formats are refused", osr::u8::text(spv).c_str());
-    if (views_ok && !gpu->vk() && !rdna2) K("osr_ingest_v");
+    if (views_ok && (!gpu->vk() || host) && !rdna2) K("osr_ingest_v");
     if (gpu->radv_kernels()) log("RADV: %u kernels from radv/", gpu->radv_kernels());
     auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     info.size = sizeof info;
@@ -346,9 +387,19 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     info.backend = host ? OSR_BACKEND_VULKAN_HOST : OSR_BACKEND_D3D12;
     info.network_width = nw, info.network_height = nh;
     snprintf(info.message, sizeof info.message, "ready on %s (%s, preset %s%s)%s", gpu_name.c_str(), host ? "Vulkan" : gpu->vk() ? "D3D12 + Vulkan" : "D3D12", pname,
-             model->mode_tag(), weights_by_content ? ", weights found by content (other build of 310.9.16)" : "");
+             model->mode_tag(),
+             safe.empty() ? (weights_by_content ? ", weights found by content (other build of 310.9.16)" : "")
+                          : ("; slower path, " + safe).c_str());
     log("ready: %s, network %ux%u, pipelines %u cached / %u built%s, %.0f ms", gpu_name.c_str(), nw, nh, gpu->cache_hits(), gpu->cache_misses(),
         vkc ? "" : ", no Vulkan device", ms);
+}
+
+// The ingested inputs and the output buffer. Where the textures have views most games never use them (140 MB at 4K
+// Quality): made by the first frame that copies
+void OsrContext::staging(bool in, bool out) {
+    const uint64_t R = uint64_t(mw) * mh;
+    if (in) mk("color", R * 8), mk("depth", R * 4), mk("mv", ((flags & OSR_CREATE_MV_LOW_RES) ? R : uint64_t(ow) * oh) * 8);   // motion vectors at render or output size
+    if (out) mk("out", uint64_t(opitch) * oh * 8);
 }
 
 // The inputs the kernels do not read through views, all copied at once into our buffers (into the model's own where no
@@ -603,7 +654,8 @@ void OsrContext::plan_views(const OsrFrame& fr, std::vector<D3D12_RESOURCE_BARRI
     direct_in = direct_out = direct_expo = false;
     std::fill(viewed, viewed + 3, false);
     if (!views_ok) return;
-    bool vin = model->views_in(flags);
+    // K upscaled in place: its output kernel reads the colour around each pixel, so the colour is copied
+    bool vin = model->views_in(flags) && (model->views_out_alone() || fr.color.resource != fr.output.resource);
     const bool conv = !gpu->vk() && !rdna2;   // osr_ingest_v is there
     const OsrTexture* in[4] = {&fr.color, model->needs_depth(flags) ? &fr.depth : nullptr, &fr.motion,
                                model->views_expo(flags) && fr.exposure.resource ? &fr.exposure : nullptr};
@@ -752,6 +804,7 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
         gpu->stamp();
         plan_views(fr, back);
         log_path();
+        staging(!direct_in, !direct_out && (fo == F_RGBA16F || fo >= F_X));   // the other formats go to raw_out
         ingest(fr);
         gpu->stamp();
         ofmt = fo >= F_X ? F_RGBA16F : fo;
@@ -783,45 +836,60 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
     info.frames = uint32_t(frames);
 }
 
+static bool view_depth(VkFormat f) { return f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D16_UNORM; }
+// a layout an image is read through a view in
+static bool read_layout(VkFormat f, uint32_t l) {
+    return l == VK_IMAGE_LAYOUT_GENERAL || l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || (view_depth(f) && l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+}
+
 // plan_views on the Vulkan host: the images the host says a kernel may sample / store (OsrVkImage::usage), in a layout for
 // it (no moves), in the formats of view_format
 void OsrContext::plan_views_vk(const OsrFrame& fr, Fmt fo) {
     direct_in = direct_out = direct_expo = false;
+    std::fill(viewed, viewed + 3, false);
     if (!views_ok) return;
     auto img = [](const OsrTexture& t) -> const OsrVkImage& { return *static_cast<const OsrVkImage*>(t.resource); };
     for (const OsrTexture* t : {&fr.color, &fr.depth, &fr.motion, &fr.exposure})
         if (t->resource && img(*t).image == img(fr.output).image) return;   // upscaled in place: through the copies
-    auto readable = [&](const OsrTexture& t, int kind) {
+    // conv: one of the formats only the conversion takes through a view (ingest_format)
+    auto readable = [&](const OsrTexture& t, int kind, bool conv = false) {
         const OsrVkImage& im = img(t);
-        const bool depth = im.format == VK_FORMAT_D32_SFLOAT || im.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
-        const Fmt f = fmt_of_vk(im.format);
-        const bool ok = kind == 0   ? f == F_RGBA16F || f == F_R11G11B10F || f == F_RGB9E5
+        const bool depth = view_depth(VkFormat(im.format));
+        int bits = 0;
+        const Fmt f = fmt_of_vk(im.format, &bits);
+        const bool ok = conv        ? !bits && im.format != VK_FORMAT_D16_UNORM_S8_UINT &&
+                                          (kind == 1 ? f == F_R16 : f == F_RGBA32F || (!kind && (f == F_RGBA8 || f == F_BGRA8 || f == F_RGB10A2)))
+                        : kind == 0   ? f == F_RGBA16F || f == F_R11G11B10F || f == F_RGB9E5
                         : kind == 1 ? f == F_R32F || f == F_R16F
                         : kind == 2 ? f == F_RG16F || f == F_RG32F || f == F_RGBA16F
                                     : !depth && (f == F_R32F || f == F_R16F || f == F_RG16F || f == F_RG32F || f == F_RGBA16F || f == F_RGBA32F);
-        return ok && (im.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-               (t.state == VK_IMAGE_LAYOUT_GENERAL || t.state == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-                (depth && t.state == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+        return ok && (im.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && read_layout(VkFormat(im.format), t.state);
     };
     const bool vin = model->views_in(flags), depth = model->needs_depth(flags);
     direct_in = vin && readable(fr.color, 0) && (!depth || readable(fr.depth, 1)) && readable(fr.motion, 2);
+    for (int i = 0; i < 3 && !direct_in; ++i) {   // each input on its own: the conversion through its view, or the copy
+        const OsrTexture& t = i == 0 ? fr.color : i == 1 ? fr.depth : fr.motion;
+        viewed[i] = (i != 1 || depth) && (readable(t, i) || readable(t, i, true));
+        if (viewed[i]) gpu->view(img(t), uint32_t(i), t.state, stood[i]);
+    }
     if (vin && !direct_in && !model->views_out_alone()) return;
     direct_expo = direct_in && model->views_expo(flags) && fr.exposure.resource && readable(fr.exposure, 3);
     if (direct_in) {
-        gpu->view(img(fr.color), 0, fr.color.state);
-        if (depth) gpu->view(img(fr.depth), 1, fr.depth.state);
-        gpu->view(img(fr.motion), 2, fr.motion.state);
-        if (direct_expo) gpu->view(img(fr.exposure), kViewExpo, fr.exposure.state);
+        gpu->view(img(fr.color), 0, fr.color.state, stood[0]);
+        if (depth) gpu->view(img(fr.depth), 1, fr.depth.state, stood[1]);
+        gpu->view(img(fr.motion), 2, fr.motion.state, stood[2]);
+        if (direct_expo) gpu->view(img(fr.exposure), kViewExpo, fr.exposure.state, stood[3]);
     }
     direct_out = (img(fr.output).usage & VK_IMAGE_USAGE_STORAGE_BIT) && fr.output.state == VK_IMAGE_LAYOUT_GENERAL &&
-                 (fo == F_RGBA16F || (packs() && (fo == F_RGBA8 || fo == F_BGRA8 || fo == F_RGB10A2 || fo == F_R11G11B10F || fo == F_RGBA32F)));
-    if (direct_out) gpu->view(img(fr.output), kViewSrvs, fr.output.state);
+                 (fo == F_RGBA16F || (packs() && (fo == F_RGBA8 || fo == F_BGRA8 || fo == F_RGB10A2 || fo == F_R11G11B10F || fo == F_RGB9E5 || fo == F_RGBA32F)));
+    if (direct_out) gpu->view(img(fr.output), kViewSrvs, fr.output.state, stood[4]);
 }
 
-// The Vulkan host's frame, all of it in the game's command buffer: the inputs through views or copied into our buffers
-// (into the model's own where no conversion is needed) and converted, the model, the output copied into the game's image
-// when it was not stored there.
-void OsrContext::evaluate_vk(const OsrFrame& fr, void* cmd) {
+// The Vulkan host's frame, all of it in the game's command buffer: the inputs read through views of the game's images (in_place), or
+// copied into images of ours and read through views of those, or copied into our buffers and converted, the model, the output copied
+// into the game's image when it was not stored there.
+void OsrContext::evaluate_vk(const OsrFrame& game, void* cmd) {
+    OsrFrame fr = game;
     const uint32_t rw = fr.render_width, rh = fr.render_height;
     if (!rw || !rh || rw > mw || rh > mh) throw std::invalid_argument("render size outside the context maximum");
     const bool depth = fr.depth.resource || !model->needs_depth(flags);
@@ -853,8 +921,38 @@ void OsrContext::evaluate_vk(const OsrFrame& fr, void* cmd) {
     gpu->bind_host(cmd, slot);
     try {
         gpu->stamp();
+        OsrVkImage as[5];
+        const OsrTexture* const from[5] = {&game.color, &game.depth, &game.motion, &game.exposure, &game.output};
+        OsrTexture* const to[5] = {&fr.color, &fr.depth, &fr.motion, &fr.exposure, &fr.output};
+        const uint32_t tw[5] = {rw, rw, mvlo ? rw : ow, 1, ow}, th[5] = {rh, rh, mvlo ? rh : oh, 1, oh};
+        const bool expo = model->views_expo(flags), need[5] = {true, model->needs_depth(flags), true, expo, true};
+        std::fill(stood, stood + 5, false);
+        bool place = in_place;
+        for (int i = 0; i < 4; ++i) place &= !from[i]->resource || img(*from[i])->image != img(game.output)->image;   // upscaled in place
+        for (int i = 0; i < 5 && views_ok; ++i) {
+            if (!need[i] || !from[i]->resource) continue;
+            const OsrVkImage& g = *img(*from[i]);
+            // the game's image itself: made for it, in a layout for it
+            if (place && (i == 4 ? (g.usage & VK_IMAGE_USAGE_STORAGE_BIT) && from[i]->state == VK_IMAGE_LAYOUT_GENERAL
+                                 : (g.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && read_layout(VkFormat(g.format), from[i]->state)))
+                continue;
+            as[i] = g, as[i].usage = 0, to[i]->resource = &as[i];   // no view of it unless it gets a stand-in
+            const Fmt f = i == 4 ? fo : fmt_of_vk(g.format);
+            if (f >= F_RGBA8_SRGB || f == F_D24) continue;   // no kernel takes a view of these: the buffer copy
+            // for the largest render size at once, as the buffers (ingest)
+            stood[i] = gpu->stand_in(g, i < 3 ? std::max(tw[i], mw) : tw[i], i < 3 ? std::max(th[i], mh) : th[i], i == 4, own[i], as[i]);
+            if (stood[i]) *to[i] = {&as[i], VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+        }
         plan_views_vk(fr, fo);
+        const bool used[5] = {direct_in || viewed[0], direct_in || viewed[1], direct_in || viewed[2], direct_expo, direct_out};
+        std::vector<TexCopy> copies;
+        for (int i = 0; i < 5; ++i) {
+            if (!stood[i] || !used[i]) *to[i] = *from[i];
+            else if (i < 4) copies.push_back({from[i], &own[i], 0, 0, tw[i], th[i]});
+        }
+        if (!copies.empty()) gpu->copy_images(copies, false);
         log_path();
+        staging(!direct_in, !direct_out && (fo == F_RGBA16F || fo >= F_X));   // the other formats go to raw_out
         ingest(fr);
         gpu->stamp();
         ofmt = fo >= F_X ? F_RGBA16F : fo;
@@ -863,6 +961,7 @@ void OsrContext::evaluate_vk(const OsrFrame& fr, void* cmd) {
         if (fo >= F_X) pack_out(fo);
         const bool f16 = fo == F_RGBA16F;
         if (!direct_out) gpu->copy_images({{&fr.output, &B(f16 ? "out" : "raw_out"), f16 ? opitch * 8 : pitch_of(ow, fo), bpp(fo), ow, oh}}, true);
+        else if (stood[4]) gpu->copy_images({{&game.output, &own[4], 0, 0, ow, oh}}, true);
     } catch (...) {
         gpu->unbind();
         throw;
@@ -914,8 +1013,9 @@ int32_t api_check(const void* luid, const wchar_t* dlss) {
             elf = vc.pipeline_elf(pack, 32);
             name = vc.name;
             if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
-            // RADV (Proton) has no pipeline ELF: the family from the device's features, as the Vulkan executor does at Create
-            if (elf.empty() && name.find("RADV") != std::string::npos) fam = vc.fp8 ? 4 : vc.coopmat ? 3 : 2;
+            // no pipeline ELF (RADV, a driver that stopped giving it): the family from the device's features, as the
+            // Vulkan executor does at Create
+            if (!elf_mach(elf) && (ad.ok || name.find("RADV") != std::string::npos)) fam = vc.fp8 ? 4 : vc.coopmat ? 3 : 2;
         }
         if (!fam) fam = gpu_family(elf, name);
         if (fam != 4) family_dir(spv_base, fam);
@@ -930,7 +1030,22 @@ int32_t api_check(const void* luid, const wchar_t* dlss) {
 int32_t api_create(const OsrCreateInfo* ci, void** ctx) {
     if (!ci || !ctx || ci->size < offsetof(OsrCreateInfo, options)) return set_err("bad OsrCreateInfo"), OSR_INVALID_ARGUMENT;
     auto c = std::make_unique<OsrContext>();
-    int32_t r = guarded(c.get(), [&] { c->create(*ci); });
+    if (ci->backend == OSR_BACKEND_D3D12 && driver_path("safe")) c->safe = "OPENNR_DRIVER_PATH=safe";
+    std::string refused;
+    int32_t r = guarded(c.get(), [&] {
+        try {
+            c->create(*ci);
+        } catch (const ElfRefused& e) {
+            refused = e.what();
+            throw;
+        }
+    });
+    if (r != OSR_OK && !refused.empty() && ci->backend == OSR_BACKEND_D3D12) {
+        c = nullptr;
+        c = std::make_unique<OsrContext>();
+        c->safe = refused;
+        r = guarded(c.get(), [&] { c->create(*ci); });
+    }
     if (r == OSR_OK) *ctx = c.release();
     return r;
 }

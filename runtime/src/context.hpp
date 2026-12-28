@@ -110,6 +110,7 @@ struct OsrContext {
     FILE* logf = nullptr;
     std::unique_ptr<VkCompiler> vkc;   // made only when an ELF is missing from the cache
     std::string gpu_name;
+    std::string safe;     // why the kernels run on the Vulkan executor although the GPU could run ELFs (ElfRefused)
     std::unique_ptr<D3dGpu> gpu;
     std::unique_ptr<Model> model;
     std::map<std::string, Kernel> k;
@@ -125,6 +126,10 @@ struct OsrContext {
     bool weights_by_content = false;   // the DLL is another build of 310.9.16 (dll_find.cpp)
     bool fmtx = false;                           // osr_fmtx.spv is there: the formats of fmt_x.hpp
     bool views_ok = false;                       // the model's *_v kernels may run (create-time check passed)
+    bool in_place = false;                       // Vulkan host: views of the game's images themselves where their usage allows
+    bool stood[5] = {};                          // this frame: the view is of our copy of the game's image (own), not of it
+    Buffer own[5];                               // colour, depth, motion, exposure, output
+    bool sets_ok = false;                        // kernels may read and store our own textures (create_tex); views_ok brings it
     bool viewed[3] = {};                         // this frame, not direct_in: inputs the conversion reads through their view
     bool direct_in = false, direct_out = false;  // this frame: inputs read through views, output stored through one
     bool direct_expo = false;                    // this frame: the game's exposure texture has its view too
@@ -170,6 +175,7 @@ struct OsrContext {
     void evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl);
     void evaluate_vk(const OsrFrame& fr, void* cmd);   // Vulkan host: into the game's command buffer, inputs and output copied
     void timing();   // the timestamps of the frame recorded kSlots - 1 ago
+    void staging(bool in, bool out);
     void ingest(const OsrFrame& fr);   // the inputs not read through views: copies, conversions
     void convert(const std::string& raw, const std::string& dst, Fmt f, int bits, uint32_t pitch, uint32_t w, uint32_t h, int mode, float scale);
     bool takes(Fmt f) const { return f != F_NONE && (f < F_X || fmtx); }

@@ -7,6 +7,7 @@
 // dword d at entry 4 + d, the views' descriptor table at entry 65), set 0 optional (pure buffer-address kernels), up to
 // 244 push bytes, gfx12 only, records named OSRACO01 (aco-tools/osr/osr_record.py writes them).
 #pragma once
+#include "selftest_mark.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -337,7 +338,7 @@ inline Bytes splice(const Bytes& binary, const Record& r, std::array<uint32_t, 3
         require(name == Bytes({'A', 'M', 'D', 'G', 'P', 'U', 0}), "unexpected PAL note owner");
         auto m = unpack(Bytes(src.begin() + desc, src.begin() + desc + ds));
         auto& ver = m.at("amdpal.version");
-        require(ver.kind == Value::Array && ver.items.size() == 2 && ver.items[0].number() == 3, "PAL metadata version");
+        require(ver.kind == Value::Array && ver.items.size() == 2 && ver.items[0].number() == 3 && (ver.items[1].number() <= 6 || driver_path("trust")), "PAL metadata version");
         auto& ps = m.at("amdpal.pipelines");
         require(ps.kind == Value::Array && ps.items.size() == 1, "PAL pipeline count");
         auto& p = ps.items[0];

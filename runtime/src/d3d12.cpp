@@ -19,6 +19,7 @@
 #include "gpu.hpp"
 #include "opensr_api.h"
 #include "path_u8.hpp"
+#include "selftest_mark.hpp"
 #include "split.hpp"
 
 #include <algorithm>
@@ -177,6 +178,11 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         if (it == e.end() || std::search(it + 1, e.end(), k, k + n) != e.end()) throw std::runtime_error(std::string("ELF: one ") + (key + 1) + " expected");
         return size_t(it - e.begin()) + n;
     };
+    // a layout newer than the one this knows is refused here, before the driver or the GPU sees the ELF
+    const size_t v = find("\xae" "amdpal.version", 15);
+    need(v, 3);
+    if (e[v] != 0x92 || e[v + 1] != 3 || (e[v + 2] > 6 && !driver_path("trust")))
+        throw std::runtime_error("PAL metadata version " + std::to_string(e[v + 1]) + "." + std::to_string(e[v + 2]) + ", 3.6 expected");
     size_t t = find("\xb0.spill_threshold", 17);
     need(t, 1);
     uint32_t thr = 0;
@@ -246,6 +252,8 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         need(i, 1);
         if (e[i] == 0xce) {
             need(i, 5);
+            const uint32_t x = uint32_t(e[i + 1]) << 24 | uint32_t(e[i + 2]) << 16 | uint32_t(e[i + 3]) << 8 | e[i + 4];
+            if (x != 0xffffffff && x != 0x10000000 && x != 0x10000002 && x != 0x10000006) throw std::runtime_error("ELF: unknown user data in the reg map");
             i += 5;
             continue;
         }
@@ -1125,6 +1133,16 @@ void D3dGpu::uav(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
     vdev_->CreateUnorderedAccessView(r, nullptr, &d, {size_t(heap_cpu_ + (uint64_t(slot_) * kViews + index) * 32)});
 }
 
+void D3dGpu::srv(const Buffer& t, uint32_t index, uint32_t fmt) {
+    if (vx_) return vx_->view(t, index);
+    srv(static_cast<ID3D12Resource*>(t.res), index, fmt);
+}
+
+void D3dGpu::uav(const Buffer& t, uint32_t index, uint32_t fmt) {
+    if (vx_) return vx_->view(t, index);
+    uav(static_cast<ID3D12Resource*>(t.res), index, fmt);
+}
+
 bool D3dGpu::wait_own() {
     if (fence_->GetCompletedValue() >= fv_) return true;
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1274,6 +1292,7 @@ bool D3dGpu::read_stamps(uint32_t slot, std::vector<uint64_t>& ts) {
 }
 
 Buffer D3dGpu::create_tex(uint32_t w, uint32_t h, uint32_t fmt) {
+    if (vx_) return vx_->create_tex(w, h, fmt);
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, DXGI_FORMAT(fmt), {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
@@ -1286,6 +1305,7 @@ Buffer D3dGpu::create_tex(uint32_t w, uint32_t h, uint32_t fmt) {
 
 void D3dGpu::move(const Buffer& t, uint32_t& state, uint32_t want) {
     if (state == want) return;
+    if (vx_) return void((vx_->changed(), state = want));
     auto* r = static_cast<ID3D12Resource*>(t.res);
     moves_.push_back(transition(r, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATES(want)));
     track_clear_res(r);
@@ -1450,7 +1470,7 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgro
         return elf;
     }
     elf = compiler().pipeline_elf(spv_path, subgroup);
-    if (elf.empty()) throw std::runtime_error("the Vulkan driver gave no pipeline ELF for " + spv_path);
+    if (elf.empty()) throw ElfRefused("the Vulkan driver gave no pipeline ELF for " + osr::u8::text(osr::u8::path(spv_path).stem()));
     ++misses_;
     store_elf(cache_, spv_path, subgroup, elf);
     return elf;
@@ -1464,15 +1484,19 @@ std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* r
     if (cl_) return "first kernel loaded while recording";
     Kernel k;
     k.pad = std::filesystem::exists(osr::u8::path(pack_spv).parent_path() / "rdna2.txt");
+    bool ours = true;   // no memory or no device: not the ELF's fault
     try {
         const std::vector<uint8_t> e = patch_elf(elf_of(pack_spv, 32));
         AmdElfInfo info;
         elf_threads(e, info.threads);
         info.elf = e.data(), info.size = e.size();
         ID3D12PipelineState* p = nullptr;
-        check(elf_pso(ext_, rs, info, &p), "CreateComputePipelineState (ELF)");
+        const HRESULT hr = elf_pso(ext_, rs, info, &p);
+        ours = hr != E_OUTOFMEMORY && SUCCEEDED(dev_->GetDeviceRemovedReason());
+        check(hr, "CreateComputePipelineState (ELF)");
         k.pso = p;
     } catch (const std::exception& x) {
+        if (!ours) throw;
         return std::string("check: ") + x.what();
     }
     uint16_t px[64][4];
@@ -1500,15 +1524,15 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
     const std::filesystem::path sp_dir = sp.parent_path();
     if (vx_) return vx_->load(spv_path, subgroup, std::filesystem::exists(sp_dir / L"rdna2.txt"));
     std::string note;
-    if (!rs_fail_.empty()) throw std::runtime_error(rs_fail_);   // the views' check catches it, the next kernel must not go on without one
+    if (!rs_fail_.empty()) throw ElfRefused(rs_fail_);   // the views' check catches it, the next kernel must not go on without one
     const std::filesystem::path pack_path = sp_dir / L"osr_pack.spv";
     const std::string pack_u8 = osr::u8::text(pack_path);
     if (rs_pso_ < 0) {   // the first kernel of the device decides for all (OSR_ELF_ONLY: the plain ELF call, tests and A/B)
         rs_pso_ = 0;
         const std::string why = getenv("OSR_ELF_ONLY") ? "OSR_ELF_ONLY" : rs_check(pack_u8, rs_);
-        if (why == "check: wrong output")   // the fallback is checked too: no ELF path that works, no OpenSR
+        if (why.starts_with("check: "))   // the fallback is checked too: no ELF path that works, the Vulkan executor
             if (const std::string plain = rs_check(pack_u8, nullptr); !plain.empty())
-                throw std::runtime_error(rs_fail_ = "pipeline checks failed (root signature: " + why + "; plain ELF: " + plain + ")");
+                throw ElfRefused(rs_fail_ = "pipeline checks failed (root signature: " + why + "; plain ELF: " + plain + ")");
         rs_pso_ = why.empty();
         if (!why.empty()) note = "PSOs without root signature (" + why + ")";
     }
@@ -1591,7 +1615,17 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
 #else
                     aco::require(tmpl_mach == expected_mach, "ACO template ELF mach mismatch");
 #endif
-                    const std::vector<uint8_t> spliced = aco::splice(tmpl, r, entry.workgroup);
+                    std::vector<uint8_t> spliced;
+                    try {
+                        spliced = aco::splice(tmpl, r, entry.workgroup);
+                    } catch (const std::exception& x) {
+                        if (const HRESULT removed = dev_->GetDeviceRemovedReason(); FAILED(removed)) {
+                            char hr_buf[16];
+                            snprintf(hr_buf, sizeof hr_buf, "0x%08lx", (unsigned long)removed);
+                            throw std::runtime_error(k.name + ": the D3D12 device was removed (" + hr_buf + ") while loading ACO (" + x.what() + ")");
+                        }
+                        throw ElfRefused(k.name + ": " + x.what());
+                    }
                     AmdElfInfo info;
                     info.elf = spliced.data();
                     info.size = spliced.size();
@@ -1602,7 +1636,8 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
                         release(pso);
                         char b[64];
                         snprintf(b, sizeof b, "ACO ELF pipeline failed (0x%08lx)", (unsigned long)hr);
-                        throw std::runtime_error(b);
+                        if (hr == E_OUTOFMEMORY || FAILED(dev_->GetDeviceRemovedReason())) throw std::runtime_error(b);
+                        throw ElfRefused(k.name + ": the driver refused the ACO ELF (" + b + ")");
                     }
                     pso->SetName(sp.stem().wstring().c_str());
                     k.aco = true;
@@ -1610,6 +1645,8 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
                     if (!note.empty()) k.compiler += ", " + note;
                     k.pso = pso;
                     return k;
+                } catch (const ElfRefused&) {
+                    throw;
                 } catch (const std::exception& x) {
                     if (const HRESULT removed = dev_->GetDeviceRemovedReason(); FAILED(removed)) {
                         char hr_buf[16];
@@ -1631,14 +1668,16 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
     try {
         patched = patch_elf(elf);
     } catch (const std::exception& x) {
-        throw std::runtime_error(k.name + ": " + x.what());
+        throw ElfRefused(k.name + ": " + x.what());
     }
     static const char* const trim = getenv("OSR_ELF_TRIM");   // 0: the driver's code as it came
     if (const uint32_t m = elf_mach(patched); (m == 0x48 || m == 0x4e) && !(trim && *trim == '0')) elf_trim(patched);
     info.elf = patched.data();
     info.size = patched.size();
     ID3D12PipelineState* pso = nullptr;
-    check(make(info, &pso), ("ELF pipeline " + k.name).c_str());
+    const HRESULT hr = make(info, &pso);
+    if (hr == E_OUTOFMEMORY || FAILED(dev_->GetDeviceRemovedReason())) check(hr, ("ELF pipeline " + k.name).c_str());
+    if (FAILED(hr) || !pso) throw ElfRefused("the driver refused the ELF of " + k.name);
     pso->SetName(sp.stem().wstring().c_str());
     if (!note.empty()) k.compiler = k.compiler.empty() ? note : k.compiler + ", " + note;
     k.pso = pso;
@@ -1935,6 +1974,7 @@ bool D3dGpu::init_host(const OsrVkDevice& vd, const uint8_t luid[8], std::unique
     ts_freq_ = vx_->frequency;
     err = vk_check(pack_spv, false);   // the features and the buffer addresses arrived: osr_pack on known texels, our queue
     if (!err.empty()) vx_.reset();
+    else if (log_ && !vx_->note.empty()) log_(("Vulkan host: kernels " + vx_->note).c_str());
     return err.empty();
 }
 

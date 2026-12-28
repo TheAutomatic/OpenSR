@@ -51,6 +51,8 @@ struct Setup {
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceShaderFloat8FeaturesEXT f8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+    VkPhysicalDeviceMaintenance5Features m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES};
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
     DeviceInfo info;
 
     void on(VkBool32& v) {
@@ -109,6 +111,16 @@ bool prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreate
     if (has_cm) cm.pNext = v13.pNext, v13.pNext = &cm;
     if (has_f8) f8.pNext = v13.pNext, v13.pNext = &f8;
     if (has_wl) wl.pNext = v13.pNext, v13.pNext = &wl;
+    // AMD's own driver only: Mesa has no profile by the game's name in its compiler, and reads other kernels
+    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+    vkGetPhysicalDeviceProperties2(phys, &p2);
+    VkPhysicalDeviceMaintenance5Features m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES};
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR, &m5};
+    const char* tw = getenv("OSR_VK_TWIN");   // 0: the kernels compiled on the game's device (A/B)
+    const bool has_pb = drv.driverID != VK_DRIVER_ID_MESA_RADV && !(tw && *tw == '0') && has_ext(exts, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+                        has_ext(exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    if (has_pb) m5.pNext = v13.pNext, v13.pNext = &pb;
     vkGetPhysicalDeviceFeatures2(phys, &f2);
     if (!f2.features.shaderInt64 || !f2.features.shaderInt16 || !v11.storageBuffer16BitAccess || !v12.shaderFloat16 || !v12.bufferDeviceAddress ||
         !v12.hostQueryReset || !v13.subgroupSizeControl || !v13.computeFullSubgroups)
@@ -165,6 +177,8 @@ bool prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreate
     if (s.info.coopmat) ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (s.info.fp8) ext(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
     if (has_wl && wl.workgroupMemoryExplicitLayout) ext(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+    s.info.binaries = has_pb && pb.pipelineBinaries && m5.maintenance5;
+    if (s.info.binaries) ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME), ext(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
     s.out.enabledExtensionCount = uint32_t(s.exts.size());
     s.out.ppEnabledExtensionNames = s.exts.data();
 
@@ -190,8 +204,7 @@ bool prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreate
     if (v12.vulkanMemoryModel) s.promoted(S12, &V12::vulkanMemoryModel, s.vmm, &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModel);
     if (v12.vulkanMemoryModelDeviceScope)
         s.promoted(S12, &V12::vulkanMemoryModelDeviceScope, s.vmm, &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModelDeviceScope);
-    const char* vv = getenv("OSR_VK_VIEWS");
-    s.info.views = vv && !strcmp(vv, "1") && v12.descriptorBindingPartiallyBound && f2.features.shaderStorageImageWriteWithoutFormat;
+    s.info.views = v12.descriptorBindingPartiallyBound && f2.features.shaderStorageImageWriteWithoutFormat;
     if (s.info.views) s.promoted(S12, &V12::descriptorBindingPartiallyBound, s.di, &VkPhysicalDeviceDescriptorIndexingFeatures::descriptorBindingPartiallyBound);
     if (v12.scalarBlockLayout) s.promoted(S12, &V12::scalarBlockLayout, s.sbl, &VkPhysicalDeviceScalarBlockLayoutFeatures::scalarBlockLayout);
     s.promoted(S13, &V13::subgroupSizeControl, s.ssc, &VkPhysicalDeviceSubgroupSizeControlFeatures::subgroupSizeControl);
@@ -209,6 +222,11 @@ bool prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreate
         if (wl.workgroupMemoryExplicitLayout16BitAccess) s.on(n.workgroupMemoryExplicitLayout16BitAccess);
         if (wl.workgroupMemoryExplicitLayout8BitAccess) s.on(n.workgroupMemoryExplicitLayout8BitAccess);
         if (wl.workgroupMemoryExplicitLayoutScalarBlockLayout) s.on(n.workgroupMemoryExplicitLayoutScalarBlockLayout);
+    }
+    if (s.info.binaries) {
+        s.promoted(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &VkPhysicalDeviceVulkan14Features::maintenance5, s.m5,
+                   &VkPhysicalDeviceMaintenance5Features::maintenance5);
+        s.on(s.own(s.pb).pipelineBinaries);
     }
 
     *out = s.out;

@@ -157,8 +157,9 @@ struct ModelRrl : Model {
         auto it = c.b.find(n);
         if (it == c.b.end()) return nullptr;
         if (it->second.res) return static_cast<ID3D12Resource*>(it->second.res);
-        auto ar = c.b.find("arena");
-        return ar != c.b.end() ? static_cast<ID3D12Resource*>(ar->second.res) : nullptr;
+        if (!it->second.addr) return nullptr;   // unallocated placeholder (lazy staging), not an aliased sub-buffer
+        auto fr = c.b.find("frame");
+        return fr != c.b.end() ? static_cast<ID3D12Resource*>(fr->second.res) : nullptr;
     }
 
     explicit ModelRrl(uint32_t p) : P(p) {}
@@ -379,52 +380,21 @@ struct ModelRrl : Model {
             const bool earlier = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FILTER_FAST) != 0
                                                                 : GetEnvironmentVariableA("OSR_RRL_FILTER", v, sizeof v) && v[0] == '0';
             blf = earlier ? "_b0" : "";
-            // history textures: on by default where they run (RX 9000, fast filter, D3D12 with views); OSR_RRL_TEX=0 turns
+            // history textures: on by default where they run (RX 9000, fast filter, views); OSR_RRL_TEX=0 turns
             // them off whatever the host gave (diagnosis)
             const bool env0 = GetEnvironmentVariableA("OSR_RRL_TEX", v, sizeof v) && v[0] == '0';
             const bool t = !env0 && ((c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_HISTORY_TEX) != 0 : true);
-            tex = t && !blf.empty() && c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk();
-            const char* why = blf.empty() ? "the RTX history filter" : !c.views_ok ? "no views" : c.rdna3 ? "RX 7000" : c.rdna2 ? "RX 6000" : c.gpu->vk() ? "Vulkan" : "";
+            tex = t && !blf.empty() && c.sets_ok && !c.rdna3 && !c.rdna2 && (!c.gpu->vk() || c.gpu->host());
+            const char* why = blf.empty() ? "the RTX history filter" : !c.sets_ok ? "no views" : c.rdna3 ? "RX 7000" : c.rdna2 ? "RX 6000" : c.gpu->vk() && !c.gpu->host() ? "Vulkan" : "";
             c.log("history filter: %s%s%s%s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)",
-                  tex ? ", history in textures (hardware sampler)" : t ? ", history in buffers (textures need the fast filter, views and an RX 9000 on D3D12: " : env0 ? ", history in buffers (OSR_RRL_TEX=0)" : ", history in buffers (turned off by the host)",
+                  tex ? ", history in textures (hardware sampler)" : t ? ", history in buffers (textures need the fast filter, views and an RX 9000: " : env0 ? ", history in buffers (OSR_RRL_TEX=0)" : ", history in buffers (turned off by the host)",
                   !tex && t ? why : "", !tex && t ? ")" : "");
         }
-        // activations (E4M3 arena tensors), optional arena aliasing via OSR_RRL_ARENA=1
+        // activations (E4M3 frame tensors); the ones with a short life share "frame" below, once h12 and feat8 are known
         ohr_tex = c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk() && (tex || blf.empty()) && !env_flag_on("OSR_RRL_NO_OHR_TEX");
-        const bool alias_acts = (tlay || h8) && getenv("OSR_RRL_ARENA") && !k_stats;
-        auto al256 = [](uint64_t sz) { return (sz + 255ull) & ~255ull; };
         if (P == 1) c.mk("e0", N * 32);
         if (!tlay && !h8) c.mk("p0", N / 4 * 64), c.mk("p1", N / 16 * 96), c.mk("p2", N / 64 * 128);   // tlay: merges in the blocks (MFUSE)
         c.mk("e1", N / 4 * 64), c.mk("e2", N / 16 * 96);
-        const uint64_t sz_t = N / 64 * 128, sz_m2 = N / 16 * 96, sz_m1 = N / 4 * 64;
-        const uint64_t sz_feat = uint64_t(Wn + 2) * (Hn + 2) * 20 * 2, sz_ohr = I * 4;
-        if (alias_acts) {
-            const uint64_t sz_ohr_a = ohr_tex ? 0ull : sz_ohr;
-            const uint64_t off_b1 = al256(hm ? std::max({sz_t, sz_m2, sz_ohr_a}) : std::max({sz_t, sz_m2, sz_m1}));
-            const uint64_t off_b2 = off_b1 + al256(hm ? std::max(sz_t, sz_m1) : std::max({sz_t, sz_m1, sz_ohr_a}));
-            const uint64_t arena_sz = std::max(sz_feat, off_b2 + al256(sz_m2));
-            c.mk("arena", arena_sz);
-            const Buffer& ar = c.B("arena");
-            auto alias = [&](const char* nm, uint64_t off, uint64_t sz) {
-                Buffer sub;
-                sub.addr = ar.addr + off;
-                sub.size = sz;
-                c.b[nm] = sub;
-            };
-            alias("feat", 0, sz_feat);
-            alias("tA", 0, sz_t), alias("d2", 0, sz_m2);
-            if (hm) {
-                if (!ohr_tex) alias("ohr", 0, sz_ohr);
-            } else {
-                alias("d1", 0, sz_m1);
-                if (!ohr_tex) alias("ohr", off_b1, sz_ohr);
-            }
-            alias("tB", off_b1, sz_t), alias("u1", off_b1, sz_m1), alias("u2", off_b2, sz_m2);
-        } else {
-            c.mk("tA", sz_t), c.mk("tB", sz_t), c.mk("u2", sz_m2), c.mk("d2", sz_m2), c.mk("u1", sz_m1);
-            if (!hm) c.mk("d1", sz_m1);   // M with the head in dec1 (hm): no d1 tensor
-            c.mk("feat", sz_feat);         // one pixel more on each far side (shifted windows)
-        }
         if (P == 2 && !fp8) c.mk("u0", N * 32);   // L: the dec0 up runs inside the dec0 block (rrl_blk32_2h UPFUSE), M FP8 in the head (rrl_head1u)
         // frame state
         c.mk("expo2", 256), c.mk("lum", 4 * (gdiv(960 * 540, 512) + 16));
@@ -432,13 +402,10 @@ struct ModelRrl : Model {
         if (h12) c.log("head surfaces as 12-byte records");
         for (const char* n : {"mve", "hid0", "hid1"}) c.mk(n, R * 4);
         for (const char* n : {"ajab", "mvec"}) c.mk(n, h12 ? 256 : R * 4);   // h12: unused
-        c.mk("aniso", R * (h12 ? 12 : 8));
         if (P == 2) c.mk("hidp", R * 8);   // the head of L does not read it: rrl_feat gets address 0 and leaves it out
         if (ohr_tex) {
             c.b["ohr"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R32_UINT);
             c.log("ohr: 2D R32_UINT Texture2D");
-        } else if (!alias_acts) {
-            c.mk("ohr", sz_ohr);
         }
         if (tex) {   // no address: the kernels reach them through views (frame block 0)
             c.b["ih0"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT), c.b["ih1"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -458,6 +425,8 @@ struct ModelRrl : Model {
             // Preset L always fuses dec0 up into rrl_blk32_2h* (UPFUSE/UPH + HEADFUSE), M FP8 fuses it into rrl_head1u*,
             // and hm fuses dec0 up + head into the dec1 epilogue.
             if (!strcmp(n, "rrl_fc3_64_32") && (P == 1 || fp8 || hm)) continue;
+            // transposed tiles: the merges run in the block after them, the last up in the dec0 block / the head, the M head in dec1 (hm)
+            if (tlay && (strstr(n, "blk64_0") || strstr(n, "blk96_0") || strstr(n, "fc1_") || (hm && strstr(n, "blk64_2")))) continue;
             if (!h8 || (strcmp(n, "rrl_blk64_0") && strcmp(n, "rrl_blk96_0") && !(c.rdna2 && !strncmp(n, "rrl_fc1", 7)))) c.K(kname(n));   // h8: enc1 / enc2 only with the merge (MFUSE)
         }
         if (ldr.empty()) c.K("rrl_expo");
@@ -468,11 +437,34 @@ struct ModelRrl : Model {
         feat8 = fp8 && tlay && !h8 && fx == "xf" && ldr.empty() && !getenv("OSR_RRL_NO_FEAT8") &&
                 (P == 2 ? fxs("rrl_blk64_0mf8t").rfind("xf", 0) == 0 : kname("rrl_blk32_1").find("txf") != std::string::npos);
         if (feat8) c.log("features as E4M3 codes (24 bytes per point)");
+        {   // Tensors that live only inside a frame, in one buffer: each starts on memory whose last reader has run (the chain is a strict
+            // sequence). The features go first; then tA, u2, u1 take turns on the first half and tB, d2, d1 on the second. L: Aniso over
+            // u1, OutputHistRes behind it. M: dec1 writes Aniso while it reads u1, so it comes after both, OutputHistRes over u1.
+            // OSR_RRL_NO_ALIAS=1 (or OSR_K_STATS=1): a buffer each. When ohr_tex is enabled, "ohr" is a 2D Texture2D and excluded here.
+            const bool apart = env_flag_on("OSR_RRL_NO_ALIAS") || k_stats;
+            const uint64_t H = N / 4 * 64, an = (R * (h12 ? 12 : 8) + 255) & ~255ull;
+            const uint64_t oh = ohr_tex ? 0ull : ((I * 4 + 255) & ~255ull), ap = hm ? std::max(H, oh) : 0;
+            struct T { const char* n; uint64_t at, size; };
+            std::vector<T> ts = {{"feat", 0, uint64_t(Wn + 2) * (Hn + 2) * (feat8 ? 24 : 40)},   // one pixel more on each far side (shifted windows)
+                                 {"tA", 0, N / 64 * 128}, {"tB", H, N / 64 * 128}, {"u2", 0, N / 16 * 96}, {"d2", H, N / 16 * 96}, {"u1", 0, H},
+                                 {"aniso", ap, an}};
+            if (!ohr_tex) ts.push_back({"ohr", hm ? 0 : an, oh});
+            if (!hm) ts.push_back({"d1", H, H});   // M with the head in dec1 (hm): no d1 tensor
+            uint64_t all = 0, sum = 0;
+            for (const T& t : ts) all = std::max(all, t.at + t.size), sum += t.size;
+            const uint64_t base = apart ? 0 : c.mk("frame", all).addr;
+            for (const T& t : ts) {
+                if (apart) c.mk(t.n, t.size);
+                else c.b[t.n] = Buffer{nullptr, base + t.at, t.size};
+            }
+            if (!apart) c.log("frame tensors: %llu MB shared for %llu MB", (unsigned long long)(all >> 20), (unsigned long long)(sum >> 20));
+        }
         k64(c, "rrl_down" + ldr + featx + (ohr_tex ? "_ot_tv" : ""));
-        k64(c, "rrl_feat" + ldr + blf + featx + (tex ? "_tbv" : ""));
+        const std::string fe = "rrl_feat" + ldr + (feat8 ? "_f8" : "") + blf + featx;   // as evaluate() names it
+        k64(c, fe + (tex ? "_tbv" : ""));
         k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (h12 ? "p" : "") + (ohr_tex ? "_ot_tbv" : (tex ? "_tbv" : "")));
         if (c.views_ok) {
-            k64(c, "rrl_feat" + ldr + blf + featx + (tex ? "_tv" : "_v"));
+            k64(c, fe + (tex ? "_tv" : "_v"));
             k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (h12 ? "p" : "") + (ohr_tex ? "_ot_tv" : (tex ? "_tv" : "_v")));
             static constexpr const char* const kDownOt[3] = {"_ot_v_tv", "_ot_i_tv", "_ot_io_tv"};
             static constexpr const char* const kDownBuf[3] = {"_v", "_i_v", "_io_v"};
@@ -489,13 +481,16 @@ struct ModelRrl : Model {
         if (hm) c.K(hmk());
         if (P == 1)
             for (const char* n : {"rrl_blk32_1", "rrl_blk32_2h", "rrl_fc1_32_64"}) {
-                if (c.rdna2 && !strcmp(n, "rrl_fc1_32_64")) continue;   // unused with the merges in the blocks; not in the RX 6000 set
+                if ((tlay || c.rdna2) && !strcmp(n, "rrl_fc1_32_64")) continue;   // unused with the merges in the blocks; not in the RX 6000 set
                 c.K(kname(n) + (feat8 && !strcmp(n, "rrl_blk32_1") ? "e8" : h12 && !strcmp(n, "rrl_blk32_2h") ? "p" : ""));
             }
-        else if (!(c.rdna2 && hm))   // the M head in the dec1 block: no fc2 / head kernels in the RX 6000 set
-            for (const char* n : {"rrl_fc2_0_64", fp8 ? (tlay && fxs("rrl_head1u") == "xf" ? "rrl_head1ux" : "rrl_head1u") : "rrl_head1"}) c.K(kname(n));
+        else if (tlay) {
+            if (!hm) c.K(fxs("rrl_head1u") == "xf" ? "rrl_head1ux" : "rrl_head1u");
+        } else if (!(c.rdna2 && hm))   // the M head in the dec1 block: no fc2 / head kernels in the RX 6000 set
+            for (const char* n : {"rrl_fc2_0_64", fp8 ? "rrl_head1u" : "rrl_head1"}) c.K(kname(n));
         if (tlay || h8)   // the merges in the staging of the next block (MFUSE)
-            for (const char* n : {P == 1 ? "rrl_blk64_0m32f8t" : "rrl_blk64_0mf8t", "rrl_blk96_0mf8t", "rrl_blk128_0mf8t"}) c.K((h8 ? h8n(n) : n) + fxs(n));
+            for (const char* n : {P == 1 ? "rrl_blk64_0m32f8t" : "rrl_blk64_0mf8t", "rrl_blk96_0mf8t", "rrl_blk128_0mf8t"})
+                c.K((h8 ? h8n(n) : n) + fxs(n) + (feat8 && P == 2 && strstr(n, "blk64") ? "e8" : ""));
 
         // Cache kernel pointers, block/fc descriptors, and fixed buffer addresses once so evaluate() does zero getenv/map/string work
         a_color_ = c.B("color").addr, a_depth_ = c.B("depth").addr, a_mv_ = c.B("mv").addr;
@@ -640,6 +635,7 @@ struct ModelRrl : Model {
         auto one = [&](const char* n, bool e8) {
             if (!c.b.count(n)) return;
             const Buffer& b = c.B(n);
+            if (!b.res) return;
             std::vector<uint8_t> h(size_t(b.size));
             c.gpu->download(b, h.data(), h.size());
             double s = 0, a = 0, m = 0;
@@ -771,7 +767,7 @@ struct ModelRrl : Model {
         const int sx = b.is_enc ? (odd ? 0 : 2) : (odd ? 2 : 0), sy = b.is_enc ? 2 : 0;
         uint32_t nwx = (w + sx + 3) / 4, nwy = (h + sy + 3) / 4;
         if ((fp8 || h8) && !b.is_enc) {
-            nwx = std::min(nwx, (need(w, true) + sx + 3) / 4);
+            nwx = std::min(nwx, (need(w, true) + 3 * sx + 3) / 4);   // shifted: the next block's last window reaches 2 sx past the render, onto last frame's tokens if this one skips them
             nwy = std::min(nwy, need(h, false) / 4 + (need(h, false) % 4 != 0));
         }
         PC pc;
@@ -799,6 +795,14 @@ struct ModelRrl : Model {
     }
 
     void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) override {
+        if (!c.direct_in && (!a_color_ || !r_color_)) {
+            a_color_ = c.B("color").addr, r_color_ = res_of(c, "color");
+            a_depth_ = c.B("depth").addr, r_depth_ = res_of(c, "depth");
+            a_mv_ = c.B("mv").addr, r_mv_ = res_of(c, "mv");
+        }
+        if (!c.direct_out && c.ofmt == F_RGBA16F && (!a_out_ || !r_out_)) {
+            a_out_ = c.B("out").addr, r_out_ = res_of(c, "out");
+        }
         const uint32_t rw = fr.render_width, rh = fr.render_height;
         // dynamic resolution: the render-size history (HiddenHistory, PrevMvec) is read with last frame's size
         // (rrl_feat: prev_render), last frame's jitter is moved into this frame's render pixels
@@ -863,7 +867,7 @@ struct ModelRrl : Model {
         }
         if (tex) {
             const uint32_t S = DXGI_FORMAT_R16G16B16A16_FLOAT, D = DXGI_FORMAT_R10G10B10A2_UNORM, V = DXGI_FORMAT_R16G16_FLOAT;
-            auto r = [&](const char* n) { return static_cast<ID3D12Resource*>(c.B(n).res); };
+            auto r = [&](const char* n) -> const Buffer& { return c.B(n); };
             c.gpu->srv(r(ih[prv]), 3, S), c.gpu->srv(r("dsh"), 4, D), c.gpu->srv(r(mvd[prv]), 5, V), c.gpu->srv(r(mvd[cur]), 6, V), c.gpu->srv(r("mvn"), 7, V);
             c.gpu->uav(r(ih[cur]), kViewSrvs + 1, S), c.gpu->uav(r("dsh"), kViewSrvs + 2, D), c.gpu->uav(r(mvd[cur]), kViewSrvs + 3, V), c.gpu->uav(r("mvn"), kViewSrvs + 4, V);
             tex_move(c, false);

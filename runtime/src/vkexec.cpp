@@ -24,6 +24,7 @@ extern "C" void osr_vk_load(void);
 #include "split.hpp"
 #include "vk_host.hpp"
 #include "vk_instance.hpp"
+#include "vk_twin.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -42,7 +43,20 @@ struct VkBuf {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     ID3D12Resource* d3d = nullptr;   // shared buffers: the D3D12 resource the memory is
     uint64_t off = 0;                // vkd3d-proton: the resource's place in its VkBuffer (not ours to destroy)
+    VkImage img = VK_NULL_HANDLE;    // create_tex: an image instead of a buffer, always in GENERAL
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    uint32_t w = 0, h = 0;
 };
+
+bool has_depth(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
+           f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT;
+}
+bool has_stencil(VkFormat f) { return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT; }
+VkImageAspectFlags aspects(VkFormat f) {   // every aspect: for a layout transition
+    return has_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(f) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0) : VK_IMAGE_ASPECT_COLOR_BIT;
+}
 
 }  // namespace
 
@@ -84,6 +98,7 @@ VkFormat vk_format(DXGI_FORMAT f) {
     case DXGI_FORMAT_R16_FLOAT: return VK_FORMAT_R16_SFLOAT;
     case DXGI_FORMAT_R16G16_FLOAT: return VK_FORMAT_R16G16_SFLOAT;
     case DXGI_FORMAT_R32G32_FLOAT: return VK_FORMAT_R32G32_SFLOAT;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -140,11 +155,18 @@ struct VkExec::Impl {
     VkPipelineLayout ulayout = VK_NULL_HANDLE;
     VkDescriptorPool upool = VK_NULL_HANDLE;
     VkDescriptorSet wset = VK_NULL_HANDLE;
-    // vkd3d-proton: the views kernels' set 0 (gpu.hpp kViewSrvs), one per slot
+    // the views kernels' set 0 (make_views_layout), kViewSets per slot: a frame's views are written before the first
+    // dispatch that reads them, and into the next set when more come after it (a bound set may not change)
+    static constexpr uint32_t kViewSets = 4;
+    VkSampler lin = VK_NULL_HANDLE;
     VkDescriptorSetLayout vset = VK_NULL_HANDLE;
     VkPipelineLayout vlayout = VK_NULL_HANDLE;
     VkDescriptorPool vpool = VK_NULL_HANDLE;
-    VkDescriptorSet vsets[kSlots] = {};
+    VkDescriptorSet vsets[kSlots * kViewSets] = {};
+    VkDescriptorImageInfo vinfo[kViews] = {};   // the frame's views so far, by vhas
+    uint32_t vhas = 0, vnext = 0;               // vnext: the slot's sets already bound
+    bool vnew = false;                          // views since the last set
+    std::vector<VkBuf*> fresh;                  // create_tex images not in GENERAL yet
     bool radv = false;   // the kernels of <set>/radv where there is one
     bool dot2 = false;   // RADV with SPV_VALVE_mixed_float_dot_product (Mesa 26.1): the RX 6000 ones are made of it
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -171,6 +193,7 @@ struct VkExec::Impl {
     VkPipelineCache pc = VK_NULL_HANDLE;
     std::filesystem::path pc_file;
     bool pc_new = false;   // pipelines were built since the file was written
+    std::unique_ptr<VkTwin> twin;   // Vulkan host: the kernels compiled apart from the game's driver profile
     PFN_vkGetMemoryWin32HandlePropertiesKHR memprops = nullptr;
     PFN_vkImportSemaphoreWin32HandleKHR importsem = nullptr;
     ID3D12Fence *fto = nullptr, *ffrom = nullptr;   // D3D12 -> Vulkan (copies in), Vulkan -> D3D12 (network done)
@@ -189,6 +212,7 @@ struct VkExec::Impl {
     VkCommandBuffer cur = VK_NULL_HANDLE;   // the recording (a slot's or the own one)
     uint32_t slot = 0;
     bool dirty = false;
+    uint32_t pushed = 256;   // bytes of the recording's push constants past the zeros (all at its start)
     bool xfer = false;   // a fill since the last barrier: the next one covers transfers too
     VkPipeline bound = VK_NULL_HANDLE;
     std::shared_ptr<split::Snapshot> snap;
@@ -235,7 +259,53 @@ struct VkExec::Impl {
         return r;
     }
 
+    void view_start() { vhas = vnext = 0, vnew = false; }
+    void view_put(uint32_t index, const VkDescriptorImageInfo& ii) { vinfo[index] = ii, vhas |= 1u << index, vnew = true; }
+
+    // the set of the frame's views, written when views came since the last one
+    VkDescriptorSet view_set() {
+        if (vnew) {
+            if (vnext == kViewSets) throw std::runtime_error("VkExec: too many changes of the views in a frame");
+            VkWriteDescriptorSet w[kViews];
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < kViews; ++i) {
+                if (!(vhas >> i & 1)) continue;
+                const bool out = i >= kViewSrvs;
+                w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w[n].dstSet = vsets[slot * kViewSets + vnext], w[n].dstBinding = out, w[n].dstArrayElement = out ? i - kViewSrvs : i;
+                w[n].descriptorCount = 1, w[n].descriptorType = out ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                w[n++].pImageInfo = &vinfo[i];
+            }
+            vkUpdateDescriptorSets(dev, n, w, 0, nullptr);
+            ++vnext, vnew = false;
+        }
+        if (!vnext) throw std::runtime_error("VkExec: views kernel without views");
+        return vsets[slot * kViewSets + vnext - 1];
+    }
+
+    Buffer image(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage);
+    // the new images out of UNDEFINED, colours zeroed; the caller's barrier follows
+    void settle(VkCommandBuffer c) {
+        if (fresh.empty()) return;
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        std::vector<VkImageMemoryBarrier> ibs;
+        for (const VkBuf* i : fresh) {
+            VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, ib.image = i->img, ib.subresourceRange = all;
+            ib.subresourceRange.aspectMask = aspects(i->fmt);
+            ibs.push_back(ib);
+        }
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, uint32_t(ibs.size()), ibs.data());
+        for (const VkBuf* i : fresh)
+            if (!has_depth(i->fmt)) vkCmdClearColorImage(c, i->img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+        fresh.clear();
+    }
     void drop(VkBuf* r) {
+        std::erase(fresh, r);
+        if (r->view) vkDestroyImageView(dev, r->view, nullptr);
+        if (r->img) vkDestroyImage(dev, r->img, nullptr);
         if (r->buf && !(vi && r->d3d)) vkDestroyBuffer(dev, r->buf, nullptr);
         if (r->mem) vkFreeMemory(dev, r->mem, nullptr);
         if (r->d3d) r->d3d->Release();
@@ -323,7 +393,8 @@ struct VkExec::Impl {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vcheck(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
         reset_qp(c, s, c == own ? 0u : (pq ? kQueries : kNormalQueries));
-        cur = c, slot = s, dirty = false, xfer = false, bound = VK_NULL_HANDLE;
+        cur = c, slot = s, dirty = false, xfer = false, bound = VK_NULL_HANDLE, pushed = 256;
+        view_start();
         if (pq && c != own) {
             vkCmdResetQueryPool(c, pq, s * kProfQueries, kProfQueries);
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pq, s * kProfQueries);
@@ -393,6 +464,7 @@ struct VkExec::Impl {
             if (vlayout) vkDestroyPipelineLayout(dev, vlayout, nullptr);
             if (vpool) vkDestroyDescriptorPool(dev, vpool, nullptr);
             if (vset) vkDestroyDescriptorSetLayout(dev, vset, nullptr);
+            if (lin) vkDestroySampler(dev, lin, nullptr);
             if (oq) oq->Release();
             if (vi) vi->Release();
             return;
@@ -915,31 +987,80 @@ void VkExec::weights(const Buffer& b) {
     vkUpdateDescriptorSets(x.dev, 1, &w, 0, nullptr);
 }
 
+// A 2D image of ours the *_tv / *_tbv kernels sample and store. Zeroed, as the D3D12 one, by the first frame recorded after
+// it (begin_host): on the queue family that uses it
+Buffer VkExec::create_tex(uint32_t w, uint32_t h, uint32_t dxgi) {
+    if (!p_->hosted) throw std::runtime_error("VkExec: textures are for the Vulkan host");
+    return p_->image(w, h, vk_format(DXGI_FORMAT(dxgi)), VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+}
+bool VkExec::stand_in(const OsrVkImage& im, uint32_t w, uint32_t h, bool out, Buffer& own, OsrVkImage& as) {
+    Impl& x = *p_;
+    const auto f = VkFormat(im.format);
+    auto* r = static_cast<VkBuf*>(own.res);
+    if (!r || r->fmt != f || r->w < w || r->h < h) {
+        const VkImageUsageFlags u = out ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                        : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImageFormatProperties fp;
+        if (vkGetPhysicalDeviceImageFormatProperties(x.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, u, 0, &fp) != VK_SUCCESS) return false;
+        free(own);
+        own = x.image(w, h, f, u);
+        x.settle(x.cur), full_barrier(x.cur);
+        r = static_cast<VkBuf*>(own.res);
+    }
+    as = {reinterpret_cast<uint64_t>(r->img), reinterpret_cast<uint64_t>(r->view), im.format, r->w, r->h,
+          uint32_t(out ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT), 0, 0};
+    return true;
+}
+Buffer VkExec::Impl::image(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage) {
+    Impl& x = *this;
+    auto* r = new VkBuf;
+    try {
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D, ci.format = f, ci.extent = {w, h, 1}, ci.mipLevels = 1, ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.usage = usage;
+        r->fmt = f, r->w = w, r->h = h;
+        vcheck(vkCreateImage(x.dev, &ci, nullptr, &r->img), "vkCreateImage");
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(x.dev, r->img, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size, ai.memoryTypeIndex = x.mtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vcheck(vkAllocateMemory(x.dev, &ai, nullptr, &r->mem), "vkAllocateMemory (image)");
+        vcheck(vkBindImageMemory(x.dev, r->img, r->mem, 0), "vkBindImageMemory");
+        VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vc.image = r->img, vc.viewType = VK_IMAGE_VIEW_TYPE_2D, vc.format = ci.format;
+        vc.subresourceRange = {VkImageAspectFlags(has_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
+        vcheck(vkCreateImageView(x.dev, &vc, nullptr, &r->view), "vkCreateImageView");
+        x.fresh.push_back(r);
+    } catch (...) {
+        x.drop(r);
+        throw;
+    }
+    Buffer b;
+    b.res = r;
+    return b;
+}
+
+void VkExec::view(const Buffer& t, uint32_t index) {
+    p_->view_put(index, {VK_NULL_HANDLE, static_cast<const VkBuf*>(t.res)->view, VK_IMAGE_LAYOUT_GENERAL});
+}
+
 // The views of the *_v kernels (vkd3d-proton and the Vulkan host: the game's images are on this device)
 bool VkExec::init_views(std::string& why) {
     Impl& x = *p_;
-    if (x.hosted && (!x.hviews || mesa)) return why = mesa ? "not tried on Mesa" : "the Vulkan host reads copies (OSR_VK_VIEWS=1 before the game's device is made: views)", false;
+    if (x.hosted && (!x.hviews || mesa)) return why = mesa ? "not tried on Mesa" : "the Vulkan host reads copies (a device without partially bound descriptors or stores without a format)", false;
     if (!x.vi && !x.hosted) return why = "the Vulkan executor reads copies", false;
     if (x.vpool) return true;
-    const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT},
-                                               {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT}};
-    const VkDescriptorBindingFlags fl[2] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
-    VkDescriptorSetLayoutBindingFlagsCreateInfo fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    fi.bindingCount = 2, fi.pBindingFlags = fl;
-    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &fi};
-    li.bindingCount = 2, li.pBindings = b;
-    const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 256};
-    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pl.setLayoutCount = 1, pl.pSetLayouts = &x.vset, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &pcr;
-    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSlots * kViewSrvs}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlots * 2}};
+    constexpr uint32_t n = kSlots * Impl::kViewSets;
+    const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n * kViewSrvs}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n * (kViews - kViewSrvs)},
+                                        {VK_DESCRIPTOR_TYPE_SAMPLER, n}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = kSlots, pi.poolSizeCount = 2, pi.pPoolSizes = ps;
-    if (vkCreateDescriptorSetLayout(x.dev, &li, nullptr, &x.vset) != VK_SUCCESS || vkCreatePipelineLayout(x.dev, &pl, nullptr, &x.vlayout) != VK_SUCCESS ||
-        vkCreateDescriptorPool(x.dev, &pi, nullptr, &x.vpool) != VK_SUCCESS)
+    pi.maxSets = n, pi.poolSizeCount = 3, pi.pPoolSizes = ps;
+    if (!make_views_layout(x.dev, x.lin, x.vset, x.vlayout) || vkCreateDescriptorPool(x.dev, &pi, nullptr, &x.vpool) != VK_SUCCESS)
         return why = "Vulkan descriptor set for the views failed", false;
-    std::vector<VkDescriptorSetLayout> ls(kSlots, x.vset);
+    std::vector<VkDescriptorSetLayout> ls(n, x.vset);
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = x.vpool, ai.descriptorSetCount = kSlots, ai.pSetLayouts = ls.data();
+    ai.descriptorPool = x.vpool, ai.descriptorSetCount = n, ai.pSetLayouts = ls.data();
     if (vkAllocateDescriptorSets(x.dev, &ai, x.vsets) != VK_SUCCESS) return why = "Vulkan descriptor sets for the views failed", false;
     return true;
 }
@@ -975,32 +1096,27 @@ void VkExec::view(ID3D12Resource* r, uint32_t index, uint32_t dxgi, uint32_t sta
     vcheck(vkCreateImageView(x.dev, &vc, nullptr, &ii.imageView), "vkCreateImageView");
     x.grave.push_back({x.ticks + kSlots + 2, [d = x.dev, v = ii.imageView] { vkDestroyImageView(d, v, nullptr); }});
     if (!out) x.vi->GetVulkanImageLayout(r, D3D12_RESOURCE_STATES(state), &ii.imageLayout);
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = x.vsets[x.slot], w.dstBinding = out, w.dstArrayElement = out ? index - kViewSrvs : index;
-    w.descriptorCount = 1, w.descriptorType = out ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(x.dev, 1, &w, 0, nullptr);
+    x.view_put(index, ii);
 }
 
-// the same for a Vulkan game's image, through the game's own view of it when it gives one
-void VkExec::view(const OsrVkImage& im, uint32_t index, uint32_t layout) {
+// the same for a Vulkan game's image, or its stand_in. Not through the game's own view of it: that one may be an array's, of another usage or of
+// the depth and the stencil at once
+void VkExec::view(const OsrVkImage& im, uint32_t index, uint32_t layout, bool own) {
     Impl& x = *p_;
-    const bool out = index >= kViewSrvs, depth = im.format == VK_FORMAT_D32_SFLOAT || im.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
-    VkDescriptorImageInfo ii{VK_NULL_HANDLE, reinterpret_cast<VkImageView>(im.view), VkImageLayout(layout)};
-    if (!ii.imageView) {
-        VkImageViewUsageCreateInfo ui{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
-        ui.usage = out ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
-        VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &ui};
-        vc.image = reinterpret_cast<VkImage>(im.image);
-        vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vc.format = VkFormat(im.format);
-        vc.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), im.mip, 1, im.layer, 1};
-        vcheck(vkCreateImageView(x.dev, &vc, nullptr, &ii.imageView), "vkCreateImageView");
-        x.grave.push_back({x.ticks + kSlots + 2, [d = x.dev, v = ii.imageView] { vkDestroyImageView(d, v, nullptr); }});
-    }
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = x.vsets[x.slot], w.dstBinding = out, w.dstArrayElement = out ? index - kViewSrvs : index;
-    w.descriptorCount = 1, w.descriptorType = out ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(x.dev, 1, &w, 0, nullptr);
+    if (own) return x.view_put(index, {VK_NULL_HANDLE, reinterpret_cast<VkImageView>(im.view), VkImageLayout(layout)});
+    const VkFormat f = VkFormat(im.format);
+    const bool depth = f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D16_UNORM;
+    VkImageViewUsageCreateInfo ui{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    ui.usage = index >= kViewSrvs ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &ui};
+    vc.image = reinterpret_cast<VkImage>(im.image);
+    vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vc.format = f;
+    vc.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), im.mip, 1, im.layer, 1};
+    VkImageView v = VK_NULL_HANDLE;
+    vcheck(vkCreateImageView(x.dev, &vc, nullptr, &v), "vkCreateImageView");
+    x.grave.push_back({x.ticks + kSlots + 2, [d = x.dev, v] { vkDestroyImageView(d, v, nullptr); }});
+    x.view_put(index, {VK_NULL_HANDLE, v, VkImageLayout(layout)});
 }
 
 Kernel VkExec::load(const std::string& path, uint32_t subgroup, bool pad) {
@@ -1047,8 +1163,19 @@ Kernel VkExec::load(const std::string& path, uint32_t subgroup, bool pad) {
     fci.pPipelineCreationFeedback = &fb;
     cpi.pNext = &fci;
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = vkCreateComputePipelines(x.dev, x.pc, 1, &cpi, nullptr, &pipe);
-    if (r == VK_SUCCESS) {
+    if (x.twin) {
+        try {
+            bool hit = false;
+            pipe = x.twin->make(path, subgroup, sci, cpi, k.ubo, k.views, hit);
+            ++(hit ? hits : misses);
+        } catch (const std::exception& e) {   // compiled on the game's device from here on
+            note = std::string("compiled under the game's driver profile: ") + e.what();
+            x.twin.reset();
+        }
+    }
+    const bool twin = pipe != VK_NULL_HANDLE;
+    const VkResult r = twin ? VK_SUCCESS : vkCreateComputePipelines(x.dev, x.pc, 1, &cpi, nullptr, &pipe);
+    if (r == VK_SUCCESS && !twin) {
         const bool hit = (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) && (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
         ++(hit ? hits : misses);
         x.pc_new |= !hit;
@@ -1109,7 +1236,8 @@ void VkExec::begin(uint32_t slot) {
         x.tick();
         x.save_pipelines();
         x.ops.clear();
-        x.defer = true, x.slot = s, x.dirty = false, x.bound = VK_NULL_HANDLE;
+        x.defer = true, x.slot = s, x.dirty = false, x.bound = VK_NULL_HANDLE, x.pushed = 256;
+        x.view_start();
         return;
     }
     uint8_t st;
@@ -1168,6 +1296,9 @@ void VkExec::dispatch(const Kernel& k, const void* push, uint32_t push_size, uin
     if (push_size + at > kMaxPushBytes) throw std::runtime_error("push constants do not fit");
     uint8_t w[256] = {};
     memcpy(w + at, push, push_size);
+    // of the block only what may differ from the last push: the rest is zeros there already
+    const uint32_t mine = (at + push_size + 3) & ~3u, wn = std::max(mine, x.pushed);
+    x.pushed = mine;
     if (x.dirty) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
     const auto pipe = reinterpret_cast<VkPipeline>(k.pso);
     const bool bind = x.bound != pipe;
@@ -1175,10 +1306,10 @@ void VkExec::dispatch(const Kernel& k, const void* push, uint32_t push_size, uin
     const bool prof = x.pq && x.cur && x.cur != x.own && x.pn[x.slot] + 3 <= kProfQueries;
     if (prof) vkCmdWriteTimestamp(x.cur, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, x.pq, x.slot * kProfQueries + x.pn[x.slot]++);
     if (k.ubo && !x.wset) throw std::runtime_error(k.name + ": no weights buffer");
-    x.rec([=, layout = k.views ? x.vlayout : k.ubo ? x.ulayout : x.layout, set = k.views ? x.vsets[x.slot] : k.ubo ? x.wset : VK_NULL_HANDLE](VkCommandBuffer c) {
+    x.rec([=, layout = k.views ? x.vlayout : k.ubo ? x.ulayout : x.layout, set = k.views ? x.view_set() : k.ubo ? x.wset : VK_NULL_HANDLE](VkCommandBuffer c) {
         if (bind) vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         if (set) vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof w, w);
+        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, wn, w);
         if (gx && gy && gz) vkCmdDispatch(c, gx, gy, gz);
     });
     if (prof) {
@@ -1209,7 +1340,12 @@ void VkExec::barrier() {
     x.dirty = x.xfer = false;
 }
 
-void VkExec::independent() { if (!getenv("OSR_VK_FULL_BARRIER")) p_->dirty = false; }
+void VkExec::changed() { p_->dirty |= p_->bound != VK_NULL_HANDLE; }
+
+void VkExec::independent() {
+    static const bool full = getenv("OSR_VK_FULL_BARRIER") != nullptr;
+    if (!full) p_->dirty = false;
+}
 
 bool VkExec::stamp(uint32_t query) {
     Impl& x = *p_;
@@ -1333,6 +1469,13 @@ bool VkExec::init_host(const OsrVkDevice& vd, const std::wstring& cache, std::st
         vkGetPhysicalDeviceMemoryProperties(x.phys, &x.mp);
         // the game's device has other features than our own: pipelines of their own file
         init_common(cache.empty() ? cache : cache + L"\\host");
+        if (!di.binaries) note = "compiled under the game's driver profile: no pipeline binaries";
+        else if (x.stats_file.empty()) try {
+            x.twin = std::make_unique<VkTwin>(x.phys, x.dev, cache.empty() ? cache : cache + L"\\host-bin");
+            note = "compiled apart from the game's driver profile";
+        } catch (const std::exception& e) {
+            note = std::string("compiled under the game's driver profile: ") + e.what();
+        }
         x.link = std::make_shared<Impl::Link>();
         x.link->x = p_.get();
         return true;
@@ -1347,7 +1490,9 @@ void VkExec::begin_host(void* cmd, uint32_t slot) {
     auto c = static_cast<VkCommandBuffer>(cmd);
     x.tick();
     x.save_pipelines();
-    x.cur = c, x.slot = slot % kSlots, x.dirty = x.xfer = false, x.bound = VK_NULL_HANDLE;
+    x.cur = c, x.slot = slot % kSlots, x.dirty = x.xfer = false, x.bound = VK_NULL_HANDLE, x.pushed = 256;
+    x.view_start();
+    x.settle(c);
     x.reset_qp(c, x.slot, kNormalQueries);
     full_barrier(c);   // the game's writes into the inputs, and its reads of the output, before ours
 }
@@ -1363,50 +1508,58 @@ void VkExec::copy_images(const std::vector<TexCopy>& cs, bool to_image) {
     if (!x.cur || x.cur == x.own) throw std::runtime_error("VkExec: image copy outside a frame");
     const VkImageLayout copy = to_image ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     auto img = [](const TexCopy& c) -> const OsrVkImage& { return *static_cast<const OsrVkImage*>(c.tex->resource); };
-    auto has_depth = [](VkFormat f) {
-        return f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
-               f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT;
-    };
     std::vector<VkImageMemoryBarrier> ibs;
     for (const TexCopy& c : cs) {
         const OsrVkImage& im = img(c);
         const VkFormat f = VkFormat(im.format);
         const VkImageLayout was = VkImageLayout(c.tex->state);
         if (was == VK_IMAGE_LAYOUT_GENERAL || was == copy) continue;
-        const bool stencil = f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT;
         VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         ib.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.oldLayout = was, ib.newLayout = copy;
         ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         ib.image = reinterpret_cast<VkImage>(im.image);
-        ib.subresourceRange = {VkImageAspectFlags(has_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0) : VK_IMAGE_ASPECT_COLOR_BIT),
-                               im.mip, 1, im.layer, 1};
+        ib.subresourceRange = {aspects(f), im.mip, 1, im.layer, 1};
         if (std::none_of(ibs.begin(), ibs.end(), [&](auto& o) { return o.image == ib.image && o.subresourceRange.baseMipLevel == im.mip && o.subresourceRange.baseArrayLayer == im.layer; }))
             ibs.push_back(ib);
     }
-    // what was written before (the game's images, our kernels' buffers) is done and visible to the copies
+    // our kernels' writes are done and visible to the copies; the game's are since begin_host's barrier
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, uint32_t(ibs.size()), ibs.data());
+    const bool wrote = x.dirty || x.xfer;
+    if (wrote || !ibs.empty())
+        vkCmdPipelineBarrier(x.cur, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, wrote, &mb, 0, nullptr, uint32_t(ibs.size()), ibs.data());
     for (const TexCopy& c : cs) {
         const OsrVkImage& im = img(c);
         const auto* b = static_cast<const VkBuf*>(c.buf->res);
         VkBufferImageCopy r{};
         r.bufferOffset = b->off;
-        r.bufferRowLength = c.pitch / c.texel, r.bufferImageHeight = c.h;
+        r.bufferRowLength = c.texel ? c.pitch / c.texel : 0, r.bufferImageHeight = c.h;
         r.imageSubresource = {VkImageAspectFlags(has_depth(VkFormat(im.format)) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), im.mip, im.layer, 1};
         r.imageOffset = {int32_t(c.tex->x), int32_t(c.tex->y), 0};
         r.imageExtent = {c.w, c.h, 1};
         const VkImageLayout at = VkImageLayout(c.tex->state) == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : copy;
+        if (b->img) {
+            VkImageCopy ic{};
+            ic.srcSubresource = r.imageSubresource, ic.srcOffset = r.imageOffset, ic.extent = r.imageExtent;
+            ic.dstSubresource = {r.imageSubresource.aspectMask, 0, 0, 1};
+            if (to_image) std::swap(ic.srcSubresource, ic.dstSubresource), std::swap(ic.srcOffset, ic.dstOffset);
+            const auto g = reinterpret_cast<VkImage>(im.image);
+            if (to_image) vkCmdCopyImage(x.cur, b->img, VK_IMAGE_LAYOUT_GENERAL, g, at, 1, &ic);
+            else vkCmdCopyImage(x.cur, g, at, b->img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+            continue;
+        }
         if (to_image) vkCmdCopyBufferToImage(x.cur, b->buf, reinterpret_cast<VkImage>(im.image), at, 1, &r);
         else vkCmdCopyImageToBuffer(x.cur, reinterpret_cast<VkImage>(im.image), at, b->buf, 1, &r);
     }
-    // the copies' writes visible to what comes next (our kernels, the game), the images back in their layouts
+    x.dirty = x.xfer = false;
+    if (to_image && ibs.empty()) return;   // the frame's last writes: end_host's barrier
+    // the copies' writes visible to our kernels, the images back in their layouts
     for (auto& ib : ibs) {
         std::swap(ib.oldLayout, ib.newLayout);
-        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     }
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

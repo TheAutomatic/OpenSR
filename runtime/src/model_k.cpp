@@ -129,6 +129,46 @@ struct ModelK : Model {
         }
     }
 
+    // The tensors that live only inside a frame: the first and last pass that touch them (0 hl_input, 1.. the layers in
+    // order, 12 hl_output). In one buffer, over the same bytes when no pass needs both (every pass waits for the one
+    // before); apart on the Vulkan executor and for stats()
+    struct Net {
+        std::string name;
+        uint64_t size;
+        int first, last;
+        uint64_t at = 0;
+    };
+    static ID3D12Resource* res_of(OsrContext& c, const Buffer& b) {
+        if (b.res) return static_cast<ID3D12Resource*>(b.res);
+        if (!b.addr) return nullptr;   // unallocated placeholder (lazy staging), not an aliased sub-buffer
+        auto it = c.b.find("net");
+        return it != c.b.end() ? static_cast<ID3D12Resource*>(it->second.res) : nullptr;
+    }
+    static ID3D12Resource* res_of(OsrContext& c, const char* n) {
+        if (!n) return nullptr;
+        auto it = c.b.find(n);
+        return it != c.b.end() ? res_of(c, it->second) : nullptr;
+    }
+    static void place(OsrContext& c, std::vector<Net> t) {
+        if (c.gpu->vk() || getenv("OSR_K_STATS")) {
+            for (const Net& x : t) c.mk(x.name, x.size);
+            return;
+        }
+        for (Net& x : t) x.size = (x.size + 0xFFFF) & ~0xFFFFull;
+        std::stable_sort(t.begin(), t.end(), [](const Net& x, const Net& y) { return x.size > y.size; });
+        uint64_t end = 0;
+        for (size_t i = 0; i < t.size(); ++i) {
+            for (size_t j = 0; j < i;) {
+                const bool hit = t[i].first <= t[j].last && t[j].first <= t[i].last && t[i].at < t[j].at + t[j].size && t[j].at < t[i].at + t[i].size;
+                if (hit) t[i].at = t[j].at + t[j].size, j = 0;
+                else ++j;
+            }
+            end = std::max(end, t[i].at + t[i].size);
+        }
+        const uint64_t base = c.mk("net", end).addr;
+        for (const Net& x : t) c.b[x.name] = Buffer{nullptr, base + x.at, x.size, nullptr};
+    }
+
     void create(OsrContext& c, const std::wstring& dlss) override {
         auto al = [](double v) { return std::max<uint32_t>(uint32_t(std::ceil(v / 64.0)) * 64, 512); };
         c.nw = al(0.5 * c.ow) / 2, c.nh = al(0.5 * c.oh) / 2;
@@ -154,13 +194,14 @@ struct ModelK : Model {
         exp = exp_req && !c.rdna3 && !c.rdna2;
         pdl16 = exp;
         const uint64_t N = uint64_t(c.nw) * c.nh;
-        c.mk("x16", N * 32), c.mk("pdl", N * (pdl16 ? 32 : 80)), c.mk("hidden", N * 8);
+        std::vector<Net> t = {{"x16", N * 32, 0, 1}, {"pdl", N * (pdl16 ? 32 : 80), 11, 12}};
+        c.mk("hidden", N * 8);
         {
             char v[8] = {};
             const bool tex_off = getenv("OSR_K_NO_TEX") != nullptr || (GetEnvironmentVariableA("OSR_K_TEX", v, sizeof v) && v[0] == '0');
             tex = c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk() && !tex_off;
         }
-        wave32 = c.rdna3 || c.rdna2 || c.gpu->vk() || getenv("OSR_K_WAVE32") != nullptr;
+        wave32 = c.rdna3 || c.rdna2 || (c.gpu->vk() && (!c.gpu->host() || c.gpu->vk_mesa())) || getenv("OSR_K_WAVE32") != nullptr;
         if (tex) {
             for (int i = 0; i < 2; ++i) {
                 chroma[i] = c.gpu->create_tex(ow16, oh16, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -370,10 +411,10 @@ struct ModelK : Model {
             for (auto& p : pairs) sz[p[0]] = sz[p[1]];
             for (const auto& L : kLayers) {
                 auto [lw, lh] = sz[L.name];
-                const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                const int C = L.kind != 'd' ? L.Cin : L.Cout, pass = int(&L - kLayers) + 1;   // enc i is the skip of dec i, pass 11 - i
                 // the up projections and the last decoder's output (pdl head fused in) stay inside the blocks
-                if (strcmp(L.name, "dec0")) c.mk(std::string("y_") + L.name, uint64_t(lw) * lh * C * 2);
-                if (L.kind == 'e') c.mk(std::string("pool_") + L.name, uint64_t(lw / 2) * (lh / 2) * L.Cout * 2);
+                if (strcmp(L.name, "dec0")) t.push_back({std::string("y_") + L.name, uint64_t(lw) * lh * C * 2, pass, L.kind == 'e' ? 12 - pass : pass + 1});
+                if (L.kind == 'e') t.push_back({std::string("pool_") + L.name, uint64_t(lw / 2) * (lh / 2) * L.Cout * 2, pass, pass + 1});
             }
         }
         auto use_f8 = [&](const std::string& n) {
@@ -395,8 +436,9 @@ struct ModelK : Model {
                 c.K(std::string("blk_") + n + v + "a"), c.K(std::string("blk_") + n + v + "b");
             }
             auto [w4, h4] = sz["dec4"];
-            c.mk("hobuf", ob), c.mk("hxbuf", uint64_t(gdiv(w4 + 7, 8)) * gdiv(h4 + 7, 8) * 64 * 128 * 2);
+            t.push_back({"hobuf", ob, 5, 7}), t.push_back({"hxbuf", uint64_t(gdiv(w4 + 7, 8)) * gdiv(h4 + 7, 8) * 64 * 128 * 2, 7, 7});
         }
+        place(c, std::move(t));
         // pwin_tok.comp takes 45-62 KB of LDS: one workgroup per CU (2 per WGP of 128 KB), so one round of the GPU
         // is as many workgroups as CUs. Unknown units: 64 (RX 9070 XT, where the rule was measured)
         const uint32_t cus = c.gpu->compute_units();
@@ -422,7 +464,7 @@ struct ModelK : Model {
         auto cache_buf = [&](const char* nm, uint64_t& a, ID3D12Resource*& r) {
             const Buffer& b = c.B(nm);
             a = b.addr;
-            r = static_cast<ID3D12Resource*>(b.res);
+            r = res_of(c, b);
         };
         cache_buf("color", a_col_, r_col_);
         cache_buf("depth", a_dep_, r_dep_);
@@ -561,10 +603,10 @@ struct ModelK : Model {
             const bool last = n == "dec0";
             static const char* only = getenv("OSR_K_ONLY");   // development: time one layer (output is garbage)
             if (only && n != only) return;
-            auto* r_src = static_cast<ID3D12Resource*>(src.res);
-            auto* r_skp = skip ? static_cast<ID3D12Resource*>(skip->res) : nullptr;
-            auto* r_out = last ? nullptr : static_cast<ID3D12Resource*>(c.B("y_" + n).res);
-            auto* r_o2  = out2 ? static_cast<ID3D12Resource*>(out2->res) : nullptr;
+            auto* r_src = res_of(c, src);
+            auto* r_skp = skip ? res_of(c, *skip) : nullptr;
+            auto* r_out = last ? nullptr : res_of(c, c.B("y_" + n));
+            auto* r_o2  = out2 ? res_of(c, *out2) : nullptr;
             PC pc;
             pc.a(src).a(skip ? skip->addr : 0).a(last ? 0 : c.B("y_" + n).addr).a(W);
             pc.i(int(w)).i(int(h)).i(sx).i(sy);
@@ -587,8 +629,8 @@ struct ModelK : Model {
             // MLP and the output by window and token block (pwin_tok.comp OBUF). Same bits
             const bool la = lanes(c, n, "_la");   // windows x heads, then windows x halves, whatever their number
             if (la || ((n == "enc4" || n == "dec5" || n == "dec4") && 2 * gx * gy <= tok_max)) {
-                auto* r_ho = static_cast<ID3D12Resource*>(c.B("hobuf").res);
-                auto* r_hx = static_cast<ID3D12Resource*>(c.B("hxbuf").res);
+                auto* r_ho = res_of(c, "hobuf");
+                auto* r_hx = res_of(c, "hxbuf");
                 pc.a(c.B("hobuf").addr).a(c.B("hxbuf").addr);
                 pc.a(wbt.res ? wbt.addr : 0);
                 out.push_back({&c.K("blk_" + n + (la ? "_la" : "_a")), pc, gx, gy, n == "dec5" ? 8u : 4u, {r_src, r_skp, nullptr, nullptr}, {r_ho, r_hx}});
@@ -626,6 +668,7 @@ struct ModelK : Model {
         static const bool on = getenv("OSR_K_STATS") != nullptr;
         if (!on || (c.frames != 1 && c.frames != 2)) return;
         auto one = [&](const std::string& n, const Buffer& b) {
+            if (!b.res) return;
             std::vector<uint16_t> h(size_t(b.size / 2));
             c.gpu->download(b, h.data(), h.size() * 2);
             double s = 0, a = 0, m = 0;
@@ -651,6 +694,16 @@ struct ModelK : Model {
     }
 
     void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) override {
+        if (!c.direct_in && (!a_col_ || !r_col_)) {
+            const Buffer& bc = c.B("color"), &bd = c.B("depth"), &bm = c.B("mv");
+            a_col_ = bc.addr, r_col_ = res_of(c, bc);
+            a_dep_ = bd.addr, r_dep_ = res_of(c, bd);
+            a_mv_  = bm.addr, r_mv_  = res_of(c, bm);
+        }
+        if (!c.direct_out && c.ofmt == F_RGBA16F && (!a_out_ || !r_out_)) {
+            const Buffer& bo = c.B("out");
+            a_out_ = bo.addr, r_out_ = res_of(c, bo);
+        }
         const uint32_t rw = fr.render_width, rh = fr.render_height, ow = c.ow, oh = c.oh, nw = c.nw, nh = c.nh;
         // parameters (values as gpu/tools/hl_hand.py from the host structs of ref-impl/pwin/hiluma.py)
         const double sx = double(rw) / ow, sy = double(rh) / oh;
