@@ -14,6 +14,7 @@
 #include "embed.hpp"
 #include "fmt_x.hpp"
 #include "selftest_mark.hpp"
+#include "stack_guard.hpp"
 #include "vk_host.hpp"
 
 #include <algorithm>
@@ -997,57 +998,61 @@ template <class F> int32_t guarded(OsrContext* c, F&& f) {
 }
 
 int32_t api_check(const void* luid, const wchar_t* dlss) {
-    return guarded(nullptr, [&] {
-        // a warm ELF cache answers without a Vulkan device (the cached osr_pack ELF carries the gfx target)
-        const AdapterInfo ad = adapter_info(luid, default_cache());
-        if (ad.ok && ad.vendor != 0x1002) throw std::invalid_argument("GPU " + ad.name + " is not an AMD Radeon");
-        const fs::path spv_base = resolve_spv_dir(module_dir());
-        const std::string pack = osr::u8::text(spv_base / L"osr_pack.spv");
-        std::vector<uint8_t> elf = ad.ok ? cached_elf(ad.cache, pack, 32) : std::vector<uint8_t>();
-        std::string name = ad.name;
-        int fam = 0;
-        if (elf.empty()) {
-            VkCompiler vc;
-            std::string e;
-            if (!vc.init(static_cast<const uint8_t*>(luid), e)) throw std::runtime_error("Vulkan: " + e);
-            elf = vc.pipeline_elf(pack, 32);
-            name = vc.name;
-            if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
-            // no pipeline ELF (RADV, a driver that stopped giving it): the family from the device's features, as the
-            // Vulkan executor does at Create
-            if (!elf_mach(elf) && (ad.ok || name.find("RADV") != std::string::npos)) fam = vc.fp8 ? 4 : vc.coopmat ? 3 : 2;
-        }
-        if (!fam) fam = gpu_family(elf, name);
-        if (fam != 4) family_dir(spv_base, fam);
-        if (dlss && *dlss) {
-            Blob b;
-            std::string l;
-            load_k_blob(dlss, b, l, default_cache());
-        }
+    return with_stack_headroom([&] {
+        return guarded(nullptr, [&] {
+            // a warm ELF cache answers without a Vulkan device (the cached osr_pack ELF carries the gfx target)
+            const AdapterInfo ad = adapter_info(luid, default_cache());
+            if (ad.ok && ad.vendor != 0x1002) throw std::invalid_argument("GPU " + ad.name + " is not an AMD Radeon");
+            const fs::path spv_base = resolve_spv_dir(module_dir());
+            const std::string pack = osr::u8::text(spv_base / L"osr_pack.spv");
+            std::vector<uint8_t> elf = ad.ok ? cached_elf(ad.cache, pack, 32) : std::vector<uint8_t>();
+            std::string name = ad.name;
+            int fam = 0;
+            if (elf.empty()) {
+                VkCompiler vc;
+                std::string e;
+                if (!vc.init(static_cast<const uint8_t*>(luid), e)) throw std::runtime_error("Vulkan: " + e);
+                elf = vc.pipeline_elf(pack, 32);
+                name = vc.name;
+                if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
+                // no pipeline ELF (RADV, a driver that stopped giving it): the family from the device's features, as the
+                // Vulkan executor does at Create
+                if (!elf_mach(elf) && (ad.ok || name.find("RADV") != std::string::npos)) fam = vc.fp8 ? 4 : vc.coopmat ? 3 : 2;
+            }
+            if (!fam) fam = gpu_family(elf, name);
+            if (fam != 4) family_dir(spv_base, fam);
+            if (dlss && *dlss) {
+                Blob b;
+                std::string l;
+                load_k_blob(dlss, b, l, default_cache());
+            }
+        });
     });
 }
 
 int32_t api_create(const OsrCreateInfo* ci, void** ctx) {
     if (!ci || !ctx || ci->size < offsetof(OsrCreateInfo, options)) return set_err("bad OsrCreateInfo"), OSR_INVALID_ARGUMENT;
-    auto c = std::make_unique<OsrContext>();
-    if (ci->backend == OSR_BACKEND_D3D12 && driver_path("safe")) c->safe = "OPENNR_DRIVER_PATH=safe";
-    std::string refused;
-    int32_t r = guarded(c.get(), [&] {
-        try {
-            c->create(*ci);
-        } catch (const ElfRefused& e) {
-            refused = e.what();
-            throw;
+    return with_stack_headroom([&] {
+        auto c = std::make_unique<OsrContext>();
+        if (ci->backend == OSR_BACKEND_D3D12 && driver_path("safe")) c->safe = "OPENNR_DRIVER_PATH=safe";
+        std::string refused;
+        int32_t r = guarded(c.get(), [&] {
+            try {
+                c->create(*ci);
+            } catch (const ElfRefused& e) {
+                refused = e.what();
+                throw;
+            }
+        });
+        if (r != OSR_OK && !refused.empty() && ci->backend == OSR_BACKEND_D3D12) {
+            c = nullptr;
+            c = std::make_unique<OsrContext>();
+            c->safe = refused;
+            r = guarded(c.get(), [&] { c->create(*ci); });
         }
+        if (r == OSR_OK) *ctx = c.release();
+        return r;
     });
-    if (r != OSR_OK && !refused.empty() && ci->backend == OSR_BACKEND_D3D12) {
-        c = nullptr;
-        c = std::make_unique<OsrContext>();
-        c->safe = refused;
-        r = guarded(c.get(), [&] { c->create(*ci); });
-    }
-    if (r == OSR_OK) *ctx = c.release();
-    return r;
 }
 
 int32_t api_destroy(void* ctx) {

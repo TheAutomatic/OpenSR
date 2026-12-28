@@ -21,6 +21,7 @@
 #include "path_u8.hpp"
 #include "selftest_mark.hpp"
 #include "split.hpp"
+#include "stack_guard.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1038,6 +1039,7 @@ uint32_t D3dGpu::compute_units() {
 
 bool D3dGpu::init(ID3D12Device* dev, std::unique_ptr<VkCompiler>* compiler, const std::wstring& cache, std::string& err) {
     try {
+        pin_d3d12_module();
         dev_ = dev;
         dev_->AddRef();
         const LUID luid = dev->GetAdapterLuid();
@@ -1469,7 +1471,7 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgro
         ++hits_;
         return elf;
     }
-    elf = compiler().pipeline_elf(spv_path, subgroup);
+    elf = with_stack_headroom([&] { return compiler().pipeline_elf(spv_path, subgroup); });
     if (elf.empty()) throw ElfRefused("the Vulkan driver gave no pipeline ELF for " + osr::u8::text(osr::u8::path(spv_path).stem()));
     ++misses_;
     store_elf(cache_, spv_path, subgroup, elf);
@@ -1517,6 +1519,8 @@ std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* r
 }
 
 Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
+    if (current_stack_headroom() < 512u * 1024u)
+        return with_stack_headroom([&] { return load(spv_path, subgroup, aco); });
     // Under Pure-ACO (OPENSR_PURE_ACO / OSR_ACO=1), each kernel uses its pinned offline wave size;
     // the LLPC wave-width overrides (OSR_K_WAVE32, OSR_K_IN64, OSR_RRL_WAVE32) and `aco` flag apply under LLPC only.
     (void)aco;

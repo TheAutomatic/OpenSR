@@ -13,8 +13,10 @@
 // OPENNR_DRIVER_PATH, for a driver newer than this build: "safe" leaves the ELFs alone from the start, "trust" takes PAL
 // metadata 3.7 and later as 3.6 (the self-tests still decide)
 inline bool driver_path(const char* what) {
-    const char* e = std::getenv("OPENNR_DRIVER_PATH");
-    return e && !std::strcmp(e, what);
+    if (!what) return false;
+    char buf[32] = {};
+    const DWORD n = GetEnvironmentVariableA("OPENNR_DRIVER_PATH", buf, sizeof buf);
+    return n > 0 && n < sizeof buf && !std::strcmp(buf, what);
 }
 
 struct SelfTestMark {
