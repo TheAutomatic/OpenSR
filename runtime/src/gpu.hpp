@@ -261,7 +261,12 @@ public:
     Kernel load(const std::string& spv_path, uint32_t subgroup = 0, bool aco = true);   // aco: its ACO record where aco.txt names it
     void destroy(Kernel& k);
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
+    // Per-resource UAV barrier tracking (zero-alloc 64-slot table; falls back to global UAV(nullptr) on overflow or unbind).
+    void dispatch_sync(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz,
+                       std::initializer_list<ID3D12Resource*> reads, std::initializer_list<ID3D12Resource*> writes);
     void barrier();   // UAV barrier (all buffers)
+    // Mark tracked/dirty UAV state as flushed after an external global UAV(nullptr) barrier.
+    void clear_tracked() { dirty_ = false; ntracked_ = 0; }
     void independent();   // no barrier before the next dispatch (it does not touch the previous ones' output)
     void stamp();
     uint32_t queries() const { return nquery_; }
@@ -332,6 +337,14 @@ private:
     uint32_t desc_lo_ = 0;   // root constant 61 of the *_v kernels in the bound recording
     bool dirty_ = false;
     std::vector<D3D12_RESOURCE_BARRIER> moves_;   // of move(), recorded with the next barrier
+    struct TrackedRes {
+        ID3D12Resource* res = nullptr;
+        uint8_t flags = 0;   // 1 = pending read, 2 = pending write
+    };
+    static constexpr uint32_t kMaxTracked = 64;
+    TrackedRes tracked_[kMaxTracked]{};
+    uint32_t ntracked_ = 0;
+    void track_clear_res(ID3D12Resource* r);
     const Kernel* bound_ = nullptr;
     std::mutex own_m_;
     uint32_t hits_ = 0, misses_ = 0;

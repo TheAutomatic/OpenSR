@@ -82,6 +82,8 @@ struct ModelK : Model {
         const Kernel* k;
         PC pc;
         uint32_t gx, gy, gz;
+        ID3D12Resource* r_in[4]{};
+        ID3D12Resource* r_out[2]{};
     };
     std::vector<Disp> net[8];   // the block dispatches of each window-shift phase (frame & 7), recorded once in create
 
@@ -90,6 +92,10 @@ struct ModelK : Model {
     const Kernel* k_in_[2]{};
     const Kernel* k_out_[2]{};
     const Kernel* k_out_p_ = nullptr;
+
+    uint64_t a_col_ = 0, a_dep_ = 0, a_mv_ = 0, a_ex_ = 0, a_ae_ = 0, a_x16_ = 0, a_pdl_ = 0, a_hid_ = 0, a_out_ = 0;
+    ID3D12Resource *r_col_ = nullptr, *r_dep_ = nullptr, *r_mv_ = nullptr, *r_ex_ = nullptr, *r_ae_ = nullptr;
+    ID3D12Resource *r_x16_ = nullptr, *r_pdl_ = nullptr, *r_hid_ = nullptr, *r_out_ = nullptr;
 
     bool mvhi = false;   // motion vectors at output resolution (MVLowRes off): hl_*_mvhi kernels
     bool ldr = false;    // colour already tone mapped (IsHDR off): hl_*_ldr kernels
@@ -413,6 +419,20 @@ struct ModelK : Model {
             k_expo_v_ = &c.K("k_expo_v");
         }
         if (c.views_ok && c.packs()) k_out_p_ = &k64(c, hl_out_p());   // opensr-gfx103 has no *_p_v
+        auto cache_buf = [&](const char* nm, uint64_t& a, ID3D12Resource*& r) {
+            const Buffer& b = c.B(nm);
+            a = b.addr;
+            r = static_cast<ID3D12Resource*>(b.res);
+        };
+        cache_buf("color", a_col_, r_col_);
+        cache_buf("depth", a_dep_, r_dep_);
+        cache_buf("mv", a_mv_, r_mv_);
+        cache_buf("expo", a_ex_, r_ex_);
+        if (ae) cache_buf("ae_part", a_ae_, r_ae_);
+        cache_buf("x16", a_x16_, r_x16_);
+        cache_buf("pdl", a_pdl_, r_pdl_);
+        cache_buf("hidden", a_hid_, r_hid_);
+        cache_buf("out", a_out_, r_out_);
     }
 
     // The input / output kernels as wave64 on RX 9000 under D3D12 (their subgroup shuffles stay inside 32 lanes).
@@ -499,27 +519,28 @@ struct ModelK : Model {
         const float pre = fr.pre_exposure != 0 ? fr.pre_exposure : 1.0f;
         auto pc = [&](int mode, int src, int rs, const OsrTexture& t) {
             PC p;
-            p.a(c.B("color")).a(ae ? c.B("ae_part").addr : 0).a(c.B("expo"));
+            p.a(a_col_).a(ae ? a_ae_ : 0).a(a_ex_);
             p.i(int(fr.render_width)).i(int(fr.render_width)).i(int(fr.render_height)).i(int(aw)).i(int(ah));
             p.i(int(gdiv(aw, 16) * gdiv(ah, 16))).i(mode).i(src).i(rs).i(0);
             p.f(1.0f / pre).f(0.18f / (1.0f - 0.18f)).f(1.0f / float(aw * ah)).f(0).i(int(t.x)).i(int(t.y));
             return p;
         };
         if (ae) {
-            if (ae_calls++ % 2) return c.B("expo").addr + 32;   // the slots of the frame in between
+            if (ae_calls++ % 2) return a_ex_ + 32;   // the slots of the frame in between
             const Kernel* k0 = c.direct_in && k_expo_v_ ? k_expo_v_ : k_expo_;
             const PC p0 = pc(0, 2, 0, fr.color), p1 = pc(1, 2, reset ? 1 : 0, fr.color);
-            c.gpu->dispatch(*k0, p0.b, p0.n, gdiv(aw, 16), gdiv(ah, 16), 1);
-            c.gpu->dispatch(*k_expo_, p1.b, p1.n, 1, 1, 1);
-            return c.B("expo").addr;
+            auto* r_col = c.direct_in ? nullptr : r_col_;
+            c.gpu->dispatch_sync(*k0, p0.b, p0.n, gdiv(aw, 16), gdiv(ah, 16), 1, {r_col}, {r_ae_});
+            c.gpu->dispatch_sync(*k_expo_, p1.b, p1.n, 1, 1, 1, {r_ae_}, {r_ex_});
+            return a_ex_;
         }
         const int src = !ldr && fr.exposure.resource ? 1 : 0;
         const bool prev0 = std::exchange(no_expo, !src);
         if (!src && (prev0 || reset)) return zeros;
         const Kernel* k2 = c.direct_expo && k_expo_v_ ? k_expo_v_ : k_expo_;
         const PC p2 = pc(2, src, reset ? 1 : prev0 ? 2 : 0, fr.exposure);
-        c.gpu->dispatch(*k2, p2.b, p2.n, 1, 1, 1);
-        return c.B("expo").addr;
+        c.gpu->dispatch_sync(*k2, p2.b, p2.n, 1, 1, 1, {r_ex_}, {r_ex_});
+        return a_ex_;
     }
 
     // the per-frame push constants of the network only change with frame & 7 (window shifts): built once in create,
@@ -533,13 +554,17 @@ struct ModelK : Model {
         const Buffer& W = wblob;
         // the linears run inside the blocks: merge (encoders, -> pool_), up (decoders, from the previous low resolution
         // output), pdl head (dec0, -> pdl)
-        auto block = [&](const LayerDef& L, const Buffer& src, const Buffer* skip, uint64_t out2, const char* wf, const char* bf) {
+        auto block = [&](const LayerDef& L, const Buffer& src, const Buffer* skip, const Buffer* out2, const char* wf, const char* bf) {
             const std::string n = L.name;
             auto [w, h] = sz[n];
             auto [sx, sy] = sh[n];
             const bool last = n == "dec0";
             static const char* only = getenv("OSR_K_ONLY");   // development: time one layer (output is garbage)
             if (only && n != only) return;
+            auto* r_src = static_cast<ID3D12Resource*>(src.res);
+            auto* r_skp = skip ? static_cast<ID3D12Resource*>(skip->res) : nullptr;
+            auto* r_out = last ? nullptr : static_cast<ID3D12Resource*>(c.B("y_" + n).res);
+            auto* r_o2  = out2 ? static_cast<ID3D12Resource*>(out2->res) : nullptr;
             PC pc;
             pc.a(src).a(skip ? skip->addr : 0).a(last ? 0 : c.B("y_" + n).addr).a(W);
             pc.i(int(w)).i(int(h)).i(sx).i(sy);
@@ -548,7 +573,7 @@ struct ModelK : Model {
                 pc.i(int(blob.at(n + (!strcmp(p, ".wo") && blob.off.count(n + ".wov") ? ".wov" : p))));
             pc.i(int(blob.at("enc0.we"))).i(int(blob.at("enc0.be")));
             pc.i(int(blob.at(n == "enc0" ? "enc0.weh" : n + ".g1"))).i(int(blob.at(n + ".g2")));
-            pc.a(out2).i(wf ? int(blob.at(n + wf)) : 0).i(bf ? int(blob.at(n + bf)) : 0);
+            pc.a(out2 ? out2->addr : 0).i(wf ? int(blob.at(n + wf)) : 0).i(bf ? int(blob.at(n + bf)) : 0);
             pc.i(last ? int(pdl16 ? wp16_off : blob.at("dec0.wp")) : 0).i(last ? int(pdl16 ? bp16_off : blob.at("dec0.bp")) : 0);
             // dec5 always, and the other low resolution layers while 4 workgroups per window fit in one round of the
             // GPU, one per CU (measured on 64 CUs: enc4/dec4 gain with 48-60 workgroups at 1080p and lose with 72-96 at
@@ -562,33 +587,35 @@ struct ModelK : Model {
             // MLP and the output by window and token block (pwin_tok.comp OBUF). Same bits
             const bool la = lanes(c, n, "_la");   // windows x heads, then windows x halves, whatever their number
             if (la || ((n == "enc4" || n == "dec5" || n == "dec4") && 2 * gx * gy <= tok_max)) {
+                auto* r_ho = static_cast<ID3D12Resource*>(c.B("hobuf").res);
+                auto* r_hx = static_cast<ID3D12Resource*>(c.B("hxbuf").res);
                 pc.a(c.B("hobuf").addr).a(c.B("hxbuf").addr);
                 pc.a(wbt.res ? wbt.addr : 0);
-                out.push_back({&c.K("blk_" + n + (la ? "_la" : "_a")), pc, gx, gy, n == "dec5" ? 8u : 4u});
-                out.push_back({&c.K("blk_" + n + (la ? "_lb" : "_b")), pc, gx, gy, la ? 2u : 4u});
+                out.push_back({&c.K("blk_" + n + (la ? "_la" : "_a")), pc, gx, gy, n == "dec5" ? 8u : 4u, {r_src, r_skp, nullptr, nullptr}, {r_ho, r_hx}});
+                out.push_back({&c.K("blk_" + n + (la ? "_lb" : "_b")), pc, gx, gy, la ? 2u : 4u, {r_src, r_skp, r_ho, r_hx}, {r_out, r_o2}});
                 return;
             }
             if (!tok && fp8 && n != "enc0" && n != "dec5" && n != "dec0" && fp8_skip.find(n) == std::string::npos) {
                 auto [wo8, so8] = f8_off.at(n);
                 pc.a(wbf8.addr + wo8).a(wsf8.addr + so8).a(wbt.res ? wbt.addr : 0);
-                out.push_back({&c.K("blk_" + n + "_f8"), pc, gx, gy, 1u});
+                out.push_back({&c.K("blk_" + n + "_f8"), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
                 return;
             }
             pc.a(0).a(0).a(wbt.res ? wbt.addr : wq.res ? wq.addr : 0);   // the tile-major (or int8) copy after the head buffers' place
-            out.push_back({&c.K(last && pdl16 ? "blk_dec0_pdl16" : (tok && n != "dec5" ? "blk_" + n + "_t" : kname(c, n))), pc, gx, gy, tok ? 4u : 1u});
+            out.push_back({&c.K(last && pdl16 ? "blk_dec0_pdl16" : (tok && n != "dec5" ? "blk_" + n + "_t" : kname(c, n))), pc, gx, gy, tok ? 4u : 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
         };
         const Buffer* src = &c.B("x16");
         for (int i = 0; i < 5; ++i) {
             const std::string n = kLayers[i].name;
-            block(kLayers[i], *src, nullptr, c.B("pool_" + n).addr, ".wm", ".bm");
+            block(kLayers[i], *src, nullptr, &c.B("pool_" + n), ".wm", ".bm");
             src = &c.B("pool_" + n);
         }
-        block(kLayers[5], *src, nullptr, 0, nullptr, nullptr);
+        block(kLayers[5], *src, nullptr, nullptr, nullptr, nullptr);
         src = &c.B("y_dec5");
         for (int i = 6; i < 11; ++i) {
             const LayerDef& L = kLayers[i];
             const std::string n = L.name, e = std::string("enc") + n.substr(3);
-            block(L, *src, &c.B("y_" + e), i == 10 ? c.B("pdl").addr : 0, ".wu", ".bu");
+            block(L, *src, &c.B("y_" + e), i == 10 ? &c.B("pdl") : nullptr, ".wu", ".bu");
             if (i < 10) src = &c.B("y_" + n);
         }
     }
@@ -657,11 +684,13 @@ struct ModelK : Model {
             p.i(80, {0, 0, rx, ry, 0, 0, rx, ry, 0, 0, rx, ry});
             p.i(128, {int(nw), int(rw), int(ow16), int(oh16), int(nh), dinv, int(ow)});
             if (mvhi) p.i(112, {0, 0, int(ow) - 1, int(oh) - 1});   // motion rect and pitch at output size
-            p.a(160, c.B("color").addr), p.a(168, c.B("depth").addr), p.a(176, c.B("mv").addr), p.a(184, expo);
-            p.a(192, chroma[cur].addr), p.a(200, c.B("hidden").addr), p.a(208, c.B("x16").addr);
+            p.a(160, a_col_), p.a(168, a_dep_), p.a(176, a_mv_), p.a(184, expo);
+            p.a(192, chroma[cur].addr), p.a(200, a_hid_), p.a(208, a_x16_);
             if (c.direct_in)   // views: the rects index the game's textures from their subrect origin
                 p.i(216, {int(fr.color.x), int(fr.color.y), int(fr.depth.x), int(fr.depth.y), int(fr.motion.x), int(fr.motion.y)});
         }
+        const bool pk = c.ofmt != F_RGBA16F;
+        const Buffer* b_raw_out = (pk && !c.direct_out) ? &c.B("raw_out") : nullptr;
         {
             Blk p{pin + 512};
             if (mvhi) {   // InMVScale / (output x (1 / output)) in f32, as the host
@@ -682,16 +711,15 @@ struct ModelK : Model {
             p.i(96, {0, 0, rx, ry, 0, 0, rx, ry, 0, 0, rx, ry});
             p.i(144, {0, 0, int(ow), int(oh)});
             // other output formats: hl_output stores the game's format into raw_out (rows of pitch_of bytes)
-            const bool pk = c.ofmt != F_RGBA16F;
             p.i(160, {int(nw), int(nh), int(rw), int(pk ? pitch_of(ow, c.ofmt) : c.opitch), int(ow16), int(oh16), int(ow), pk ? int(c.ofmt) : 0});
             if (mvhi) p.i(112, {0, 0, int(ow) - 1, int(oh) - 1});
             float hc[8] = {half_val(0.04), half_val(1.0 / (1.0 - 0.04)), half_val(8.000800132751465), half_val(-8.0 / (sx * 0.5)),
                            half_val(-8.0 / (sy * 0.5)), 0, 0, 0};
             memcpy(pin + 512 + 192, hc, sizeof hc);
-            p.a(224, c.B("color").addr), p.a(232, c.B("depth").addr), p.a(240, c.B("mv").addr), p.a(248, expo);
-            p.a(256, chroma[cur].addr), p.a(264, luma[cur].addr), p.a(272, c.B("pdl").addr);
+            p.a(224, a_col_), p.a(232, a_dep_), p.a(240, a_mv_), p.a(248, expo);
+            p.a(256, chroma[cur].addr), p.a(264, luma[cur].addr), p.a(272, a_pdl_);
             p.a(280, lut.addr + uint64_t(lrow) * 2048 * 16);
-            p.a(288, chroma[1 - cur].addr), p.a(296, luma[1 - cur].addr), p.a(304, c.B("hidden").addr), p.a(312, c.B(pk && !c.direct_out ? "raw_out" : "out").addr);
+            p.a(288, chroma[1 - cur].addr), p.a(296, luma[1 - cur].addr), p.a(304, a_hid_), p.a(312, b_raw_out ? b_raw_out->addr : a_out_);
             if (c.direct_in) p.i(320, {int(fr.color.x), int(fr.color.y), int(fr.depth.x), int(fr.depth.y), int(fr.motion.x), int(fr.motion.y)});
             if (c.direct_out) p.i(144, {int(fr.output.x), int(fr.output.y), int(ow), int(oh)}), p.i(344, {1});   // stored at the subrect
         }
@@ -707,13 +735,26 @@ struct ModelK : Model {
             c.gpu->move(luma[1 - cur], tst_l[1 - cur], U);
         }
         const PC pc_in = PC().a(c.slot_addr(slot));
-        c.gpu->dispatch(*k_in_[c.direct_in ? 1 : 0], pc_in.b, pc_in.n, gdiv(4 * nw, 16), gdiv(2 * nh, 32), 1);
+        auto* r_col = c.direct_in ? nullptr : r_col_;
+        auto* r_dep = c.direct_in ? nullptr : r_dep_;
+        auto* r_mv  = c.direct_in ? nullptr : r_mv_;
+        auto* r_ch0 = tex ? nullptr : static_cast<ID3D12Resource*>(chroma[cur].res);
+        auto* r_ch1 = tex ? nullptr : static_cast<ID3D12Resource*>(chroma[1 - cur].res);
+        auto* r_lu0 = tex ? nullptr : static_cast<ID3D12Resource*>(luma[cur].res);
+        auto* r_lu1 = tex ? nullptr : static_cast<ID3D12Resource*>(luma[1 - cur].res);
+        c.gpu->dispatch_sync(*k_in_[c.direct_in ? 1 : 0], pc_in.b, pc_in.n, gdiv(4 * nw, 16), gdiv(2 * nh, 32), 1,
+                             {r_col, r_dep, r_mv, r_ex_, r_ch0, r_hid_}, {r_x16_});
         c.gpu->stamp();
-        for (const Disp& d : net[c.frames & 7]) c.gpu->dispatch(*d.k, d.pc.b, d.pc.n, d.gx, d.gy, d.gz);
+        for (const Disp& d : net[c.frames & 7])
+            c.gpu->dispatch_sync(*d.k, d.pc.b, d.pc.n, d.gx, d.gy, d.gz,
+                                 {d.r_in[0], d.r_in[1], d.r_in[2], d.r_in[3]}, {d.r_out[0], d.r_out[1]});
         c.gpu->stamp();
         const PC pc_out = PC().a(c.slot_addr(slot) + 512);
         const Kernel* ko = (c.direct_out && c.ofmt != F_RGBA16F && k_out_p_) ? k_out_p_ : k_out_[c.direct_in ? 1 : 0];
-        c.gpu->dispatch(*ko, pc_out.b, pc_out.n, ow16 / 16, oh16 / 16, 1);
+        auto* r_dst = c.direct_out ? static_cast<ID3D12Resource*>(fr.output.resource)
+                                   : (b_raw_out ? static_cast<ID3D12Resource*>(b_raw_out->res) : r_out_);
+        c.gpu->dispatch_sync(*ko, pc_out.b, pc_out.n, ow16 / 16, oh16 / 16, 1,
+                             {r_col, r_dep, r_mv, r_ex_, r_pdl_, r_ch0, r_lu0}, {r_dst, r_ch1, r_lu1, r_hid_});
         cur ^= 1;
     }
 };
