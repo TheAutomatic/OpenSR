@@ -6,6 +6,15 @@
 
 namespace osr::unreal {
 
+// Unreal Engine executables that may not declare NVSDK_NGX_ENGINE_TYPE_UNREAL to NGX.
+inline bool is_unreal_exe(const wchar_t* exe) {
+    if (!exe) return false;
+    const size_t n = wcslen(exe);
+    if (n > 19 && _wcsicmp(exe + n - 19, L"-Win64-Shipping.exe") == 0) return true;
+    if (n > 20 && _wcsicmp(exe + n - 20, L"-WinGDK-Shipping.exe") == 0) return true;
+    return _wcsicmp(exe, L"ff7rebirth_.exe") == 0;
+}
+
 // The games whose colour (and motion vectors) OptiScaler's misc/GameConfigs.cpp keeps in NON_PIXEL_SHADER_RESOURCE
 inline bool readable(const wchar_t* exe, bool motion) {
     if (!exe) return false;

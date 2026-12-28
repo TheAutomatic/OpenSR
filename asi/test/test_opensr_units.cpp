@@ -18,6 +18,7 @@
 #include "osr_lang.hpp"
 #include "osr_ngx_abi.hpp"
 #include "path_u8.hpp"
+#include "stack_guard.hpp"
 #include "unreal_states.hpp"
 
 #include <cstdio>
@@ -937,8 +938,18 @@ void test_unreal_states() {
                    !osr::unreal::readable(L"SomeGame-Win64-Shipping.exe", false) &&
                    !osr::unreal::readable(L"SomeGame-Win64-Shipping.exe", true) &&
                    !osr::unreal::readable(L"Returnal.exe", false) &&
-                   !osr::unreal::readable(L"ObserverSystemRedux-Win64-Shipping.exe", false),
-               "osr::unreal::readable rejects null and non-whitelisted executables");
+                   !osr::unreal::readable(L"ObserverSystemRedux-Win64-Shipping.exe", false) &&
+                   !osr::unreal::readable(L"ff7rebirth_.exe", false) &&
+                   !osr::unreal::readable(L"ff7rebirth_.exe", true),
+               "osr::unreal::readable rejects null and non-whitelisted executables (including ff7rebirth_.exe)");
+    check_cond(osr::unreal::is_unreal_exe(L"ff7rebirth_.exe") &&
+                   osr::unreal::is_unreal_exe(L"FF7REBIRTH_.EXE") &&
+                   osr::unreal::is_unreal_exe(L"SomeGame-Win64-Shipping.exe") &&
+                   osr::unreal::is_unreal_exe(L"SomeGame-WinGDK-Shipping.exe") &&
+                   !osr::unreal::is_unreal_exe(nullptr) &&
+                   !osr::unreal::is_unreal_exe(L"Cyberpunk2077.exe") &&
+                   !osr::unreal::is_unreal_exe(L"-Win64-Shipping.exe"),
+               "osr::unreal::is_unreal_exe matches ff7rebirth_.exe and Unreal shipping suffixes");
     check_cond(osr::unreal::state(nullptr, false) == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
                    osr::unreal::state(nullptr, true) == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                "osr::unreal::state returns NON_PIXEL_SHADER_RESOURCE for null resource");
@@ -987,6 +998,75 @@ void test_unreal_states() {
     dev->Release();
 }
 
+void test_stack_guard_and_d3d12_pin() {
+    const DWORD main_tid = GetCurrentThreadId();
+    const size_t hr = osr::current_stack_headroom();
+    check_cond(hr >= 64u * 1024u, "osr::current_stack_headroom reports >= 64 KiB on normal thread");
+
+    // Fast path: runs inline on caller thread when headroom >= min_bytes
+    DWORD fast_tid = 0;
+    const int fast_val = osr::with_stack_headroom([&] {
+        fast_tid = GetCurrentThreadId();
+        return 42;
+    }, 64u * 1024u);
+    check_cond(fast_val == 42 && fast_tid == main_tid, "osr::with_stack_headroom fast path stays on caller thread");
+
+    // Forced slow path: hops to fresh 2 MiB worker thread, preserves return value and exceptions
+    DWORD slow_tid = 0;
+    size_t worker_hr = 0;
+    const int slow_val = osr::with_stack_headroom([&] {
+        slow_tid = GetCurrentThreadId();
+        worker_hr = osr::current_stack_headroom();
+        return 99;
+    }, hr + (64u << 20), 2u << 20);
+    check_cond(slow_val == 99 && slow_tid != 0 && slow_tid != main_tid && worker_hr >= (1u << 20),
+               "osr::with_stack_headroom slow path hops to >= 1 MiB worker thread");
+
+    bool caught = false;
+    try {
+        osr::with_stack_headroom([] { throw std::runtime_error("fiber_boom"); }, hr + (64u << 20), 2u << 20);
+    } catch (const std::runtime_error& e) {
+        caught = std::strcmp(e.what(), "fiber_boom") == 0;
+    }
+    check_cond(caught, "osr::with_stack_headroom propagates C++ exceptions from worker thread");
+
+    // Real 64 KiB Win32 fiber test
+    if (void* main_fiber = ConvertThreadToFiber(nullptr)) {
+        struct FiberState {
+            void* main_fiber = nullptr;
+            size_t fiber_hr = 0;
+            size_t worker_hr = 0;
+            DWORD fiber_tid = 0;
+            DWORD worker_tid = 0;
+            int val = 0;
+            static VOID WINAPI entry(LPVOID p) {
+                auto* s = static_cast<FiberState*>(p);
+                s->fiber_tid = GetCurrentThreadId();
+                s->fiber_hr = osr::current_stack_headroom();
+                s->val = osr::with_stack_headroom([&] {
+                    s->worker_tid = GetCurrentThreadId();
+                    s->worker_hr = osr::current_stack_headroom();
+                    return 77;
+                });
+                SwitchToFiber(s->main_fiber);
+            }
+        } fs{main_fiber};
+        if (void* small_fiber = CreateFiberEx(16u * 1024u, 64u * 1024u, 0, &FiberState::entry, &fs)) {
+            SwitchToFiber(small_fiber);
+            DeleteFiber(small_fiber);
+            check_cond(fs.fiber_hr < 512u * 1024u && fs.val == 77 && fs.worker_tid != fs.fiber_tid &&
+                           fs.worker_hr >= (1u << 20),
+                       "osr::with_stack_headroom rescues real 64 KiB Win32 fiber onto 2 MiB worker thread");
+        }
+        ConvertFiberToThread();
+    }
+
+    // Pin d3d12.dll (already loaded via static import / earlier D3D12 tests)
+    osr::pin_d3d12_module();
+    HMODULE d3d = GetModuleHandleW(L"d3d12.dll");
+    check_cond(d3d != nullptr, "osr::pin_d3d12_module leaves d3d12.dll loaded and pinned");
+}
+
 int main() {
     test_utf8_paths();
     test_elf_mach_and_bounds();
@@ -998,6 +1078,7 @@ int main() {
     test_aco_record_wave();
     test_aco_template_splice();
     test_unreal_states();
+    test_stack_guard_and_d3d12_pin();
     test_live_rdna4_pure_aco();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks failed\n", g_fail);

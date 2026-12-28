@@ -16,6 +16,7 @@
 #include "osr_ngx_abi.hpp"
 #include "osr_opti_plugin.hpp"
 #include "path_u8.hpp"
+#include "stack_guard.hpp"
 #include "unreal_states.hpp"
 
 #include <algorithm>
@@ -781,8 +782,7 @@ bool is_unreal_engine() {
     if (g_ngx_engine.load(std::memory_order_acquire) == NVSDK_NGX_ENGINE_TYPE_UNREAL) return true;
     const std::wstring exe = osr::u8::module_file_w(nullptr);
     if (exe.empty()) return false;
-    const std::wstring n = fs::path(exe).filename().wstring();
-    return n.size() > 19 && _wcsicmp(n.c_str() + n.size() - 19, L"-Win64-Shipping.exe") == 0;
+    return osr::unreal::is_unreal_exe(fs::path(exe).filename().c_str());
 }
 
 int hotfix_barrier_ini(const char* key) {
@@ -917,22 +917,25 @@ void clear_status_if_idle() {
 // ---- Native OptiScaler DLSS Provider (OptiProvider_Dlss) ----
 NVSDK_NGX_Result provider_d3d12_init_common(ID3D12Device* dev, const NVSDK_NGX_FeatureCommonInfo* info,
                                             const char* entry_name, int engine_type) {
-    if (engine_type >= 0) g_ngx_engine.store(engine_type, std::memory_order_release);
-    note_feature_common_info(info);
-    if (!dev) {
-        log_msg("[opensr] %s: null device -> FAIL_InvalidParameter", entry_name);
-        return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    }
-    g_last_device = dev;
-    ensure_device_fence_and_hook(dev);
-    const LUID luid = dev->GetAdapterLuid();
-    if (!check_usable(luid)) {
-        log_msg("[opensr] %s: adapter %08X:%08X not usable -> FAIL_FeatureNotSupported",
-                entry_name, unsigned(luid.HighPart), unsigned(luid.LowPart));
-        return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
-    }
-    log_msg("[opensr] %s: adapter %08X:%08X -> Success", entry_name, unsigned(luid.HighPart), unsigned(luid.LowPart));
-    return NVSDK_NGX_Result_Success;
+    return osr::with_stack_headroom([&]() -> NVSDK_NGX_Result {
+        osr::pin_d3d12_module();
+        if (engine_type >= 0) g_ngx_engine.store(engine_type, std::memory_order_release);
+        note_feature_common_info(info);
+        if (!dev) {
+            log_msg("[opensr] %s: null device -> FAIL_InvalidParameter", entry_name);
+            return NVSDK_NGX_Result_FAIL_InvalidParameter;
+        }
+        g_last_device = dev;
+        ensure_device_fence_and_hook(dev);
+        const LUID luid = dev->GetAdapterLuid();
+        if (!check_usable(luid)) {
+            log_msg("[opensr] %s: adapter %08X:%08X not usable -> FAIL_FeatureNotSupported",
+                    entry_name, unsigned(luid.HighPart), unsigned(luid.LowPart));
+            return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+        }
+        log_msg("[opensr] %s: adapter %08X:%08X -> Success", entry_name, unsigned(luid.HighPart), unsigned(luid.LowPart));
+        return NVSDK_NGX_Result_Success;
+    });
 }
 
 NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_init(unsigned long long, const wchar_t*, ID3D12Device* dev,
@@ -966,27 +969,29 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_get_feat_req(IDXGIAdapter* adapter
                                                            const NVSDK_NGX_FeatureDiscoveryInfo* info,
                                                            NVSDK_NGX_FeatureRequirement* out) {
     try {
-        if (!info || !out) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-        note_feature_common_info(info->FeatureInfo);
-        if (info->FeatureID != NVSDK_NGX_Feature_SuperSampling) {
+        return osr::with_stack_headroom([&]() -> NVSDK_NGX_Result {
+            if (!info || !out) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+            note_feature_common_info(info->FeatureInfo);
+            if (info->FeatureID != NVSDK_NGX_Feature_SuperSampling) {
+                out->FeatureSupported = NVSDK_NGX_FeatureSupportResult_AdapterUnsupported;
+                return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+            }
+            bool ok = false;
+            if (adapter) {
+                DXGI_ADAPTER_DESC desc{};
+                if (SUCCEEDED(adapter->GetDesc(&desc))) ok = check_usable(desc.AdapterLuid);
+            } else if (g_last_device) {
+                ok = check_usable(g_last_device->GetAdapterLuid());
+            }
+            if (ok) {
+                out->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
+                out->MinHWArchitecture = 0;
+                std::snprintf(out->MinOSVersion, sizeof(out->MinOSVersion), "10.0.10240.16384");
+                return NVSDK_NGX_Result_Success;
+            }
             out->FeatureSupported = NVSDK_NGX_FeatureSupportResult_AdapterUnsupported;
             return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
-        }
-        bool ok = false;
-        if (adapter) {
-            DXGI_ADAPTER_DESC desc{};
-            if (SUCCEEDED(adapter->GetDesc(&desc))) ok = check_usable(desc.AdapterLuid);
-        } else if (g_last_device) {
-            ok = check_usable(g_last_device->GetAdapterLuid());
-        }
-        if (ok) {
-            out->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
-            out->MinHWArchitecture = 0;
-            std::snprintf(out->MinOSVersion, sizeof(out->MinOSVersion), "10.0.10240.16384");
-            return NVSDK_NGX_Result_Success;
-        }
-        out->FeatureSupported = NVSDK_NGX_FeatureSupportResult_AdapterUnsupported;
-        return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+        });
     } catch (...) {
         return NVSDK_NGX_Result_Fail;
     }
@@ -995,91 +1000,94 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_get_feat_req(IDXGIAdapter* adapter
 NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_create(ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature feature,
                                                      NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
     try {
-        reap_retired_now();
-        if (feature != NVSDK_NGX_Feature_SuperSampling) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
-        if (!params || !out) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+        return osr::with_stack_headroom([&]() -> NVSDK_NGX_Result {
+            reap_retired_now();
+            if (feature != NVSDK_NGX_Feature_SuperSampling) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+            if (!params || !out) return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
-        ID3D12Device* dev = nullptr;
-        if (list) list->GetDevice(IID_PPV_ARGS(&dev));
-        if (!dev && g_last_device) { dev = g_last_device; dev->AddRef(); }
-        if (!dev) {
-            log_msg("[opensr] CreateFeature: no D3D12 device");
-            return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
-        }
-        struct DevRel { ID3D12Device* d; ~DevRel() { if (d) d->Release(); } } dev_guard{dev};
-        g_last_device = dev;
+            ID3D12Device* dev = nullptr;
+            if (list) list->GetDevice(IID_PPV_ARGS(&dev));
+            if (!dev && g_last_device) { dev = g_last_device; dev->AddRef(); }
+            if (!dev) {
+                log_msg("[opensr] CreateFeature: no D3D12 device");
+                return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+            }
+            struct DevRel { ID3D12Device* d; ~DevRel() { if (d) d->Release(); } } dev_guard{dev};
+            g_last_device = dev;
+            osr::pin_d3d12_module();
 
-        const LUID luid = dev->GetAdapterLuid();
-        if (!check_usable(luid)) {
-            log_msg("[opensr] CreateFeature: not usable (%s)", g_unusable_reason.c_str());
-            return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
-        }
+            const LUID luid = dev->GetAdapterLuid();
+            if (!check_usable(luid)) {
+                log_msg("[opensr] CreateFeature: not usable (%s)", g_unusable_reason.c_str());
+                return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+            }
 
-        unsigned int rw = 0, rh = 0, ow = 0, oh = 0;
-        int flags = 0;
-        osr::ngx::get_uint(params, "Width", rw);
-        osr::ngx::get_uint(params, "Height", rh);
-        osr::ngx::get_uint(params, "OutWidth", ow);
-        osr::ngx::get_uint(params, "OutHeight", oh);
-        osr::ngx::get_int(params, "DLSS.Feature.Create.Flags", flags);
-        if (!rw || !rh || !ow || !oh || rw > ow || rh > oh || ow > 8192 || oh > 8192) {
-            log_msg("[opensr] CreateFeature: invalid dimensions %ux%u -> %ux%u", rw, rh, ow, oh);
-            return NVSDK_NGX_Result_FAIL_InvalidParameter;
-        }
+            unsigned int rw = 0, rh = 0, ow = 0, oh = 0;
+            int flags = 0;
+            osr::ngx::get_uint(params, "Width", rw);
+            osr::ngx::get_uint(params, "Height", rh);
+            osr::ngx::get_uint(params, "OutWidth", ow);
+            osr::ngx::get_uint(params, "OutHeight", oh);
+            osr::ngx::get_int(params, "DLSS.Feature.Create.Flags", flags);
+            if (!rw || !rh || !ow || !oh || rw > ow || rh > oh || ow > 8192 || oh > 8192) {
+                log_msg("[opensr] CreateFeature: invalid dimensions %ux%u -> %ux%u", rw, rh, ow, oh);
+                return NVSDK_NGX_Result_FAIL_InvalidParameter;
+            }
 
-        ID3D12Fence* fence = ensure_device_fence_and_hook(dev);
-        const osr::plugin::Settings s = osr::plugin::current_settings();
+            ID3D12Fence* fence = ensure_device_fence_and_hook(dev);
+            const osr::plugin::Settings s = osr::plugin::current_settings();
 
-        auto ctx = std::make_unique<FeatureCtx>();
-        ctx->uid = g_next_uid.fetch_add(1, std::memory_order_acq_rel);
-        ctx->handle_id = g_next_handle_id.fetch_add(1, std::memory_order_acq_rel);
-        ctx->dev = dev;
-        ctx->dev->AddRef();
-        ctx->fence = fence;
-        if (ctx->fence) ctx->fence->AddRef();
-        ctx->mw = rw;
-        ctx->mh = rh;
-        ctx->ow = ow;
-        ctx->oh = oh;
-        ctx->flags = flags;
-        ctx->auto_exposure = s.auto_exposure >= 0 ? (s.auto_exposure == 1)
-                                                  : ((flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0);
-        ctx->unreal = is_unreal_engine();
-        ctx->barriers = load_hotfix_barriers();
-        ctx->gen = osr::plugin::settings_generation();
-        ctx->warn_ldr = !(flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
+            auto ctx = std::make_unique<FeatureCtx>();
+            ctx->uid = g_next_uid.fetch_add(1, std::memory_order_acq_rel);
+            ctx->handle_id = g_next_handle_id.fetch_add(1, std::memory_order_acq_rel);
+            ctx->dev = dev;
+            ctx->dev->AddRef();
+            ctx->fence = fence;
+            if (ctx->fence) ctx->fence->AddRef();
+            ctx->mw = rw;
+            ctx->mh = rh;
+            ctx->ow = ow;
+            ctx->oh = oh;
+            ctx->flags = flags;
+            ctx->auto_exposure = s.auto_exposure >= 0 ? (s.auto_exposure == 1)
+                                                      : ((flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0);
+            ctx->unreal = is_unreal_engine();
+            ctx->barriers = load_hotfix_barriers();
+            ctx->gen = osr::plugin::settings_generation();
+            ctx->warn_ldr = !(flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
 
-        std::string why;
-        if (!create_runtime_ctx(*ctx, dev, params, s, ctx->osr, ctx->preset, why)) {
-            log_msg("[opensr] CreateFeature failed: %s", why.c_str());
-            if (ctx->fence) ctx->fence->Release();
-            if (ctx->dev) ctx->dev->Release();
-            set_status_error(why);
-            return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
-        }
+            std::string why;
+            if (!create_runtime_ctx(*ctx, dev, params, s, ctx->osr, ctx->preset, why)) {
+                log_msg("[opensr] CreateFeature failed: %s", why.c_str());
+                if (ctx->fence) ctx->fence->Release();
+                if (ctx->dev) ctx->dev->Release();
+                set_status_error(why);
+                return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+            }
 
-        auto* handle = new NVSDK_NGX_Handle{ctx->handle_id};
-        ctx->allocated_handle = handle;
-        OsrInfo info{};
-        info.size = sizeof info;
-        const bool have_info = (g_api.GetInfo(ctx->osr, &info) == OSR_OK);
-        update_status_from_ctx(*ctx, have_info ? &info : nullptr, true);
+            auto* handle = new NVSDK_NGX_Handle{ctx->handle_id};
+            ctx->allocated_handle = handle;
+            OsrInfo info{};
+            info.size = sizeof info;
+            const bool have_info = (g_api.GetInfo(ctx->osr, &info) == OSR_OK);
+            update_status_from_ctx(*ctx, have_info ? &info : nullptr, true);
 
-        log_msg("[opensr] CreateFeature -> Success (handle=0x%08X, uid=%llu, preset=%s, %ux%u -> %ux%u, %s, %s, MV=%s, AE=%s, weights=%s)",
-                ctx->handle_id, (unsigned long long)ctx->uid, preset_name(ctx->preset), rw, rh, ow, oh,
-                (flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) ? "HDR" : "LDR",
-                (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? "revZ" : "stdZ",
-                (flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? "render" : "display",
-                ctx->auto_exposure ? "auto" : "tex", g_dlss_shown.c_str());
+            log_msg("[opensr] CreateFeature -> Success (handle=0x%08X, uid=%llu, preset=%s, %ux%u -> %ux%u, %s, %s, MV=%s, AE=%s, weights=%s)",
+                    ctx->handle_id, (unsigned long long)ctx->uid, preset_name(ctx->preset), rw, rh, ow, oh,
+                    (flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) ? "HDR" : "LDR",
+                    (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? "revZ" : "stdZ",
+                    (flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? "render" : "display",
+                    ctx->auto_exposure ? "auto" : "tex", g_dlss_shown.c_str());
 
-        {
-            std::lock_guard<std::mutex> l(g_retire_m);
-            FeatureCtx* raw = ctx.get();
-            g_features[raw->handle_id] = std::move(ctx);
-            g_uid_to_feature[raw->uid] = raw;
-        }
-        *out = handle;
-        return NVSDK_NGX_Result_Success;
+            {
+                std::lock_guard<std::mutex> l(g_retire_m);
+                FeatureCtx* raw = ctx.get();
+                g_features[raw->handle_id] = std::move(ctx);
+                g_uid_to_feature[raw->uid] = raw;
+            }
+            *out = handle;
+            return NVSDK_NGX_Result_Success;
+        });
     } catch (const std::exception& e) {
         log_msg("[opensr] CreateFeature exception: %s", e.what());
         return NVSDK_NGX_Result_Fail;
