@@ -20,6 +20,10 @@
 #endif
 #extension GL_GOOGLE_include_directive : require
 #include "rrl_common.glsl"
+#if defined(FEAT_E8) && defined(TEX_HIST) && TEX_HIST != 0
+#define FEAT_STRIPS 1   // Infinity Cache row-strip interleaving at 4K (model_rrl.cpp front); push constant adds int y0
+#define RRL_PUSH_X int y0;
+#endif
 #include "rrl_frame.glsl"
 #include "rrl_filter.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -111,7 +115,12 @@ void main() {
     RrlFrame F = RRL_F;
     const int w = F.render.x, h = F.render.y, Wn = F.net.x, Hn = F.net.y;
     const int Wi = F.internal.x, Hi = F.internal.y;
-    const int X = int(gl_GlobalInvocationID.x), Y = int(gl_GlobalInvocationID.y);
+    const int X = int(gl_GlobalInvocationID.x);
+#ifdef FEAT_STRIPS
+    const int Y = int(gl_GlobalInvocationID.y) + rrl_push.y0;
+#else
+    const int Y = int(gl_GlobalInvocationID.y);
+#endif
     if (X >= Wn + 2 || Y >= Hn + 2) return;
     // X reaches Wn + 1: one mirror leaves the image when Wn + 1 > 2 w - 2 (w <= 17 or w = 33, the same for h); the
     // clamp keeps those reads inside (a negative index read before the colour / depth buffer: device hung)

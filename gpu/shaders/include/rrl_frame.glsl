@@ -87,7 +87,10 @@ layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D rrl_ohr_u[8];
 #endif
 
 #ifndef RRL_FRAME_NO_PUSH        // kernels with push constants of their own read the block through an address they get
-layout(push_constant, scalar) uniform RrlPush { OSR_PC0 uint64_t frame; } rrl_push;
+#ifndef RRL_PUSH_X
+#define RRL_PUSH_X
+#endif
+layout(push_constant, scalar) uniform RrlPush { OSR_PC0 uint64_t frame; RRL_PUSH_X } rrl_push;
 #define RRL_F RrlFrame(rrl_push.frame)
 #if defined(TEX_HIST) && TEX_HIST != 0
 // after rrl_down's (352) and rrl_post's (360, 368) values in the 512-byte frame slot

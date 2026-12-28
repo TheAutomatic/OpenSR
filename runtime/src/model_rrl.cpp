@@ -118,6 +118,7 @@ struct ModelRrl : Model {
     }
     std::string skip_env, only_env, fastonly_env, c32_sfx, hm_sfx;
     bool no_k80 = false, dev_t1 = false, dev_ks = false, drs_reset = false, wave32 = false, wave64_all = false, no_c32x = false, k_stats = false;
+    int strips_env = 0;
 
     enum StageId { S_ENC0, S_ENC1, S_ENC2, S_TUBE0, S_TUBE1, S_TUBE2, S_TUBE3, S_TUBE4, S_TUBE5, S_DEC2, S_DEC1, S_DEC0, S_COUNT };
     enum FcId { FC_ENC0, FC_ENC1, FC_ENC2, FC_DEC2, FC_DEC1, FC_DEC0, FC_COUNT };
@@ -179,6 +180,7 @@ struct ModelRrl : Model {
         wave64_all = getenv("OSR_RRL_WAVE64_ALL") != nullptr;
         no_c32x = getenv("OSR_RRL_NO_C32X") != nullptr;
         k_stats = getenv("OSR_K_STATS") != nullptr;
+        if (const char* e = getenv("OSR_RRL_STRIPS")) strips_env = atoi(e);
 
         std::string wl;
         load_rrl_blob(dlss, P, blob, wl, c.cache_root);
@@ -760,16 +762,20 @@ struct ModelRrl : Model {
         f.o_b = f.b32 ? bu_off.at(bk) : int(blob.at(bk));
         f.addr_w = fp8 ? (f.b32 ? c.B("wb8t").addr : c.B("wb8").addr) : h8 ? c.B("wb").addr : 0;
     }
-    void run_block(OsrContext& c, StageId id, uint32_t w, uint32_t h, uint64_t frame, uint64_t dst_addr = 0) const {
+    void run_block(OsrContext& c, StageId id, uint32_t w, uint32_t h, uint64_t frame, uint64_t dst_addr = 0, uint32_t r0 = 0, uint32_t r1 = ~0u) const {
         const CachedBlock& b = bs_[id];
         if (!b.k) return;
         const bool odd = frame & 1;
-        const int sx = b.is_enc ? (odd ? 0 : 2) : (odd ? 2 : 0), sy = b.is_enc ? 2 : 0;
+        const int sx = b.is_enc ? (odd ? 0 : 2) : (odd ? 2 : 0);
+        int sy = b.is_enc ? 2 : 0;
         uint32_t nwx = (w + sx + 3) / 4, nwy = (h + sy + 3) / 4;
         if ((fp8 || h8) && !b.is_enc) {
             nwx = std::min(nwx, (need(w, true) + 3 * sx + 3) / 4);   // shifted: the next block's last window reaches 2 sx past the render, onto last frame's tokens if this one skips them
             nwy = std::min(nwy, need(h, false) / 4 + (need(h, false) % 4 != 0));
         }
+        const uint32_t end_y = std::min(nwy, r1);
+        if (r0 >= end_y) return;
+        nwy = end_y - r0, sy -= 4 * int(r0);
         PC pc;
         pc.a(b.addr_src).a(b.addr_skip).a(dst_addr ? dst_addr : b.addr_dst).a(b.addr_wb);
         pc.i(int(w)).i(int(h)).i(sx).i(sy).i(b.o_st).i(b.o_emb).i(b.fstride).a(b.addr_aux);
@@ -792,6 +798,40 @@ struct ModelRrl : Model {
         PC pc;
         pc.a(f.addr_src).a(f.addr_dst).a(f.addr_bias).i(int(iw)).i(int(ih)).i(int(ow_)).i(int(oh_)).i(f.o_w).i(f.o_b).i(20).a(f.addr_w);
         c.gpu->dispatch_sync(*f.k, pc.b, pc.n, gdiv(nx, f.b32 ? 32 : 16), gdiv(ny, 2), 1, {f.r_src}, {f.r_dst});
+    }
+
+    // rrl_feat and the first block. At 4K the E4M3 features exceed the Infinity Cache: run n row strips last-to-first so each
+    // strip is consumed by the first block before the next is written. Enabled only when FEAT_STRIPS is compiled in (feat8 && tex).
+    void front(OsrContext& c, const PC& fb, uint32_t Wn, uint32_t Hn, uint64_t f, int prv) const {
+        const Kernel* kf = k_feat_[c.direct_in ? 1 : 0];
+        const bool strip = feat8 && tex;
+        const uint32_t G = gdiv(Hn + 2, 16);
+        const uint32_t n = !strip ? 1u
+                                  : strips_env > 0 ? uint32_t(std::clamp(strips_env, 1, 4))
+                                                   : (uint64_t(Wn) * Hn > 6000000 ? 4u : uint64_t(Wn) * Hn > 3000000 ? 2u : 1u);
+        const uint32_t u = P == 1 ? 4u : 8u;   // window row r reads feature rows u*r - u/2 .. + u - 1
+        const uint32_t bh = P == 1 ? Hn : Hn / 2;
+        const uint32_t bnwy = (bh + 5) / 4;    // enc block sy = 2 -> (bh + sy + 3) / 4
+        for (uint32_t k = n; k-- > 0;) {
+            const uint32_t y0 = 16 * (G * k / n), y1 = 16 * (G * (k + 1) / n);
+            const uint32_t r0 = k ? std::min(y0 / u + 1, bnwy) : 0u;
+            const uint32_t r1 = (k + 1 < n) ? std::min(y1 / u + 1, bnwy) : ~0u;
+            PC pc = fb;
+            if (strip) pc.i(int(y0));
+            if (kf && y1 > y0) {
+                if (tex) {
+                    c.gpu->dispatch_sync(*kf, pc.b, pc.n, gdiv(Wn + 2, 16), (y1 - y0) / 16, 1,
+                                         {r_expo2_, r_hid_[prv]}, {r_feat_, r_hidp_, r_mve_});
+                } else {
+                    c.gpu->dispatch_sync(*kf, pc.b, pc.n, gdiv(Wn + 2, 16), (y1 - y0) / 16, 1,
+                                         {r_expo2_, r_dsh_, r_hid_[prv], r_mvd_[prv]},
+                                         {r_feat_, r_hidp_, r_mve_, r_mvd_[prv ^ 1], r_mvn_});
+                }
+            }
+            if (k + 1 == n) c.gpu->stamp();
+            if (P == 1) run_block(c, S_ENC0, Wn, Hn, f, 0, r0, r1);
+            else if (tlay || h8) run_block(c, S_ENC1, Wn / 2, Hn / 2, f, 0, r0, r1);
+        }
     }
 
     void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) override {
@@ -872,22 +912,11 @@ struct ModelRrl : Model {
             c.gpu->uav(r(ih[cur]), kViewSrvs + 1, S), c.gpu->uav(r("dsh"), kViewSrvs + 2, D), c.gpu->uav(r(mvd[cur]), kViewSrvs + 3, V), c.gpu->uav(r("mvn"), kViewSrvs + 4, V);
             tex_move(c, false);
         }
-        if (const Kernel* kf = k_feat_[c.direct_in ? 1 : 0]) {
-            if (tex) {
-                c.gpu->dispatch_sync(*kf, fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1,
-                                     {r_expo2_, r_hid_[prv]}, {r_feat_, r_hidp_, r_mve_});
-            } else {
-                c.gpu->dispatch_sync(*kf, fb.b, fb.n, gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), 1,
-                                     {r_expo2_, r_dsh_, r_hid_[prv], r_mvd_[prv]},
-                                     {r_feat_, r_hidp_, r_mve_, r_mvd_[cur], r_mvn_});
-            }
-        }
-        c.gpu->stamp();
+        front(c, fb, Wn, Hn, f, prv);
 
         // network
-        if (P == 1) run_block(c, S_ENC0, Wn, Hn, f);
         if (tlay || h8) {   // transposed tiles: each merge runs in the staging of the block after it (rrl_block.comp MFUSE)
-            run_block(c, S_ENC1, Wn / 2, Hn / 2, f);
+            if (P == 1) run_block(c, S_ENC1, Wn / 2, Hn / 2, f);
             run_block(c, S_ENC2, Wn / 4, Hn / 4, f);
             run_block(c, S_TUBE0, Wn / 8, Hn / 8, f);
         } else {
