@@ -12,6 +12,10 @@
 //   layer or still queued: what is freed and when, by the adapter's video memory.
 // Mode 4 ("drs"): as direct-asi, then frames larger than the size the feature was made with.
 // Mode 5 ("memory"): as direct-asi, after a CreateFeature that found no memory.
+// Mode 6 ("views"): two features in one frame, each on its own list, as a split screen. The copy of this program named as an
+//   Unreal game (<project>-Win64-Shipping.exe) says whose rules the plugin follows; "readable" gives the colour and the motion
+//   vectors as The Medium does, in textures that cannot be a render target / UAV ("readable-any": that can), "written" as the
+//   other Unreal games do. A list the debug layer objects to or whose Close fails is never run.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -418,6 +422,87 @@ FrameSummary evaluate_and_verify(Gpu& g, uint32_t rw, uint32_t rh, uint32_t ow, 
     return last;
 }
 
+// The debug layer's word on resource states, printed and counted
+int state_messages(ID3D12Device* dev) {
+    ID3D12InfoQueue* iq = nullptr;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&iq)))) return 0;
+    int bad = 0;
+    for (UINT64 i = 0; i < iq->GetNumStoredMessages(); ++i) {
+        SIZE_T n = 0;
+        iq->GetMessage(i, nullptr, &n);
+        if (n == 0) continue;
+        std::vector<char> m(n);
+        auto* d = reinterpret_cast<D3D12_MESSAGE*>(m.data());
+        iq->GetMessage(i, d, &n);
+        if (d->Severity > D3D12_MESSAGE_SEVERITY_ERROR || !std::strstr(d->pDescription, "RESOURCE_STATE")) continue;
+        ++bad;
+        std::printf("  [%d] %.300s\n", int(d->ID), d->pDescription);
+    }
+    iq->ClearStoredMessages();
+    iq->Release();
+    return bad;
+}
+
+using PfnCreateFeature = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+using PfnEvaluateFeature = NVSDK_NGX_Result(OSR_NGX_MSABI*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
+
+void view_cases(Gpu& g, NVSDK_NGX_Parameter* p, PfnCreateFeature create, PfnEvaluateFeature eval, const char* kind) {
+    const bool written = std::strcmp(kind, "written") == 0;
+    const auto rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ua = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto any = std::strcmp(kind, "readable-any") == 0 ? rt | ua : D3D12_RESOURCE_FLAG_NONE;
+    const uint32_t rw = 640, rh = 720, ow = 960, oh = 1080;
+    const auto SRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const auto tex = [&](uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, fl};
+        ID3D12Resource* r = nullptr;
+        check_hr(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)), "tex");
+        return r;
+    };
+    p->Set("Width", rw), p->Set("Height", rh), p->Set("OutWidth", ow), p->Set("OutHeight", oh);
+    NVSDK_NGX_Handle* view[2] = {};
+    ID3D12Resource *color[2], *mv[2], *depth[2], *out[2], *expo = tex(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_NONE, SRV);
+    for (int i = 0; i < 2; ++i) {
+        color[i] = written ? tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, rt, D3D12_RESOURCE_STATE_RENDER_TARGET)
+                           : tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, ua | any, SRV);
+        mv[i] = written ? tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, ua, UAV)
+                        : tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, rt | any, SRV);
+        depth[i] = tex(rw, rh, DXGI_FORMAT_R32_FLOAT, ua, SRV);
+        out[i] = tex(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, ua, UAV);
+    }
+    int bad = 0;
+    for (int f = 0; f < 4; ++f)
+        for (int i = 0; i < 2; ++i) {
+            if (f < i) continue;   // the second feature is made a frame after the first
+            if (!view[i] && NVSDK_NGX_FAILED(create(g.cl, NVSDK_NGX_Feature_SuperSampling, p, &view[i]))) throw std::runtime_error("CreateFeature failed");
+            p->Set("Color", color[i]), p->Set("Depth", depth[i]), p->Set("MotionVectors", mv[i]), p->Set("ExposureTexture", expo), p->Set("Output", out[i]);
+            p->Set("DLSS.Render.Subrect.Dimensions.Width", rw), p->Set("DLSS.Render.Subrect.Dimensions.Height", rh);
+            p->Set("Reset", 0);
+            for (ID3D12Resource* r : {color[i], mv[i]}) {   // the state is known to the debug layer from here on
+                const auto st = !written ? SRV : r == mv[i] ? UAV : D3D12_RESOURCE_STATE_RENDER_TARGET;
+                g.barrier(r, st, D3D12_RESOURCE_STATE_COPY_DEST);
+                g.barrier(r, D3D12_RESOURCE_STATE_COPY_DEST, st);
+            }
+            const NVSDK_NGX_Result er = eval(g.cl, view[i], p, nullptr);
+            const HRESULT ch = g.cl->Close();
+            const int said = state_messages(g.dev);
+            std::printf("frame %d view %d: Evaluate 0x%08X, Close 0x%08X, %d state messages\n", f, i, unsigned(er), unsigned(ch), said);
+            if (NVSDK_NGX_FAILED(er) || FAILED(ch) || said) throw std::runtime_error("the game's list cannot run");
+            ID3D12CommandList* l = g.cl;
+            g.q->ExecuteCommandLists(1, &l);
+            check_hr(g.q->Signal(g.fence, ++g.fv), "q->Signal");
+            for (int t = 0; g.fence->GetCompletedValue() < g.fv; ++t)
+                if (t == 10000) throw std::runtime_error("the list did not finish");
+                else Sleep(1);
+            check_hr(g.dev->GetDeviceRemovedReason(), "DeviceRemoved");
+            bad += state_messages(g.dev);
+            check_hr(g.ca->Reset(), "ca->Reset");
+            check_hr(g.cl->Reset(g.ca, nullptr), "cl->Reset");
+        }
+    if (bad) throw std::runtime_error("states wrong at ExecuteCommandLists");
+    std::printf("[PASS] views\n");
+}
+
 // A layer's command list: every method goes on to the real one. With `closed` it takes no private data.
 struct WrappedList {
     void** vtbl;
@@ -605,7 +690,7 @@ void retire_cases(Gpu& g, NVSDK_NGX_Parameter* p,
     std::printf("[PASS] retire\n");
 }
 
-int run_direct_asi(const char* asi_path, const char* preset_str, int frames, bool retire = false, bool drs = false, bool memory = false) {
+int run_direct_asi(const char* asi_path, const char* preset_str, int frames, bool retire = false, bool drs = false, bool memory = false, const char* views = nullptr) {
     std::printf("=== Mode: direct-asi (%s, preset=%s, frames=%d) ===\n", asi_path, preset_str, frames);
     g_mock_host = {};
     g_mock_host.strings["Preset"] = preset_str;
@@ -676,6 +761,11 @@ int run_direct_asi(const char* asi_path, const char* preset_str, int frames, boo
     auto p_shut1 = reinterpret_cast<PfnShut1>(gp("NVSDK_NGX_D3D12_Shutdown1"));
 
     HMODULE sys_dxgi = LoadLibraryW(L"dxgi.dll");
+    ID3D12Debug* dbg = nullptr;
+    if (views && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) {
+        dbg->EnableDebugLayer();
+        dbg->Release();
+    }
     Gpu g;
     g.init(sys_dxgi);
 
@@ -706,6 +796,11 @@ int run_direct_asi(const char* asi_path, const char* preset_str, int frames, boo
         retire_cases(g, p, p_create, p_eval, p_rel);
         unsigned int left = 999;
         p_shut1(g.dev, &left);
+        return 0;
+    }
+
+    if (views) {
+        view_cases(g, p, p_create, p_eval, views);
         return 0;
     }
 
@@ -826,11 +921,12 @@ int main(int argc, char** argv) {
         if (argc >= 3 && std::strcmp(argv[1], "retire") == 0) return run_direct_asi(argv[2], argc >= 4 ? argv[3] : "K", 0, true);
         if (argc >= 3 && std::strcmp(argv[1], "drs") == 0) return run_direct_asi(argv[2], argc >= 4 ? argv[3] : "K", 8, false, true);
         if (argc >= 3 && std::strcmp(argv[1], "memory") == 0) return run_direct_asi(argv[2], argc >= 4 ? argv[3] : "K", 4, false, false, true);
+        if (argc >= 4 && std::strcmp(argv[1], "views") == 0) return run_direct_asi(argv[2], "K", 0, false, false, false, argv[3]);
         if (argc >= 2 && std::strcmp(argv[1], "optiscaler") == 0) {
             const int frames = argc >= 3 ? std::atoi(argv[2]) : 4;
             return run_optiscaler_host(frames);
         }
-        std::fprintf(stderr, "usage: test_optiscaler_harness direct-asi <asi_path> [K|L|M] [frames] | retire <asi_path> [K|L|M] | drs <asi_path> [K|L|M] | memory <asi_path> [K|L|M] | optiscaler [frames]\n");
+        std::fprintf(stderr, "usage: test_optiscaler_harness direct-asi <asi_path> [K|L|M] [frames] | retire <asi_path> [K|L|M] | drs <asi_path> [K|L|M] | memory <asi_path> [K|L|M] | views <asi_path> readable|readable-any|written | optiscaler [frames]\n");
         return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

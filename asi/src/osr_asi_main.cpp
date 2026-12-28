@@ -16,6 +16,7 @@
 #include "osr_ngx_abi.hpp"
 #include "osr_opti_plugin.hpp"
 #include "path_u8.hpp"
+#include "unreal_states.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -805,13 +806,6 @@ HotfixBarriers load_hotfix_barriers() {
     };
 }
 
-D3D12_RESOURCE_STATES resolve_barrier(ID3D12Resource* r, int ini_override, D3D12_RESOURCE_STATES fallback,
-                                      bool unreal, D3D12_RESOURCE_STATES unreal_state, D3D12_RESOURCE_FLAGS req_flag) {
-    if (ini_override >= 0) return D3D12_RESOURCE_STATES(ini_override);
-    if (unreal && r && (r->GetDesc().Flags & req_flag)) return unreal_state;
-    return fallback;
-}
-
 const char* preset_name(uint32_t p) {
     return p == OSR_PRESET_M ? "M" : p == OSR_PRESET_L ? "L" : "K";
 }
@@ -1199,14 +1193,16 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             ID3D12Resource* r;
             D3D12_RESOURCE_STATES from, to;
         };
+        const auto from = [](int ini, D3D12_RESOURCE_STATES fallback) {
+            return ini >= 0 ? D3D12_RESOURCE_STATES(ini) : fallback;
+        };
+        const HotfixBarriers& hb = c->barriers;
         const Move moves[] = {
-            {color, resolve_barrier(color, c->barriers.color, kRead, c->unreal,
-                                    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), kRead},
-            {motion, resolve_barrier(motion, c->barriers.motion, kRead, c->unreal,
-                                     kUav, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), kRead},
-            {depth, c->barriers.depth >= 0 ? D3D12_RESOURCE_STATES(c->barriers.depth) : kRead, kRead},
-            {exposure, c->barriers.exposure >= 0 ? D3D12_RESOURCE_STATES(c->barriers.exposure) : kRead, kRead},
-            {output, c->barriers.output >= 0 ? D3D12_RESOURCE_STATES(c->barriers.output) : kUav, kUav},
+            {color, from(hb.color, c->unreal ? osr::unreal::state(color, false) : kRead), kRead},
+            {motion, from(hb.motion, c->unreal ? osr::unreal::state(motion, true) : kRead), kRead},
+            {depth, from(hb.depth, kRead), kRead},
+            {exposure, from(hb.exposure, kRead), kRead},
+            {output, from(hb.output, kUav), kUav},
         };
 
         OsrFrame f{};

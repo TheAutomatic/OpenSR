@@ -18,6 +18,7 @@
 #include "osr_lang.hpp"
 #include "osr_ngx_abi.hpp"
 #include "path_u8.hpp"
+#include "unreal_states.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -907,6 +908,85 @@ void test_live_rdna4_pure_aco() {
 
 }  // namespace
 
+void test_unreal_states() {
+    const wchar_t* both_games[] = {
+        L"Returnal-Win64-Shipping.exe",
+        L"returnal-wingdk-shipping.exe",
+        L"HellbladeGame-Win64-Shipping.exe",
+        L"Outriders-Win64-Shipping.exe",
+        L"Medium-Win64-Shipping.exe",
+        L"Sackboy-Win64-Shipping.exe",
+        L"PumpkinJack-Win64-Shipping.exe",
+        L"DungeonHaven-Win64-Shipping.exe",
+        L"Pal7-Win64-Shipping.exe",
+    };
+    bool ok = true;
+    for (const wchar_t* exe : both_games) {
+        if (!osr::unreal::readable(exe, false) || !osr::unreal::readable(exe, true)) ok = false;
+    }
+    check_cond(ok, "osr::unreal::readable matches all 8 Unreal color+motion whitelist entries");
+    check_cond(osr::unreal::readable(L"Avowed-Win64-Shipping.exe", false) &&
+                   !osr::unreal::readable(L"Avowed-Win64-Shipping.exe", true) &&
+                   osr::unreal::readable(L"avowed-wingdk-shipping.exe", false) &&
+                   !osr::unreal::readable(L"avowed-wingdk-shipping.exe", true),
+               "osr::unreal::readable treats Avowed as readable color only (motion remains UAV-capable)");
+    check_cond(osr::unreal::readable(L"ObserverSystemRedux.exe", false) &&
+                   osr::unreal::readable(L"observersystemredux.exe", true),
+               "osr::unreal::readable matches ObserverSystemRedux.exe");
+    check_cond(!osr::unreal::readable(nullptr, false) &&
+                   !osr::unreal::readable(L"SomeGame-Win64-Shipping.exe", false) &&
+                   !osr::unreal::readable(L"SomeGame-Win64-Shipping.exe", true) &&
+                   !osr::unreal::readable(L"Returnal.exe", false) &&
+                   !osr::unreal::readable(L"ObserverSystemRedux-Win64-Shipping.exe", false),
+               "osr::unreal::readable rejects null and non-whitelisted executables");
+    check_cond(osr::unreal::state(nullptr, false) == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
+                   osr::unreal::state(nullptr, true) == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+               "osr::unreal::state returns NON_PIXEL_SHADER_RESOURCE for null resource");
+
+    IDXGIFactory4* fac = nullptr;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac))) || !fac) return;
+    IDXGIAdapter1* ad = nullptr;
+    for (UINT i = 0; fac->EnumAdapters1(i, &ad) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        ad->GetDesc1(&d);
+        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) break;
+        ad->Release();
+        ad = nullptr;
+    }
+    fac->Release();
+    if (!ad) return;
+    ID3D12Device* dev = nullptr;
+    const HRESULT hr = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+    ad->Release();
+    if (FAILED(hr) || !dev) return;
+
+    auto mk_tex = [&](D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource* {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_UNKNOWN, fl};
+        ID3D12Resource* r = nullptr;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)))) return nullptr;
+        return r;
+    };
+    const auto kSrv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource* plain = mk_tex(D3D12_RESOURCE_FLAG_NONE, kSrv);
+    ID3D12Resource* rt = mk_tex(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource* uav = mk_tex(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    check_cond(plain && rt && uav &&
+                   osr::unreal::state(plain, false) == kSrv &&
+                   osr::unreal::state(plain, true) == kSrv &&
+                   osr::unreal::state(rt, false) == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                   osr::unreal::state(rt, true) == kSrv &&
+                   osr::unreal::state(uav, false) == kSrv &&
+                   osr::unreal::state(uav, true) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+               "osr::unreal::state enforces ALLOW_RENDER_TARGET / ALLOW_UNORDERED_ACCESS flags");
+    if (uav) uav->Release();
+    if (rt) rt->Release();
+    if (plain) plain->Release();
+    dev->Release();
+}
+
 int main() {
     test_utf8_paths();
     test_elf_mach_and_bounds();
@@ -917,6 +997,7 @@ int main() {
     test_i18n_lang();
     test_aco_record_wave();
     test_aco_template_splice();
+    test_unreal_states();
     test_live_rdna4_pure_aco();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks failed\n", g_fail);

@@ -98,6 +98,7 @@ pool_run "$cxx" "${common_cxx[@]}" -DOPENSR_TEST_HOOKS=1 -c runtime/src/d3d12.cp
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkc.cpp -o "$out/rt_vkc.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vkexec.cpp -o "$out/rt_vkexec.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vk_host.cpp -o "$out/rt_vk_host.o"
+pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vk_twin.cpp -o "$out/rt_vk_twin.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/split.cpp -o "$out/rt_split.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights.cpp -o "$out/rt_weights.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/weights_rrl.cpp -o "$out/rt_weights_rrl.o"
@@ -119,7 +120,7 @@ pool_wait
 
 objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
       "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
-      "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_split.o"
+      "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_vk_twin.o" "$out/rt_split.o"
       "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
       "$out/mh_hook.o" "$out/mh_trampoline.o" "$out/mh_buffer.o" "$out/mh_hde.o")
 
@@ -147,7 +148,7 @@ rm -f "$out/opensr-amd.debug"
 if [[ -f "$out/test_opensr_units.o" ]]; then
     test_objs=("$out/test_opensr_units.o"
                "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12_test.o"
-               "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_split.o"
+               "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_vk_twin.o" "$out/rt_split.o"
                "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
     bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" "${ldflags[@]}" >/dev/null
@@ -162,7 +163,7 @@ fi
 if [[ -f "$out/test_stage_b.o" ]]; then
     sb_objs=("$out/test_stage_b.o"
              "$out/rt_runtime.o" "$out/rt_model_k.o" "$out/rt_model_rrl.o" "$out/rt_d3d12.o"
-             "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_split.o"
+             "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_vk_twin.o" "$out/rt_split.o"
              "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
     bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "${ldflags[@]}" >/dev/null
@@ -439,7 +440,7 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
         if [[ "$exact_tag" == v* ]]; then
             pkg_name="OpenSR-${exact_tag}-OptiScaler"
         else
-            pkg_name="OpenSR-v0.1.6-${stamp}-OptiScaler"
+            pkg_name="OpenSR-v0.1.7-${stamp}-OptiScaler"
         fi
     fi
     mkdir -p -- dist
