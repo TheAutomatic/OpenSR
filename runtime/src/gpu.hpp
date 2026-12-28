@@ -384,6 +384,7 @@ private:
     struct Prof;
     std::shared_ptr<Prof> prof_;
     uint64_t d3d_freq_ = 1;
+    Kernel load_impl(const std::string& spv_path, uint32_t subgroup, bool aco);
     void prof_stamp(uint32_t i);
     void prof_take();
     void prof_write();

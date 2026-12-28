@@ -32,7 +32,7 @@ inline size_t current_stack_headroom() noexcept {
     using PfnStackLimits = VOID(WINAPI*)(PULONG_PTR, PULONG_PTR);
     static const PfnStackLimits pfn = []() noexcept -> PfnStackLimits {
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-        return k32 ? reinterpret_cast<PfnStackLimits>(GetProcAddress(k32, "GetCurrentThreadStackLimits")) : nullptr;
+        return k32 ? reinterpret_cast<PfnStackLimits>(reinterpret_cast<void*>(GetProcAddress(k32, "GetCurrentThreadStackLimits"))) : nullptr;
     }();
     if (!pfn) return ~size_t(0);
     ULONG_PTR low = 0, high = 0;
@@ -40,6 +40,21 @@ inline size_t current_stack_headroom() noexcept {
     const uintptr_t sp = reinterpret_cast<uintptr_t>(&low);
     return (sp > low && sp <= high) ? size_t(sp - low) : 0;
 }
+
+namespace detail {
+#ifdef OPENSR_TEST_HOOKS
+inline std::atomic<bool>& force_thread_fail() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+#endif
+inline HANDLE spawn_worker(LPTHREAD_START_ROUTINE entry, LPVOID arg, size_t reserve_bytes) noexcept {
+#ifdef OPENSR_TEST_HOOKS
+    if (force_thread_fail().load(std::memory_order_acquire)) return nullptr;
+#endif
+    return CreateThread(nullptr, reserve_bytes, entry, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+}
+}  // namespace detail
 
 template <class Fn>
 auto with_stack_headroom(Fn&& fn, size_t min_bytes = 512u * 1024u, size_t reserve_bytes = 2u << 20)
@@ -57,7 +72,7 @@ auto with_stack_headroom(Fn&& fn, size_t min_bytes = 512u * 1024u, size_t reserv
                 return 0;
             }
         } r{&fn, nullptr};
-        HANDLE th = CreateThread(nullptr, reserve_bytes, &Runner::entry, &r, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        HANDLE th = detail::spawn_worker(&Runner::entry, &r, reserve_bytes);
         if (!th) return fn();
         WaitForSingleObject(th, INFINITE);
         CloseHandle(th);
@@ -73,7 +88,7 @@ auto with_stack_headroom(Fn&& fn, size_t min_bytes = 512u * 1024u, size_t reserv
                 return 0;
             }
         } r{&fn, std::nullopt, nullptr};
-        HANDLE th = CreateThread(nullptr, reserve_bytes, &Runner::entry, &r, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        HANDLE th = detail::spawn_worker(&Runner::entry, &r, reserve_bytes);
         if (!th) return fn();
         WaitForSingleObject(th, INFINITE);
         CloseHandle(th);

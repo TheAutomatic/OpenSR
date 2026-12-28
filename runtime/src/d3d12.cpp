@@ -1519,8 +1519,10 @@ std::string D3dGpu::rs_check(const std::string& pack_spv, ID3D12RootSignature* r
 }
 
 Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup, bool aco) {
-    if (current_stack_headroom() < 512u * 1024u)
-        return with_stack_headroom([&] { return load(spv_path, subgroup, aco); });
+    return with_stack_headroom([&] { return load_impl(spv_path, subgroup, aco); });
+}
+
+Kernel D3dGpu::load_impl(const std::string& spv_path, uint32_t subgroup, bool aco) {
     // Under Pure-ACO (OPENSR_PURE_ACO / OSR_ACO=1), each kernel uses its pinned offline wave size;
     // the LLPC wave-width overrides (OSR_K_WAVE32, OSR_K_IN64, OSR_RRL_WAVE32) and `aco` flag apply under LLPC only.
     (void)aco;

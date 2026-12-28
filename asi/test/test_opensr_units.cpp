@@ -844,6 +844,38 @@ void test_live_rdna4_pure_aco() {
     check_cond(gpu->cache_misses() <= 2,
                "live Pure-ACO: <= 2 LLPC template compiles (osr_pack w32+w64 only, ZERO per-shader LLPC compile)");
 
+    // Real 64 KiB fiber + forced CreateThread failure on live D3dGpu::load(): must execute load_impl once with 0 recursion!
+    if (void* main_fiber = ConvertThreadToFiber(nullptr)) {
+        struct LoadFallbackState {
+            void* main_fiber = nullptr;
+            osr::D3dGpu* gpu = nullptr;
+            std::string spv;
+            size_t fiber_hr = 0;
+            bool ok = false;
+            static VOID WINAPI entry(LPVOID p) {
+                auto* s = static_cast<LoadFallbackState*>(p);
+                s->fiber_hr = osr::current_stack_headroom();
+                osr::detail::force_thread_fail().store(true, std::memory_order_release);
+                try {
+                    osr::Kernel k = s->gpu->load(s->spv, 32);
+                    s->ok = (k.pso != nullptr && k.aco);
+                    s->gpu->destroy(k);
+                } catch (...) {
+                    s->ok = false;
+                }
+                osr::detail::force_thread_fail().store(false, std::memory_order_release);
+                SwitchToFiber(s->main_fiber);
+            }
+        } lfs{main_fiber, gpu.get(), osr::u8::text(shaders_dir / L"osr_pack.spv")};
+        if (void* small_fiber = CreateFiberEx(16u * 1024u, 64u * 1024u, 0, &LoadFallbackState::entry, &lfs)) {
+            SwitchToFiber(small_fiber);
+            DeleteFiber(small_fiber);
+            check_cond(lfs.fiber_hr < 512u * 1024u && lfs.ok,
+                       "live Pure-ACO: D3dGpu::load on 64 KiB fiber with CreateThread failure runs inline once (0 recursion)");
+        }
+        ConvertFiberToThread();
+    }
+
     // Negative check: missing/corrupt ACO dir must FAIL FAST (NO silent LLPC fallback on RDNA4!)
     const fs::path empty_aco = tmp_cache / L"empty_aco";
     fs::create_directories(empty_aco, ec);
@@ -1057,6 +1089,49 @@ void test_stack_guard_and_d3d12_pin() {
             check_cond(fs.fiber_hr < 512u * 1024u && fs.val == 77 && fs.worker_tid != fs.fiber_tid &&
                            fs.worker_hr >= (1u << 20),
                        "osr::with_stack_headroom rescues real 64 KiB Win32 fiber onto 2 MiB worker thread");
+        }
+
+        // Fault-injection: forced CreateThread failure on 64 KiB fiber executes fn inline exactly once (0 recursion)
+        struct FailState {
+            void* main_fiber = nullptr;
+            size_t fiber_hr = 0;
+            DWORD fiber_tid = 0;
+            DWORD nonvoid_tid = 0;
+            DWORD void_tid = 0;
+            int nonvoid_calls = 0;
+            int void_calls = 0;
+            int val = 0;
+            bool exc_ok = false;
+            static VOID WINAPI entry(LPVOID p) {
+                auto* s = static_cast<FailState*>(p);
+                s->fiber_tid = GetCurrentThreadId();
+                s->fiber_hr = osr::current_stack_headroom();
+                osr::detail::force_thread_fail().store(true, std::memory_order_release);
+                s->val = osr::with_stack_headroom([&] {
+                    ++s->nonvoid_calls;
+                    s->nonvoid_tid = GetCurrentThreadId();
+                    return 123;
+                });
+                osr::with_stack_headroom([&] {
+                    ++s->void_calls;
+                    s->void_tid = GetCurrentThreadId();
+                });
+                try {
+                    osr::with_stack_headroom([] { throw std::runtime_error("inline_exc"); });
+                } catch (const std::runtime_error& e) {
+                    s->exc_ok = std::strcmp(e.what(), "inline_exc") == 0;
+                }
+                osr::detail::force_thread_fail().store(false, std::memory_order_release);
+                SwitchToFiber(s->main_fiber);
+            }
+        } fls{main_fiber};
+        if (void* small_fiber2 = CreateFiberEx(16u * 1024u, 64u * 1024u, 0, &FailState::entry, &fls)) {
+            SwitchToFiber(small_fiber2);
+            DeleteFiber(small_fiber2);
+            check_cond(fls.fiber_hr < 512u * 1024u && fls.val == 123 && fls.nonvoid_calls == 1 &&
+                           fls.void_calls == 1 && fls.nonvoid_tid == fls.fiber_tid && fls.void_tid == fls.fiber_tid &&
+                           fls.exc_ok,
+                       "osr::with_stack_headroom CreateThread-failure fallback runs inline once (0 recursion)");
         }
         ConvertFiberToThread();
     }
