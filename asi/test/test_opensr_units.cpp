@@ -195,6 +195,13 @@ void test_carrier_root_sig() {
     const bool ok = osr::create_carrier_root_signature(dev, osr::kRootDwords, &rs, &err);
     check_cond(ok && rs != nullptr, "create_carrier_root_signature succeeds on live D3D12 device");
     if (rs) rs->Release();
+
+    const std::string sinfo = osr::session_info(dev);
+    check_cond(sinfo.find("driver ") != std::string::npos || sinfo.find("VRAM ") != std::string::npos,
+               "session_info resolves CreateDXGIFactory2 dynamically");
+    const LUID luid = dev->GetAdapterLuid();
+    const osr::AdapterInfo ainfo = osr::adapter_info(&luid, L"");
+    check_cond(ainfo.ok && !ainfo.name.empty(), "adapter_info resolves CreateDXGIFactory2 dynamically");
     dev->Release();
 }
 
@@ -1136,10 +1143,10 @@ void test_stack_guard_and_d3d12_pin() {
         ConvertFiberToThread();
     }
 
-    // Pin d3d12.dll (already loaded via static import / earlier D3D12 tests)
-    osr::pin_d3d12_module();
+    // Pin d3d12.dll and verify returned module handle matches loaded d3d12.dll
+    HMODULE pinned = osr::pin_d3d12_module();
     HMODULE d3d = GetModuleHandleW(L"d3d12.dll");
-    check_cond(d3d != nullptr, "osr::pin_d3d12_module leaves d3d12.dll loaded and pinned");
+    check_cond(d3d != nullptr && pinned == d3d, "osr::pin_d3d12_module returns and pins loaded d3d12.dll");
 }
 
 int main() {

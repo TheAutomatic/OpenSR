@@ -20,12 +20,15 @@
 
 namespace osr {
 
-inline void pin_d3d12_module() noexcept {
-    static std::atomic<bool> pinned{false};
-    if (pinned.load(std::memory_order_acquire)) return;
+inline HMODULE pin_d3d12_module() noexcept {
+    static std::atomic<HMODULE> pinned{nullptr};
+    if (HMODULE m = pinned.load(std::memory_order_acquire)) return m;
     HMODULE mod = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"d3d12.dll", &mod))
-        pinned.store(true, std::memory_order_release);
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"d3d12.dll", &mod) && mod) {
+        pinned.store(mod, std::memory_order_release);
+        return mod;
+    }
+    return GetModuleHandleW(L"d3d12.dll");
 }
 
 inline size_t current_stack_headroom() noexcept {

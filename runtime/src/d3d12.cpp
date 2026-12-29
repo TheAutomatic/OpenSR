@@ -73,6 +73,27 @@ constexpr uint8_t kNopCs[] = {
 #include "nop_cs.inc"
 };
 
+// Resolve CreateDXGIFactory2 lazily so opensr-amd.asi has no load-time dependency on dxgi.dll.
+// Holds a module reference across factory and caller-adapter lifetime.
+struct DxgiFactoryScope {
+    HMODULE mod = nullptr;
+    IDXGIFactory4* fac = nullptr;
+    DxgiFactoryScope() {
+        if (!GetModuleHandleExW(0, L"dxgi.dll", &mod))
+            mod = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto fn = mod ? reinterpret_cast<decltype(&CreateDXGIFactory2)>(
+                            reinterpret_cast<void*>(GetProcAddress(mod, "CreateDXGIFactory2")))
+                      : nullptr;
+        if (!fn || FAILED(fn(0, IID_PPV_ARGS(&fac)))) fac = nullptr;
+    }
+    ~DxgiFactoryScope() {
+        if (fac) fac->Release();
+        if (mod) FreeLibrary(mod);
+    }
+    DxgiFactoryScope(const DxgiFactoryScope&) = delete;
+    DxgiFactoryScope& operator=(const DxgiFactoryScope&) = delete;
+};
+
 // The ELF chained to the extension's CreateComputePipelineState with a D3D12 desc holding our root signature and an
 // empty DXIL kernel (shaders/nop.hlsl): the driver runs the ELF and the D3D12 runtime knows the PSO's root signature.
 // After CreateComputePipelineFromElf (rs null here) it knows none and the debug layer flags every Dispatch (953).
@@ -327,7 +348,12 @@ bool create_carrier_root_signature(ID3D12Device* dev, uint32_t dwords, ID3D12Roo
     D3D12_ROOT_SIGNATURE_DESC rsd{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ID3DBlob* blob = nullptr;
     ID3DBlob* msg = nullptr;
-    HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &msg);
+    HMODULE d3d12 = pin_d3d12_module();
+    if (!d3d12) return fail("GetModuleHandleW(d3d12.dll)", HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND));
+    auto serialize = reinterpret_cast<decltype(&D3D12SerializeRootSignature)>(
+        reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")));
+    if (!serialize) return fail("GetProcAddress(D3D12SerializeRootSignature)", HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND));
+    HRESULT hr = serialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &msg);
     ComRel hold_blob{blob}, hold_msg{msg};
     if (FAILED(hr) || !blob) return fail("D3D12SerializeRootSignature", FAILED(hr) ? hr : E_FAIL);
 
@@ -691,23 +717,24 @@ std::string session_info(ID3D12Device* dev) {
     snprintf(b, sizeof b, " %04d-%02d-%02d", t.wYear, t.wMonth, t.wDay);
     std::string s = base(p) + b;
 
-    IDXGIFactory4* fac = nullptr;
-    IDXGIAdapter3* ad = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
-        LARGE_INTEGER v{};
-        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
-        if (SUCCEEDED(fac->EnumAdapterByLuid(dev->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) {
-            if (SUCCEEDED(ad->CheckInterfaceSupport(kIID_IDXGIDevice, &v))) {
+    {
+        DxgiFactoryScope dxgi;
+        struct AdRel {
+            IDXGIAdapter3* p = nullptr;
+            ~AdRel() { if (p) p->Release(); }
+        } ad;
+        if (dxgi.fac && SUCCEEDED(dxgi.fac->EnumAdapterByLuid(dev->GetAdapterLuid(), IID_PPV_ARGS(&ad.p))) && ad.p) {
+            LARGE_INTEGER v{};
+            DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+            if (SUCCEEDED(ad.p->CheckInterfaceSupport(kIID_IDXGIDevice, &v))) {
                 snprintf(b, sizeof b, ", driver %u.%u.%u.%u", HIWORD(v.HighPart), LOWORD(v.HighPart), HIWORD(v.LowPart), LOWORD(v.LowPart));
                 s += b;
             }
-            if (SUCCEEDED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m))) {
+            if (SUCCEEDED(ad.p->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m))) {
                 snprintf(b, sizeof b, ", VRAM %.1f of %.1f GB", double(m.CurrentUsage) / (1u << 30), double(m.Budget) / (1u << 30));
                 s += b;
             }
-            ad->Release();
         }
-        fac->Release();
     }
     DWORD tdr = 0, n = sizeof tdr;
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"TdrDelay", RRF_RT_REG_DWORD, nullptr, &tdr, &n) ==
@@ -913,25 +940,26 @@ AdapterInfo adapter_info(const void* luid, const std::wstring& cache_base) {
         }
     }
     if (!primary_ok) {
-        IDXGIFactory4* fac = nullptr;
-        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
-            IDXGIAdapter1* ad = nullptr;
+        DxgiFactoryScope dxgi;
+        struct AdRel {
+            IDXGIAdapter1* p = nullptr;
+            ~AdRel() { if (p) p->Release(); }
+        } ad;
+        if (dxgi.fac) {
             LUID l;
             memcpy(&l, luid, sizeof l);
-            if (SUCCEEDED(fac->EnumAdapterByLuid(l, IID_PPV_ARGS(&ad)))) {
+            if (SUCCEEDED(dxgi.fac->EnumAdapterByLuid(l, IID_PPV_ARGS(&ad.p))) && ad.p) {
                 DXGI_ADAPTER_DESC1 d{};
                 LARGE_INTEGER umd{};
-                if (SUCCEEDED(ad->GetDesc1(&d))) {
-                    const bool umd_ok = SUCCEEDED(ad->CheckInterfaceSupport(kIID_IDXGIDevice, &umd));
+                if (SUCCEEDED(ad.p->GetDesc1(&d))) {
+                    const bool umd_ok = SUCCEEDED(ad.p->CheckInterfaceSupport(kIID_IDXGIDevice, &umd));
                     if (umd_ok || wine) {
                         primary_ok = true;
                         p_vendor = d.VendorId; p_device = d.DeviceId; p_subsys = d.SubSysId;
                         p_rev = d.Revision; p_umd = umd_ok ? umd.QuadPart : 0; p_name = osr::u8::narrow(d.Description);
                     }
                 }
-                ad->Release();
             }
-            fac->Release();
         }
     }
     if (primary_ok && (p_vendor == 0x1002u || !wine)) {

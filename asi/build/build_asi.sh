@@ -124,7 +124,8 @@ objs=("$out/osr_asi_main.o" "$out/osr_opti_plugin.o"
       "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o"
       "$out/mh_hook.o" "$out/mh_trampoline.o" "$out/mh_buffer.o" "$out/mh_hde.o")
 
-ldflags=(-ld3d12 -ldxgi -lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -ladvapi32 -lcfgmgr32 -static -static-libgcc -static-libstdc++)
+asi_ldflags=(-lole32 -lshell32 -luuid -lbcrypt -lversion -lgdi32 -ladvapi32 -lcfgmgr32 -static -static-libgcc -static-libstdc++)
+test_ldflags=(-ld3d12 -ldxgi "${asi_ldflags[@]}")
 
 cat > "$out/opensr.def" << 'EOF'
 LIBRARY "opensr-amd.asi"
@@ -135,11 +136,11 @@ EXPORTS
 EOF
 
 echo "[2/4] Generating Vulkan lazy loader..."
-count=$(bash asi/build/vulkan_lazy.sh "$out" "$cxx" -shared "${objs[@]}" "${ldflags[@]}" | grep -o '[0-9]*$')
+count=$(bash asi/build/vulkan_lazy.sh "$out" "$cxx" -shared "${objs[@]}" "${asi_ldflags[@]}" | grep -o '[0-9]*$')
 
 echo "[3/4] Linking opensr-amd.asi & tests..."
 "$cxx" -shared -o "$stage/OptiScaler/plugins/opensr-amd.asi" "$out/opensr.def" \
-    "${objs[@]}" "$out/vulkan_lazy_s.o" "$out/vulkan_lazy_c.o" "${ldflags[@]}"
+    "${objs[@]}" "$out/vulkan_lazy_s.o" "$out/vulkan_lazy_c.o" "${asi_ldflags[@]}"
 rm -f "$out/opensr-amd.debug"
 "$objcopy" --only-keep-debug "$stage/OptiScaler/plugins/opensr-amd.asi" "$out/opensr-amd.debug"
 "$strip" --strip-unneeded "$stage/OptiScaler/plugins/opensr-amd.asi"
@@ -151,9 +152,9 @@ if [[ -f "$out/test_opensr_units.o" ]]; then
                "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_vk_twin.o" "$out/rt_split.o"
                "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
-    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" "${ldflags[@]}" >/dev/null
+    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" "${test_ldflags[@]}" >/dev/null
     "$cxx" -std=c++20 -O2 "${test_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
-        "${ldflags[@]}" -o "$out/test_opensr_units.exe"
+        "${test_ldflags[@]}" -o "$out/test_opensr_units.exe"
 fi
 if [[ -f "$out/test_optiscaler_harness.o" ]]; then
     "$cxx" -std=c++20 -O2 "$out/test_optiscaler_harness.o" \
@@ -166,9 +167,9 @@ if [[ -f "$out/test_stage_b.o" ]]; then
              "$out/rt_vkc.o" "$out/rt_vkexec.o" "$out/rt_vk_host.o" "$out/rt_vk_twin.o" "$out/rt_split.o"
              "$out/rt_weights.o" "$out/rt_weights_rrl.o" "$out/rt_dll_find.o")
     mkdir -p -- "$out/test_vk_lazy"
-    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "${ldflags[@]}" >/dev/null
+    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "${test_ldflags[@]}" >/dev/null
     "$cxx" -std=c++20 -O2 "${sb_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" \
-        "${ldflags[@]}" -o "$out/test_stage_b.exe"
+        "${test_ldflags[@]}" -o "$out/test_stage_b.exe"
 fi
 
 echo "[4/4] Compiling SPIR-V shaders, offline ACO records & staging package..."
@@ -396,15 +397,20 @@ else:
 PY
 
 asi_bin="$stage/OptiScaler/plugins/opensr-amd.asi"
-imports=$("$objdump" -p "$asi_bin" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')
-export_count=$("$objdump" -p "$asi_bin" | grep -Ec '[[:space:]](InitializeASI|OptiPluginInit|OsrGetApi)$')
+imports_lines=$(LC_ALL=C "$objdump" -p "$asi_bin" | awk '/DLL Name:/ { print $3 }')
+imports=${imports_lines//$'\n'/ }
+export_count=$(LC_ALL=C "$objdump" -p "$asi_bin" | grep -Ec '[[:space:]](InitializeASI|OptiPluginInit|OsrGetApi)$')
 echo "Built $asi_bin ($(stat -c %s "$asi_bin") bytes, $count Vulkan entry points resolved lazily)"
 echo "Exports: $export_count  Imports: $imports"
 if [[ "$export_count" -ne 3 ]]; then
     echo "FATAL: expected InitializeASI, OptiPluginInit, OsrGetApi exports (found $export_count)" >&2
     exit 1
 fi
-if echo "$imports" | grep -iqE '(vulkan-1|OpenSrRuntime)'; then
+if [[ -z "$imports_lines" ]]; then
+    echo "FATAL: failed to parse PE imports from $asi_bin" >&2
+    exit 1
+fi
+if grep -Eix '(d3d12|d3d12core|dxgi|dxcore|vulkan-1|winevulkan|amdvlk64|OpenSrRuntime)\.dll' <<< "$imports_lines" >&2; then
     echo "FATAL: forbidden static import detected in opensr-amd.asi: $imports" >&2
     exit 1
 fi
