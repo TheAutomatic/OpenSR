@@ -1022,10 +1022,12 @@ int32_t api_check(const void* luid, const wchar_t* dlss) {
                 if (!mach) {
                     elf = vc.pipeline_elf(pack, 32);
                     mach = elf_mach(elf);
-                    if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
+                    if (ad.ok && mach) store_elf(ad.cache, pack, 32, elf);
                     if (mach) fam = gpu_family(elf, name);
                 }
                 if (!fam && !mach) {
+                    if (!ad.ok && vc.vendor != 0x1002)
+                        throw std::invalid_argument("GPU " + vc.name + " is not an AMD Radeon");
                     if (vc.fp8) fam = 4;
                     else if (vc.coopmat) fam = 3;
                     else throw std::invalid_argument("GPU " + vc.name + " is not an RX 9000 (RDNA4) or RX 7000 (RDNA3 / RDNA3.5) GPU");

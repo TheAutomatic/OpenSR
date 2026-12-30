@@ -134,7 +134,6 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         }
         if (!p_->phys && luid && no_luid == 1) take(lone);
         if (!p_->phys) throw std::runtime_error(luid ? "no Vulkan device with the adapter's LUID" : "no AMD Vulkan device");
-        if (vendor != 0x1002) throw std::invalid_argument("GPU " + name + " is not an AMD Radeon");
         cus = active_cus(p_->phys);
 
         uint32_t ne = 0;
