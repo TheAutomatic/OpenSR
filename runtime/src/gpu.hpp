@@ -97,6 +97,7 @@ public:
     bool init(const uint8_t luid[8], std::string& err);
     std::vector<uint8_t> pipeline_elf(const std::string& spv_path, uint32_t subgroup);
     std::string name, driver_info;
+    uint32_t vendor = 0;
     uint32_t driver_version = 0;
     bool coopmat = false;
     bool fp8 = false;   // VK_EXT_shader_float8 with E4M3 cooperative matrices (RDNA4)
