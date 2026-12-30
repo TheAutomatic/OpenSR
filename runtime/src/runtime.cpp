@@ -1007,19 +1007,30 @@ int32_t api_check(const void* luid, const wchar_t* dlss) {
             const std::string pack = osr::u8::text(spv_base / L"osr_pack.spv");
             std::vector<uint8_t> elf = ad.ok ? cached_elf(ad.cache, pack, 32) : std::vector<uint8_t>();
             std::string name = ad.name;
-            int fam = 0;
-            if (elf.empty()) {
+            uint32_t mach = elf_mach(elf);
+            int fam = mach ? gpu_family(elf, name) : 0;
+            if (!fam) {
+                // No usable ELF (RADV; or a cached ELF without a gfx target, mach 0) or a warm-cache answer we could
+                // not classify: ask Vulkan. Under Proton/Wine + RADV the device's Vulkan name is "AMD Radeon RX
+                // 7600 XT" (no "RADV") and the cached/driver ELF carries no EF_AMDGPU_MACH (mach 0), so derive the
+                // family from the cooperative-matrix features the Vulkan executor also uses (FP8 -> RDNA4, FP16
+                // cooperative matrices -> RDNA3 / RDNA 3.5). Only RDNA3 / RDNA3.5 and RDNA4 are supported here.
                 VkCompiler vc;
                 std::string e;
                 if (!vc.init(static_cast<const uint8_t*>(luid), e)) throw std::runtime_error("Vulkan: " + e);
-                elf = vc.pipeline_elf(pack, 32);
                 name = vc.name;
-                if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
-                // no pipeline ELF (RADV, a driver that stopped giving it): the family from the device's features, as the
-                // Vulkan executor does at Create
-                if (!elf_mach(elf) && (ad.ok || name.find("RADV") != std::string::npos)) fam = vc.fp8 ? 4 : vc.coopmat ? 3 : 2;
+                if (!mach) {
+                    elf = vc.pipeline_elf(pack, 32);
+                    mach = elf_mach(elf);
+                    if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
+                    if (mach) fam = gpu_family(elf, name);
+                }
+                if (!fam && !mach) {
+                    if (vc.fp8) fam = 4;
+                    else if (vc.coopmat) fam = 3;
+                    else throw std::invalid_argument("GPU " + vc.name + " is not an RX 9000 (RDNA4) or RX 7000 (RDNA3 / RDNA3.5) GPU");
+                }
             }
-            if (!fam) fam = gpu_family(elf, name);
             if (fam != 4) family_dir(spv_base, fam);
             if (dlss && *dlss) {
                 Blob b;
