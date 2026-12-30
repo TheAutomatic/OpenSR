@@ -446,7 +446,7 @@ if [[ "${OPENSR_PACKAGE_ZIP:-0}" == "1" ]]; then
         if [[ "$exact_tag" == v* ]]; then
             pkg_name="OpenSR-${exact_tag}-OptiScaler"
         else
-            pkg_name="OpenSR-v0.1.7-${stamp}-OptiScaler"
+            pkg_name="OpenSR-v0.1.7.1-${stamp}-OptiScaler"
         fi
     fi
     mkdir -p -- dist
