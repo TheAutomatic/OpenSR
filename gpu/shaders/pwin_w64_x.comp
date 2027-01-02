@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Single-Wave64 (1:1 per 8x8 window) RDNA 4 PaddedWindow block for Preset K (C=64/96).
+// Supports both native E4M3 FP8 WMMA (default) and lossless FP16 WMMA (FP16=1).
+// Eliminates all workgroup barriers and all W2 cross-wave LDS sf_red exchanges:
+//   - 1 Wave64 (64 lanes) owns the entire 8x8 window (4 slices of 16 tokens, wv=0..3)
+//   - Normalized activations (xn, x1b) stay register-resident (FP8: 1 VGPR/tile, FP16: 2 VGPR/tile)
+//   - Transposed V = Xn * Wv^T produces V^T directly in A-operand layout (zero LDS for Q/K/V/O!)
+//   - Weights read once per window via 8B coalesced w64_ld2 (FP8) / w64_ld_t16 (FP16) (4x reuse across 4 slices)
+//   - MLP runs outer n0 += 32 directly into register accumulators (zero sf_red, zero barrier!)
+//   - Residual x0/x1 aliases the 8-12 KiB single-wave LDS (s_x / s_mrg) to keep VGPRs <= 192.
+//
+// Defines: C (64 or 96), H (2 or 4), LIN (0 or 1), MODE (0 encoder or 2 decoder),
+//          FP16 (optional: FP16 WMMA reading existing tile-major p.wbt_unused; Flow desc at p.wf8 offset 120),
+//          FUSE_MERGE + NOUT (MODE 0), FUSE_UP + CIN (MODE 2), GRP (2 or 4).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
+#ifndef FP16
+#extension GL_EXT_float_e4m3 : require
+#else
+#define W64_NO_FP8 1
+#endif
+#extension GL_EXT_shared_memory_block : require
+#include "osr_common.glsl"
+#include "osr_pwin_w64.glsl"
+#include "osr_flow64.glsl"
+
+layout(local_size_x = 64) in;
+
+#define X  (32 * H)
+#define NT (C / 16)
+#ifndef GRP
+#if C <= 64
+#define GRP 4
+#else
+#define GRP 2
+#endif
+#endif
+
+layout(push_constant) uniform PC {
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+    uint64_t wf8, sf8, wbt_unused;
+} p;
+
+#ifdef FP16
+#define W64_FLOW_ADDR p.wf8
+#define W64_ACT       W64_MHB
+#else
+#define W64_FLOW_ADDR p.wbt_unused
+#define W64_ACT       W64_MBB
+// Exact byte/float offsets matching pwin_block_f8.comp & model_k.cpp (wf8 is Wave64 2-tile reordered).
+#if MODE == 2
+const int B_WU   = (4 * C) * CIN;
+const int R_WU   = 4 * C;
+#else
+const int B_WU   = 0;
+const int R_WU   = 0;
+#endif
+const int O_WU   = 0;
+const int S_WU   = 8;
+
+const int O_WQKV = O_WU + B_WU;
+const int S_WQKV = S_WU + R_WU;
+const int B_WQKV = (3 * X) * C;
+const int R_WQKV = 3 * X;
+
+const int O_WO   = O_WQKV + B_WQKV;
+const int S_WO   = S_WQKV + R_WQKV;
+const int B_WO   = C * X;
+const int R_WO   = C;
+
+const int O_W1   = O_WO + B_WO;
+const int S_W1   = S_WO + R_WO;
+const int B_W1   = (4 * C) * C;
+const int R_W1   = 4 * C;
+
+const int O_W2   = O_W1 + B_W1;
+const int S_W2   = S_W1 + R_W1;
+const int B_W2   = C * (4 * C);
+const int R_W2   = C;
+
+const int O_WM   = O_W2 + B_W2;
+const int S_WM   = S_W2 + R_W2;
+#endif
+
+// Aliased single-wave LDS (8 KiB for C=64, 12 KiB for C=96):
+//   - s_x: holds per-lane f16 residual x0 / x1 (frees 32-48 VGPRs across Attention & MLP!)
+//          and serves as FUSE_UP staging buffer on decoders.
+//   - s_mrg: aliases s_x for FUSE_MERGE on encoders (only written after x1 is read).
+shared SH_X   { uvec2 s_x[64 * (C / 4)]; };
+#ifdef FUSE_MERGE
+#ifdef FP16
+shared SH_MRG { uvec2 s_mrg[16 * C]; };
+#else
+shared SH_MRG { uint  s_mrg[16 * C]; };
+#endif
+#endif
+
+void main() {
+    const uint col = w64_col();
+    const uint cb  = w64_cb();
+    const uint cb4 = cb >> 2;
+#if MODE == 2 && C == 64 && CIN == 64
+    const int wx = int(gl_WorkGroupID.x), wy = (W64_FLOW_ADDR != 0ul) ? int(gl_WorkGroupID.y) : int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
+#else
+    const int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+#endif
+    w64_flow_wait(W64_FLOW_ADDR, wx, wy);
+
+#ifndef FP16
+    W64F1R SF_HDR = W64F1R(p.sf8);
+    const float S_UP = SF_HDR.v[0], S_N = SF_HDR.v[1], S_O = SF_HDR.v[2];
+    const float S_X1 = SF_HDR.v[3], S_H = SF_HDR.v[4], S_M = SF_HDR.v[5];
+#endif
+
+    // -------------------------------------------------------------------------
+    // 1. Staging + RMSNorm -> register-resident xn[4][NT], x0 -> s_x
+    // -------------------------------------------------------------------------
+    W64_ACT xn[4][NT];
+#if MODE == 2 && defined(FUSE_UP)
+    {
+        const int hw = p.w / 2, hh2 = p.h / 2;
+        const int lx = reflect_i(4 * wx - p.sx / 2 + int(col & 3u), hw);
+        const int ly = reflect_i(4 * wy - p.sy / 2 + int(col >> 2), hh2);
+        const uint lo_base = uint((ly * hw + lx) * (CIN / 4)) + cb4;
+        W64_ACT lo[CIN / 16];
+        [[unroll]] for (int k = 0; k < CIN / 16; ++k) {
+            const uvec2 d = W64U2R(p.in_ + uint64_t(lo_base + uint(4 * k)) * 8u).v[0];
+#ifdef FP16
+            lo[k] = w64_u2_to_b16(d);
+#else
+            w64_v4_to_b(w64_u2_to_vec4(d) * S_UP, lo[k]);
+#endif
+        }
+        const uint64_t ub_base = p.wb + uint64_t(p.o_bf);
+        [[dont_unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 16) {
+            W64_MC r = W64_MC(0.0);
+#ifdef FP16
+            [[unroll]] for (int k = 0; k < CIN; k += 16) {
+                const W64_MHA a = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_wf, CIN, n0, k));
+                r = coopMatMulAdd(a, lo[k >> 4], r);
+            }
+            const vec4 bi = w64_ld_row_f32(ub_base, n0);
+            const vec4 v  = vec4(r[0], r[1], r[2], r[3]) + bi;
+#else
+            const uint64_t wu_base = p.wf8 + uint64_t(subgroupBroadcastFirst(uint(O_WU + n0 * CIN)));
+            [[unroll]] for (int k = 0; k < CIN; k += 32) {
+                W64_MAA a0, a1;
+                w64_u2_to_a2(w64_ld2(wu_base, 0, CIN, 0, k), a0, a1);
+                r = coopMatMulAdd(a0, lo[k >> 4], r);
+                r = coopMatMulAdd(a1, lo[(k >> 4) + 1], r);
+            }
+            const vec4 sc = w64_ld_row_f32(p.sf8, S_WU + n0);
+            const vec4 bi = w64_ld_row_f32(ub_base, n0);
+            const vec4 v  = vec4(r[0], r[1], r[2], r[3]) * sc + bi;
+#endif
+            const int pos = n0 / C;
+            const int c0  = n0 - pos * C;
+            const int qx  = 2 * int(col & 3u) + (pos & 1);
+            const int qy  = 2 * int(col >> 2) + (pos >> 1);
+            const int q   = qy * 8 + qx;
+            s_x[uint(q * (C / 4) + ((c0 + int(cb)) >> 2))] = w64_vec4_to_u2(v);
+        }
+        subgroupMemoryBarrierShared();
+        [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+            const int q  = 16 * wv + int(col);
+            const int Xi = reflect_i(8 * wx + (q & 7) - p.sx, p.w);
+            const int Yi = reflect_i(8 * wy + (q >> 3) - p.sy, p.h);
+            const uint sk_base = uint((Yi * p.w + Xi) * (C / 4)) + cb4;
+            const uint sx_base = uint(q * (C / 4)) + cb4;
+            vec4 s4 = vec4(0.0);
+            vec4 xv[NT];
+            [[unroll]] for (int nt = 0; nt < NT; ++nt) {
+                const vec4 u = w64_u2_to_vec4(s_x[sx_base + uint(4 * nt)]);
+                const vec4 s = w64_u2_to_vec4(W64U2R(p.skip + uint64_t(sk_base + uint(4 * nt)) * 8u).v[0]);
+                const uvec2 sum_u = w64_vec4_to_u2(u + s);
+                s_x[sx_base + uint(4 * nt)] = sum_u;
+                xv[nt] = w64_u2_to_vec4(sum_u);
+                s4 = fma(xv[nt], xv[nt], s4);
+            }
+            const float ss  = w64_col_sum((s4.x + s4.y) + (s4.z + s4.w));
+#ifdef FP16
+            const float rsq = inversesqrt(ss / float(C));
+            [[unroll]] for (int nt = 0; nt < NT; ++nt)
+                w64_v4_to_b16(xv[nt] * rsq, xn[wv][nt]);
+#else
+            const float rsq = inversesqrt(ss / float(C)) * S_N;
+            [[unroll]] for (int nt = 0; nt < NT; ++nt)
+                w64_v4_to_b(xv[nt] * rsq, xn[wv][nt]);
+#endif
+        }
+    }
+#else
+    {
+        [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+            const int q  = 16 * wv + int(col);
+            const int Xi = reflect_i(8 * wx + (q & 7) - p.sx, p.w);
+            const int Yi = reflect_i(8 * wy + (q >> 3) - p.sy, p.h);
+            const uint in_base = uint((Yi * p.w + Xi) * (C / 4)) + cb4;
+            const uint sx_base = uint(q * (C / 4)) + cb4;
+            vec4 s4 = vec4(0.0);
+            vec4 xv[NT];
+            [[unroll]] for (int nt = 0; nt < NT; ++nt) {
+                const uvec2 d = W64U2R(p.in_ + uint64_t(in_base + uint(4 * nt)) * 8u).v[0];
+                s_x[sx_base + uint(4 * nt)] = d;
+                xv[nt] = w64_u2_to_vec4(d);
+                s4 = fma(xv[nt], xv[nt], s4);
+            }
+            const float ss  = w64_col_sum((s4.x + s4.y) + (s4.z + s4.w));
+#ifdef FP16
+            const float rsq = inversesqrt(ss / float(C));
+            [[unroll]] for (int nt = 0; nt < NT; ++nt)
+                w64_v4_to_b16(xv[nt] * rsq, xn[wv][nt]);
+#else
+            const float rsq = inversesqrt(ss / float(C)) * S_N;
+            [[unroll]] for (int nt = 0; nt < NT; ++nt)
+                w64_v4_to_b(xv[nt] * rsq, xn[wv][nt]);
+#endif
+        }
+    }
+#endif
+
+    // -------------------------------------------------------------------------
+    // 2. Attention (zero LDS for Q/K/V/O, zero barrier, transposed V = Xn * Wv^T)
+    // -------------------------------------------------------------------------
+    W64_MC wacc[4][NT];
+    [[unroll]] for (int wv = 0; wv < 4; ++wv)
+        [[unroll]] for (int j = 0; j < NT; ++j) wacc[wv][j] = W64_MC(0.0);
+
+#ifndef FP16
+    W64F1R SF = W64F1R(p.sf8);
+#endif
+    [[dont_unroll]] for (int hh = 0; hh < H; ++hh) {
+        W64_ACT ob[4][2];
+#if !LIN
+        {
+            W64_MHB Q[4][2];
+            W64_MHA K[4][2];
+            W64_MHA V[2][4];
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                const int rq0 = 32 * hh + 16 * nt;
+                W64_MC rq[4];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) rq[wv] = W64_MC(0.0);
+#ifdef FP16
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    const W64_MHA aq = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_qkv, C, rq0, 16 * k));
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv)
+                        rq[wv] = coopMatMulAdd(aq, xn[wv][k], rq[wv]);
+                }
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH qh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) qh[i] = float16_t(rq[wv][i]);
+                    Q[wv][nt] = w64_as_b16(qh);
+                }
+#else
+                [[unroll]] for (int k = 0; k < NT; k += 2) {
+                    W64_MAA aq0, aq1;
+                    w64_u2_to_a2(w64_ld2(p.wf8, O_WQKV, C, rq0, 16 * k), aq0, aq1);
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                        rq[wv] = coopMatMulAdd(aq0, xn[wv][k],     rq[wv]);
+                        rq[wv] = coopMatMulAdd(aq1, xn[wv][k + 1], rq[wv]);
+                    }
+                }
+                const vec4 scq = w64_ld_row_f32(p.sf8, S_WQKV + rq0);
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH qh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) qh[i] = float16_t(rq[wv][i] * scq[i]);
+                    Q[wv][nt] = w64_as_b16(qh);
+                }
+#endif
+            }
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                const int rk0 = X + 32 * hh + 16 * nt;
+                W64_MC rk[4];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) rk[wv] = W64_MC(0.0);
+#ifdef FP16
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    const W64_MHA ak = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_qkv, C, rk0, 16 * k));
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv)
+                        rk[wv] = coopMatMulAdd(ak, xn[wv][k], rk[wv]);
+                }
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH kh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) kh[i] = float16_t(rk[wv][i]);
+                    K[wv][nt] = w64_as_a16(kh);
+                }
+#else
+                [[unroll]] for (int k = 0; k < NT; k += 2) {
+                    W64_MAA ak0, ak1;
+                    w64_u2_to_a2(w64_ld2(p.wf8, O_WQKV, C, rk0, 16 * k), ak0, ak1);
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                        rk[wv] = coopMatMulAdd(ak0, xn[wv][k],     rk[wv]);
+                        rk[wv] = coopMatMulAdd(ak1, xn[wv][k + 1], rk[wv]);
+                    }
+                }
+                const vec4 sck = w64_ld_row_f32(p.sf8, S_WQKV + rk0);
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH kh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) kh[i] = float16_t(rk[wv][i] * sck[i]);
+                    K[wv][nt] = w64_as_a16(kh);
+                }
+#endif
+            }
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                const int rv0 = 2 * X + 32 * hh + 16 * nt;
+                W64_MC rv[4];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) rv[wv] = W64_MC(0.0);
+#ifdef FP16
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    const W64_MHB bv = w64_u2_to_b16(w64_ld_t16(p.wbt_unused, p.o_qkv, C, rv0, 16 * k));
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv)
+                        rv[wv] = coopMatMulAdd(w64_as_a16_from_b16(xn[wv][k]), bv, rv[wv]);
+                }
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH vh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) vh[i] = float16_t(rv[wv][i]);
+                    V[nt][wv] = w64_as_a16(vh);
+                }
+#else
+                [[unroll]] for (int k = 0; k < NT; k += 2) {
+                    W64_MBB bv0, bv1;
+                    w64_u2_to_b2(w64_ld2(p.wf8, O_WQKV, C, rv0, 16 * k), bv0, bv1);
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                        rv[wv] = coopMatMulAdd(w64_as_a(xn[wv][k]),     bv0, rv[wv]);
+                        rv[wv] = coopMatMulAdd(w64_as_a(xn[wv][k + 1]), bv1, rv[wv]);
+                    }
+                }
+                const float scv = SF.v[S_WQKV + rv0 + int(col)];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH vh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) vh[i] = float16_t(rv[wv][i] * scv);
+                    V[nt][wv] = w64_as_a16(vh);
+                }
+#endif
+            }
+
+            const float CAP = 21.640625;
+            const float C3  = float(uint16BitsToFloat16(uint16_t(0x91D5)));
+            const float D   = float(uint16BitsToFloat16(uint16_t(0xC50D)));
+            const uint64_t tab_base = p.wb + uint64_t(p.o_tab);
+
+            [[dont_unroll]] for (int wv = 0; wv < 4; ++wv) {
+                vec4 e[4];
+                vec4 sum4 = vec4(0.0);
+                const uint tab_q = uint((hh * 64 + 16 * wv + int(col)) * 64) + cb;
+                [[unroll]] for (int kt = 0; kt < 4; ++kt) {
+                    const uvec4 td = W64U4R(tab_base + uint64_t(tab_q + uint(16 * kt)) * 4u).v[0];
+                    W64_MC s;
+                    [[unroll]] for (int i = 0; i < 4; ++i) s[i] = uintBitsToFloat(td[i]);
+                    s = coopMatMulAdd(K[kt][0], Q[wv][0], s);
+                    s = coopMatMulAdd(K[kt][1], Q[wv][1], s);
+                    [[unroll]] for (int i = 0; i < 4; ++i) {
+                        const float z = clamp(s[i], -CAP, CAP);
+                        e[kt][i] = exp2(fma(C3 * (z * z), z, z + D));
+                    }
+                    sum4 += e[kt];
+                }
+                const float inv = 1.0 / w64_col_sum((sum4.x + sum4.y) + (sum4.z + sum4.w));
+                W64_MHB P[4];
+                [[unroll]] for (int kt = 0; kt < 4; ++kt) {
+                    const vec4 pv = e[kt] * inv;
+                    [[unroll]] for (int i = 0; i < 4; ++i) P[kt][i] = float16_t(pv[i]);
+                }
+                [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                    W64_MC o = W64_MC(0.0);
+                    [[unroll]] for (int kt = 0; kt < 4; ++kt)
+                        o = coopMatMulAdd(V[nt][kt], P[kt], o);
+#ifdef FP16
+                    w64_v4_to_b16(vec4(o[0], o[1], o[2], o[3]), ob[wv][nt]);
+#else
+                    w64_v4_to_b(vec4(o[0], o[1], o[2], o[3]) * S_O, ob[wv][nt]);
+#endif
+                }
+            }
+        }
+#else
+        {
+            W64_MHA V[2][4];
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                const int rv0 = 2 * X + 32 * hh + 16 * nt;
+                W64_MC rv[4];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) rv[wv] = W64_MC(0.0);
+#ifdef FP16
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    const W64_MHB bv = w64_u2_to_b16(w64_ld_t16(p.wbt_unused, p.o_qkv, C, rv0, 16 * k));
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv)
+                        rv[wv] = coopMatMulAdd(w64_as_a16_from_b16(xn[wv][k]), bv, rv[wv]);
+                }
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH vh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) vh[i] = float16_t(rv[wv][i]);
+                    V[nt][wv] = w64_as_a16(vh);
+                }
+#else
+                [[unroll]] for (int k = 0; k < NT; k += 2) {
+                    W64_MBB bv0, bv1;
+                    w64_u2_to_b2(w64_ld2(p.wf8, O_WQKV, C, rv0, 16 * k), bv0, bv1);
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                        rv[wv] = coopMatMulAdd(w64_as_a(xn[wv][k]),     bv0, rv[wv]);
+                        rv[wv] = coopMatMulAdd(w64_as_a(xn[wv][k + 1]), bv1, rv[wv]);
+                    }
+                }
+                const float scv = SF.v[S_WQKV + rv0 + int(col)];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    W64_MH vh;
+                    [[unroll]] for (int i = 0; i < 4; ++i) vh[i] = float16_t(rv[wv][i] * scv);
+                    V[nt][wv] = w64_as_a16(vh);
+                }
+#endif
+            }
+            const uint64_t tab_base = p.wb + uint64_t(p.o_tab);
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                W64_MHB P[4];
+                const uint tab_q = uint(hh * 4096 + (16 * wv + int(col)) * 64) + cb;
+                [[unroll]] for (int kt = 0; kt < 4; ++kt) {
+                    const uvec2 td = W64U2R(tab_base + uint64_t(tab_q + uint(16 * kt)) * 2u).v[0];
+                    const f16vec2 p0 = unpackFloat2x16(td.x), p1 = unpackFloat2x16(td.y);
+                    P[kt][0] = p0.x; P[kt][1] = p0.y; P[kt][2] = p1.x; P[kt][3] = p1.y;
+                }
+                [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                    W64_MC o = W64_MC(0.0);
+                    [[unroll]] for (int kt = 0; kt < 4; ++kt)
+                        o = coopMatMulAdd(V[nt][kt], P[kt], o);
+#ifdef FP16
+                    w64_v4_to_b16(vec4(o[0], o[1], o[2], o[3]), ob[wv][nt]);
+#else
+                    w64_v4_to_b(vec4(o[0], o[1], o[2], o[3]) * S_O, ob[wv][nt]);
+#endif
+                }
+            }
+        }
+#endif
+        // Q/K/V/e/P are now dead; accumulate Wo one channel tile at a time.
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+#ifdef FP16
+            const W64_MHA wo0 = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_wo, X, 16 * j, 32 * hh));
+            const W64_MHA wo1 = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_wo, X, 16 * j, 32 * hh + 16));
+#else
+            W64_MAA wo0, wo1;
+            w64_u2_to_a2(w64_ld2(p.wf8, O_WO, X, 16 * j, 32 * hh), wo0, wo1);
+#endif
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                wacc[wv][j] = coopMatMulAdd(wo0, ob[wv][0], wacc[wv][j]);
+                wacc[wv][j] = coopMatMulAdd(wo1, ob[wv][1], wacc[wv][j]);
+            }
+        }
+    }
+
+    // Residual x1 = x0 + O * Wo (* sc_wo) + bo -> store f16 x1 to s_x, keep x1b[4][NT] in registers.
+    W64_ACT x1b[4][NT];
+    {
+        const uint64_t bo_base = p.wb + uint64_t(p.o_bo);
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+#ifndef FP16
+            const vec4 sc = w64_ld_row_f32(p.sf8, S_WO + 16 * j);
+#endif
+            const vec4 bi = w64_ld_row_f32(bo_base, 16 * j);
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                const uint sx_idx = uint((16 * wv + int(col)) * (C / 4) + 4 * j) + cb4;
+                const vec4 x0 = w64_u2_to_vec4(s_x[sx_idx]);
+#ifdef FP16
+                const vec4 x1 = vec4(wacc[wv][j][0], wacc[wv][j][1], wacc[wv][j][2], wacc[wv][j][3]) + bi + x0;
+                s_x[sx_idx] = w64_vec4_to_u2(x1);
+                w64_v4_to_b16(x1, x1b[wv][j]);
+#else
+                const vec4 x1 = fma(vec4(wacc[wv][j][0], wacc[wv][j][1], wacc[wv][j][2], wacc[wv][j][3]), sc, bi) + x0;
+                s_x[sx_idx] = w64_vec4_to_u2(x1);
+                w64_v4_to_b(x1 * S_X1, x1b[wv][j]);
+#endif
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Register-resident MLP (ZERO LDS, ZERO W2 sf_red exchange, ZERO barrier!)
+    // -------------------------------------------------------------------------
+    const uint64_t b1_base = p.wb + uint64_t(p.o_b1);
+    const uint64_t b2_base = p.wb + uint64_t(p.o_b2);
+    [[unroll]] for (int wv0 = 0; wv0 < 4; wv0 += GRP) {
+        W64_MC macc[GRP][NT];
+        [[unroll]] for (int g = 0; g < GRP; ++g)
+            [[unroll]] for (int j = 0; j < NT; ++j) macc[g][j] = W64_MC(0.0);
+
+        [[dont_unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+#ifndef FP16
+            const uint64_t w1_base = p.wf8 + uint64_t(subgroupBroadcastFirst(uint(O_W1 + n0 * C)));
+            const uint64_t w2_base = p.wf8 + uint64_t(subgroupBroadcastFirst(uint(O_W2 + 16 * n0)));
+#endif
+            W64_ACT hb[GRP][2];
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                W64_MC r[GRP];
+                [[unroll]] for (int g = 0; g < GRP; ++g) r[g] = W64_MC(0.0);
+#ifdef FP16
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    const W64_MHA w1 = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_w1, C, n0 + 16 * nt, 16 * k));
+                    [[unroll]] for (int g = 0; g < GRP; ++g)
+                        r[g] = coopMatMulAdd(w1, x1b[wv0 + g][k], r[g]);
+                }
+                const vec4 bi = w64_ld_row_f32(b1_base, n0 + 16 * nt);
+                [[unroll]] for (int g = 0; g < GRP; ++g) {
+                    const vec4 v  = vec4(r[g][0], r[g][1], r[g][2], r[g][3]) + bi;
+                    const vec4 gv = vec4(w64_gelu_k(v.x), w64_gelu_k(v.y), w64_gelu_k(v.z), w64_gelu_k(v.w));
+                    w64_v4_to_b16(gv, hb[g][nt]);
+                }
+#else
+                [[unroll]] for (int k = 0; k < NT; k += 2) {
+                    W64_MAA w1a, w1b;
+                    w64_u2_to_a2(w64_ld2(w1_base, 0, C, 16 * nt, 16 * k), w1a, w1b);
+                    [[unroll]] for (int g = 0; g < GRP; ++g) {
+                        r[g] = coopMatMulAdd(w1a, x1b[wv0 + g][k],     r[g]);
+                        r[g] = coopMatMulAdd(w1b, x1b[wv0 + g][k + 1], r[g]);
+                    }
+                }
+                const vec4 sc = w64_ld_row_f32(p.sf8, S_W1 + n0 + 16 * nt);
+                const vec4 bi = w64_ld_row_f32(b1_base, n0 + 16 * nt);
+                [[unroll]] for (int g = 0; g < GRP; ++g) {
+                    const vec4 v = fma(vec4(r[g][0], r[g][1], r[g][2], r[g][3]), sc, bi);
+                    const vec4 gv = vec4(w64_gelu_k(v.x), w64_gelu_k(v.y), w64_gelu_k(v.z), w64_gelu_k(v.w));
+                    w64_v4_to_b(gv * S_H, hb[g][nt]);
+                }
+#endif
+            }
+            [[unroll]] for (int j = 0; j < NT; ++j) {
+#ifdef FP16
+                const W64_MHA w2a = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_w2, 4 * C, 16 * j, n0));
+                const W64_MHA w2b = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_w2, 4 * C, 16 * j, n0 + 16));
+#else
+                W64_MAA w2a, w2b;
+                w64_u2_to_a2(w64_ld2(w2_base, 0, 4 * C, 16 * j, 0), w2a, w2b);
+#endif
+                [[unroll]] for (int g = 0; g < GRP; ++g) {
+                    macc[g][j] = coopMatMulAdd(w2a, hb[g][0], macc[g][j]);
+                    macc[g][j] = coopMatMulAdd(w2b, hb[g][1], macc[g][j]);
+                }
+            }
+        }
+
+        // Read x1 from s_x into registers first (before aliased s_mrg writes).
+        uvec2 x1_u[GRP][NT];
+        [[unroll]] for (int g = 0; g < GRP; ++g) {
+            const uint sx_base = uint((16 * (wv0 + g) + int(col)) * (C / 4)) + cb4;
+            [[unroll]] for (int j = 0; j < NT; ++j) x1_u[g][j] = s_x[sx_base + uint(4 * j)];
+        }
+#ifdef FUSE_MERGE
+        subgroupMemoryBarrierShared();
+#endif
+
+        // ---------------------------------------------------------------------
+        // 4. Write y_<layer> directly from registers (+ stage s_mrg if FUSE_MERGE)
+        // ---------------------------------------------------------------------
+        [[unroll]] for (int g = 0; g < GRP; ++g) {
+            const int wv = wv0 + g;
+            const int q  = 16 * wv + int(col);
+            const int Xi = 8 * wx + (q & 7) - p.sx;
+            const int Yi = 8 * wy + (q >> 3) - p.sy;
+            const bool inside = Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h;
+            const uint out_base = uint((Yi * p.w + Xi) * (C / 4)) + cb4;
+#ifdef FUSE_MERGE
+            const int m   = 4 * ((q >> 3) >> 1) + ((q & 7) >> 1);
+            const int pos = ((q >> 3) & 1) * 2 + (q & 1);
+            const uint mrg_base = uint(m * C + pos * (C / 4)) + cb4;
+#endif
+            [[unroll]] for (int j = 0; j < NT; ++j) {
+#ifndef FP16
+                const vec4 sc = w64_ld_row_f32(p.sf8, S_W2 + 16 * j);
+#endif
+                const vec4 bi = w64_ld_row_f32(b2_base, 16 * j);
+                const vec4 x1 = w64_u2_to_vec4(x1_u[g][j]);
+#ifdef FP16
+                const vec4 y  = vec4(macc[g][j][0], macc[g][j][1], macc[g][j][2], macc[g][j][3]) + bi + x1;
+                const uvec2 yu = w64_vec4_to_u2(y);
+                if (inside)
+                    W64U2W(p.out_ + uint64_t(out_base + uint(4 * j)) * 8u).v[0] = yu;
+#ifdef FUSE_MERGE
+                s_mrg[mrg_base + uint(4 * j)] = yu;
+#endif
+#else
+                const vec4 y  = fma(vec4(macc[g][j][0], macc[g][j][1], macc[g][j][2], macc[g][j][3]), sc, bi) + x1;
+                if (inside)
+                    W64U2W(p.out_ + uint64_t(out_base + uint(4 * j)) * 8u).v[0] = w64_vec4_to_u2(y);
+#ifdef FUSE_MERGE
+                s_mrg[mrg_base + uint(4 * j)] = w64_pack4_e4m3(y * S_M);
+#endif
+#endif
+            }
+        }
+    }
+
+#ifdef FUSE_MERGE
+    // -------------------------------------------------------------------------
+    // 5. Fused 2x2 patch merge (single Wave64, aliased LDS, 0 barrier)
+    // -------------------------------------------------------------------------
+    subgroupMemoryBarrierShared();
+    {
+        const int px = 4 * wx - p.sx / 2 + int(col & 3u);
+        const int py = 4 * wy - p.sy / 2 + int(col >> 2);
+        const bool in2 = px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2;
+        const uint out2_base = uint((py * (p.w / 2) + px) * (NOUT / 4)) + cb4;
+        const uint64_t mb_base = p.wb + uint64_t(p.o_bf);
+        const uint m_row = col * uint(C) + cb4;
+        [[dont_unroll]] for (int n0 = 0; n0 < NOUT; n0 += 16) {
+            W64_MC r = W64_MC(0.0);
+#ifdef FP16
+            [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
+                const W64_MHA a = w64_u2_to_a16(w64_ld_t16(p.wbt_unused, p.o_wf, 4 * C, n0, k));
+                const W64_MHB b = w64_u2_to_b16(s_mrg[m_row + uint(k >> 2)]);
+                r = coopMatMulAdd(a, b, r);
+            }
+            const vec4 bi = w64_ld_row_f32(mb_base, n0);
+            const vec4 v  = vec4(r[0], r[1], r[2], r[3]) + bi;
+#else
+            [[unroll]] for (int k = 0; k < 4 * C; k += 32) {
+                W64_MAA a0, a1;
+                w64_u2_to_a2(w64_ld2(p.wf8, O_WM, 4 * C, n0, k), a0, a1);
+                const W64_MBB b0 = w64_u1_to_b(s_mrg[m_row + uint(k >> 2)]);
+                const W64_MBB b1 = w64_u1_to_b(s_mrg[m_row + uint((k + 16) >> 2)]);
+                r = coopMatMulAdd(a0, b0, r);
+                r = coopMatMulAdd(a1, b1, r);
+            }
+            const vec4 sc = w64_ld_row_f32(p.sf8, S_WM + n0);
+            const vec4 bi = w64_ld_row_f32(mb_base, n0);
+            const vec4 v  = fma(vec4(r[0], r[1], r[2], r[3]), sc, bi);
+#endif
+            if (in2)
+                W64U2W(p.out2 + uint64_t(out2_base + uint(n0 >> 2)) * 8u).v[0] = w64_vec4_to_u2(v);
+        }
+    }
+#endif
+    w64_flow_signal(W64_FLOW_ADDR, wx, wy);
+}

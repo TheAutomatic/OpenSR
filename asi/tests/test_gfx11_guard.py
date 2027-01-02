@@ -361,8 +361,9 @@ class Gfx11BinaryGuardTests(unittest.TestCase):
         self.assertIn("rrl_head1.spv", gfx11_names)
         self.assertIn("rrl_head1u.spv", rdna4_names)
         self.assertIn("rrl_head1ux.spv", rdna4_names)
-        self.assertEqual(len(rdna4_names), 712)
+        self.assertEqual(len(rdna4_names), 742)
         self.assertEqual(len(gfx11_names), 291)
+        self.assertFalse(any("_w64" in n for n in gfx11_names))
 
 
 if __name__ == "__main__":
