@@ -319,6 +319,29 @@ class Gfx11BinaryGuardTests(unittest.TestCase):
             self.assertNotEqual(r_bad_name_zip.returncode, 0)
             bad_name.unlink()
 
+            # Negative 4: forbidden weight / delta artifacts (.osrf8 / .osrf8diff) rejected by both audits
+            for rel_bad in ("opensr-amd/quality.osrf8", "opensr-amd/patches/quality.osrf8diff"):
+                bad_w = stage / rel_bad
+                bad_w.parent.mkdir(parents=True, exist_ok=True)
+                bad_w.write_bytes(b"synthetic")
+                r_w_stage = subprocess.run(
+                    [sys.executable, "-", str(stage), "0", "1"],
+                    input=self.stage_script,
+                    cwd=REPO_ROOT,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertNotEqual(r_w_stage.returncode, 0, f"stage audit failed to reject {rel_bad}")
+                r_w_zip = subprocess.run(
+                    [sys.executable, "-", str(stage), str(zip_path), str(sha_path), "1", "0"],
+                    input=self.zip_script,
+                    cwd=REPO_ROOT,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertNotEqual(r_w_zip.returncode, 0, f"zip audit failed to reject {rel_bad}")
+                bad_w.unlink()
+
     def test_real_shaders_gfx11_zero_float8_leakage_when_present(self):
         gfx11_dir = _find_built_gfx11_dir()
         if gfx11_dir is None:

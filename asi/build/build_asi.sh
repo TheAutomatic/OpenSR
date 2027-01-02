@@ -333,7 +333,7 @@ if build_aco and compat_doc.get("acoTargets") != ["gfx1201", "gfx1200"]:
 
 # Reject forbidden files / leaked test-only env strings
 files = sorted(p for p in stage.rglob("*") if p.is_file())
-forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib", ".log", ".tmp", ".bak", ".pyc", ".safetensors", ".onrw")
+forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib", ".log", ".tmp", ".bak", ".pyc", ".safetensors", ".onrw", ".osrf8")
 bad = [p.relative_to(stage).as_posix() for p in files if any(tok in p.name.lower() for tok in forbidden_tokens)]
 if bad:
     raise SystemExit(f"FATAL: forbidden files in stage: {bad}")
@@ -510,7 +510,7 @@ build_gfx11 = sys.argv[4] == "1"
 build_aco = sys.argv[5] == "1"
 
 files = sorted(p for p in stage.rglob("*") if p.is_file())
-forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib", ".log", ".tmp", ".bak", ".pyc", ".safetensors", ".onrw")
+forbidden_tokens = ("nvngx", ".dll", ".exe", ".debug", ".pdb", ".bin", ".lib", ".log", ".tmp", ".bak", ".pyc", ".safetensors", ".onrw", ".osrf8")
 bad = [p.relative_to(stage).as_posix() for p in files if any(tok in p.name.lower() for tok in forbidden_tokens)]
 if bad:
     raise SystemExit(f"FATAL: forbidden files in stage before zipping: {bad}")
