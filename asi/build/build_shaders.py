@@ -60,6 +60,23 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool, build_radv: bool):
     spv("blk_dec3_f8", gpu_sh / "pwin_block_f8.comp", "C=96", "H=4", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=128")
     spv("blk_dec2_f8", gpu_sh / "pwin_block_f8.comp", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=96")
     spv("blk_dec1_f8", gpu_sh / "pwin_block_f8.comp", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=64")
+    if not frag_defs:
+        # RDNA4 experimental Wave64 backbone (OSR_K_W64): C=32/64/96 single-W64 + C=128 4xW64
+        spv("blk_enc0_w64", gpu_sh / "pwin_w64_w.comp", "MODE=1")
+        spv("blk_dec0_w64", gpu_sh / "pwin_w64_w.comp", "MODE=2")
+        spv("blk_dec0_pdl16_w64", gpu_sh / "pwin_w64_w.comp", "MODE=2", "PDL16=1")
+        spv("blk_enc1_f8_w64", gpu_sh / "pwin_w64_x.comp", "C=64", "H=2", "LIN=1", "MODE=0", "FUSE_MERGE=1", "NOUT=64")
+        spv("blk_enc2_f8_w64", gpu_sh / "pwin_w64_x.comp", "C=64", "H=2", "LIN=0", "MODE=0", "FUSE_MERGE=1", "NOUT=96")
+        spv("blk_enc3_f8_w64", gpu_sh / "pwin_w64_d.comp", "C=96", "H=4", "MODE=0", "FUSE_MERGE=1", "NOUT=128")
+        spv("blk_enc4_f8_w64", gpu_sh / "pwin_w64_d.comp", "C=128", "H=4", "MODE=0", "FUSE_MERGE=1", "NOUT=160")
+        spv("blk_dec4_f8_w64", gpu_sh / "pwin_w64_d.comp", "C=128", "H=4", "MODE=2", "FUSE_UP=1", "CIN=160")
+        spv("blk_dec3_f8_w64", gpu_sh / "pwin_w64_d.comp", "C=96", "H=4", "MODE=2", "FUSE_UP=1", "CIN=128")
+        spv("blk_dec2_f8_w64", gpu_sh / "pwin_w64_x.comp", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=96")
+        spv("blk_dec1_f8_w64", gpu_sh / "pwin_w64_x.comp", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=64")
+        spv("blk_enc1_w64", gpu_sh / "pwin_w64_x.comp", "FP16=1", "C=64", "H=2", "LIN=1", "MODE=0", "FUSE_MERGE=1", "NOUT=64")
+        spv("blk_enc2_w64", gpu_sh / "pwin_w64_x.comp", "FP16=1", "C=64", "H=2", "LIN=0", "MODE=0", "FUSE_MERGE=1", "NOUT=96")
+        spv("blk_dec2_w64", gpu_sh / "pwin_w64_x.comp", "FP16=1", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=96")
+        spv("blk_dec1_w64", gpu_sh / "pwin_w64_x.comp", "FP16=1", "C=64", "H=2", "LIN=0", "MODE=2", "FUSE_UP=1", "CIN=64")
 
     spv("blk_enc4_a", gpu_sh / "pwin_head.comp", "C=128", "H=4", "NW=16")
     spv("blk_enc4_b", gpu_sh / "pwin_tok.comp", "C=128", "H=4", "NW=16", "OBUF=1", "FUSE_MERGE=1", "NOUT=160")

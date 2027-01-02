@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// 4xWave64 Collaborative (P=4, local_size_x=256) RDNA 4 E4M3 WMMA PaddedWindow block for Preset K C=128 (enc4 / dec4).
+// Mirrors d4r's rr2_d collaborative design to keep deep C=128 blocks <= 180 VGPR & 16 KiB LDS (half of Wave32's 32 KiB):
+//   - 4 Wave64s (pw = 0..3) share 1 8x8 window; each wave owns MO = NT/4 = 2 output channel tiles (m = 4*j + pw)
+//   - Attention: 1 head per wave (hh = pw), all 64 tokens in registers -> ZERO intra-head barrier -> 1 barrier for O
+//   - Wo: each wave accumulates ONLY its MO=2 output channel tiles (AT[4][2] = 32 VGPR!) -> 1 barrier for x1
+//   - MLP: 4 waves run 4 hidden branches (RB=4) in parallel -> 1 barrier -> W2 accumulates ONLY MO=2 tiles (ZERO sf_red!)
+//
+// Defines: C (128), H (4), MODE (0 encoder + FUSE_MERGE + NOUT=160, or 2 decoder + FUSE_UP + CIN=160).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shared_memory_block : require
+#include "osr_common.glsl"
+#include "osr_pwin_w64.glsl"
+
+layout(local_size_x = 256) in;
+
+#define P  4
+#define X  (32 * H)
+#define NT (C / 16)
+#define MO ((NT + P - 1) / P)
+#define BR_TOT ((4 * C) / 32)
+
+layout(push_constant) uniform PC {
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+    uint64_t wf8, sf8, wbt_unused;
+} p;
+
+#if MODE == 2
+const int B_WU   = (4 * C) * CIN;
+const int R_WU   = 4 * C;
+#else
+const int B_WU   = 0;
+const int R_WU   = 0;
+#endif
+const int O_WU   = 0;
+const int S_WU   = 8;
+
+const int O_WQKV = O_WU + B_WU;
+const int S_WQKV = S_WU + R_WU;
+const int B_WQKV = (3 * X) * C;
+const int R_WQKV = 3 * X;
+
+const int O_WO   = O_WQKV + B_WQKV;
+const int S_WO   = S_WQKV + R_WQKV;
+const int B_WO   = C * X;
+const int R_WO   = C;
+
+const int O_W1   = O_WO + B_WO;
+const int S_W1   = S_WO + R_WO;
+const int B_W1   = (4 * C) * C;
+const int R_W1   = 4 * C;
+
+const int O_W2   = O_W1 + B_W1;
+const int S_W2   = S_W1 + R_W1;
+const int B_W2   = C * (4 * C);
+const int R_W2   = C;
+
+const int O_WM   = O_W2 + B_W2;
+const int S_WM   = S_W2 + R_W2;
+
+// 16 KiB total LDS (half of Wave32's 32 KiB!):
+//   - s_o: 4 heads/branches x 4 slices x 2 tiles x 64 lanes = 2048 uints = 8 KiB
+//   - s_x: 64 tokens x 128 FP8 channels (32 uints/token)   = 2048 uints = 8 KiB (also s_mrg for FUSE_MERGE)
+//   - s_up (MODE 2): aliases s_o + s_x = 16 KiB for 64 tokens x 128 FP16 channels (32 uvec2/token)
+shared SH_MAIN {
+    uint s_o[2048];
+    uint s_x[16 * C];
+};
+#if MODE == 2 && defined(FUSE_UP)
+shared SH_UP {
+    uvec2 s_up[64 * (C / 4)];   // 16 KiB aliased over s_o + s_x
+};
+#endif
+
+void main() {
+    const uint pw  = gl_SubgroupID;        // 0..3
+    const uint l   = gl_SubgroupInvocationID;
+    const uint col = w64_col();
+    const uint cb  = w64_cb();
+    const uint cb4 = cb >> 2;
+    const int wx   = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+
+    W64F1R SF_HDR = W64F1R(p.sf8);
+    const float S_UP = SF_HDR.v[0], S_N = SF_HDR.v[1], S_O = SF_HDR.v[2];
+    const float S_X1 = SF_HDR.v[3], S_H = SF_HDR.v[4], S_M = SF_HDR.v[5];
+
+    // -------------------------------------------------------------------------
+    // 1. Staging + RMSNorm -> each wave gets its own MO=2 f16 x0_own[4][2] + full FP8 xn[4][8]
+    // -------------------------------------------------------------------------
+    uvec2   x0_own[4][MO];
+    W64_MBB xn[4][NT];
+#if MODE == 2 && defined(FUSE_UP)
+    {
+        const int hw = p.w / 2, hh2 = p.h / 2;
+        const int lx = reflect_i(4 * wx - p.sx / 2 + int(col & 3u), hw);
+        const int ly = reflect_i(4 * wy - p.sy / 2 + int(col >> 2), hh2);
+        const uint lo_base = uint((ly * hw + lx) * (CIN / 4)) + cb4;
+        W64_MBB lo[CIN / 16];
+        [[unroll]] for (int k = 0; k < CIN / 16; ++k) {
+            const uvec2 d = W64U2R(p.in_ + uint64_t(lo_base + uint(4 * k)) * 8u).v[0];
+            w64_v4_to_b(w64_u2_to_vec4(d) * S_UP, lo[k]);
+        }
+        const uint64_t ub_base = p.wb + uint64_t(p.o_bf);
+        // 4 waves split 4*C = 512 output rows (each wave computes 8 tiles of 16)
+        [[dont_unroll]] for (int n0 = 16 * int(pw); n0 < 4 * C; n0 += 16 * P) {
+            const uint64_t wu_base = p.wf8 + uint64_t(subgroupBroadcastFirst(uint(O_WU + n0 * CIN)));
+            W64_MC r = W64_MC(0.0);
+            [[unroll]] for (int k = 0; k < CIN; k += 32) {
+                W64_MAA a0, a1;
+                w64_u2_to_a2(w64_ld2(wu_base, 0, CIN, 0, k), a0, a1);
+                r = coopMatMulAdd(a0, lo[k >> 4], r);
+                r = coopMatMulAdd(a1, lo[(k >> 4) + 1], r);
+            }
+            const vec4 sc = w64_ld_row_f32(p.sf8, S_WU + n0);
+            const vec4 bi = w64_ld_row_f32(ub_base, n0);
+            const vec4 v  = fma(vec4(r[0], r[1], r[2], r[3]), sc, bi);
+            const int pos = n0 / C;
+            const int c0  = n0 - pos * C;
+            const int qx  = 2 * int(col & 3u) + (pos & 1);
+            const int qy  = 2 * int(col >> 2) + (pos >> 1);
+            const int q   = qy * 8 + qx;
+            s_up[uint(q * (C / 4) + ((c0 + int(cb)) >> 2))] = w64_vec4_to_u2(v);
+        }
+        barrier();
+        // Each wave reads full C=128 tokens for RMSNorm + keeps its MO=2 tiles in x0_own
+        [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+            const int q  = 16 * wv + int(col);
+            const int Xi = reflect_i(8 * wx + (q & 7) - p.sx, p.w);
+            const int Yi = reflect_i(8 * wy + (q >> 3) - p.sy, p.h);
+            const uint sk_base = uint((Yi * p.w + Xi) * (C / 4)) + cb4;
+            const uint su_base = uint(q * (C / 4)) + cb4;
+            vec4 s4 = vec4(0.0);
+            vec4 xv[NT];
+            [[unroll]] for (int nt = 0; nt < NT; ++nt) {
+                const vec4 u = w64_u2_to_vec4(s_up[su_base + uint(4 * nt)]);
+                const vec4 s = w64_u2_to_vec4(W64U2R(p.skip + uint64_t(sk_base + uint(4 * nt)) * 8u).v[0]);
+                const uvec2 sum_u = w64_vec4_to_u2(u + s);
+                xv[nt] = w64_u2_to_vec4(sum_u);
+                s4 = fma(xv[nt], xv[nt], s4);
+                if ((uint(nt) & 3u) == pw) x0_own[wv][nt >> 2] = sum_u;
+            }
+            const float ss  = w64_col_sum((s4.x + s4.y) + (s4.z + s4.w));
+            const float rsq = inversesqrt(ss / float(C)) * S_N;
+            [[unroll]] for (int nt = 0; nt < NT; ++nt)
+                w64_v4_to_b(xv[nt] * rsq, xn[wv][nt]);
+        }
+        barrier();   // s_up is now dead; s_o and s_x are free to write!
+    }
+#else
+    {
+        [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+            const int q  = 16 * wv + int(col);
+            const int Xi = reflect_i(8 * wx + (q & 7) - p.sx, p.w);
+            const int Yi = reflect_i(8 * wy + (q >> 3) - p.sy, p.h);
+            const uint in_base = uint((Yi * p.w + Xi) * (C / 4)) + cb4;
+            vec4 s4 = vec4(0.0);
+            vec4 xv[NT];
+            [[unroll]] for (int nt = 0; nt < NT; ++nt) {
+                const uvec2 d = W64U2R(p.in_ + uint64_t(in_base + uint(4 * nt)) * 8u).v[0];
+                xv[nt] = w64_u2_to_vec4(d);
+                s4 = fma(xv[nt], xv[nt], s4);
+                if ((uint(nt) & 3u) == pw) x0_own[wv][nt >> 2] = d;
+            }
+            const float ss  = w64_col_sum((s4.x + s4.y) + (s4.z + s4.w));
+            const float rsq = inversesqrt(ss / float(C)) * S_N;
+            [[unroll]] for (int nt = 0; nt < NT; ++nt)
+                w64_v4_to_b(xv[nt] * rsq, xn[wv][nt]);
+        }
+    }
+#endif
+
+    // -------------------------------------------------------------------------
+    // 2. Attention: 1 head per Wave64 (hh = pw), ZERO intra-head barrier!
+    // -------------------------------------------------------------------------
+    W64F1R SF = W64F1R(p.sf8);
+    {
+        const int hh = int(pw);
+        W64_MHB Q[4][2];
+        W64_MHA K[4][2];
+        W64_MHA V[2][4];
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            const int rq0 = 32 * hh + 16 * nt;
+            W64_MC rq[4];
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) rq[wv] = W64_MC(0.0);
+            [[unroll]] for (int k = 0; k < NT; k += 2) {
+                W64_MAA aq0, aq1;
+                w64_u2_to_a2(w64_ld2(p.wf8, O_WQKV, C, rq0, 16 * k), aq0, aq1);
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    rq[wv] = coopMatMulAdd(aq0, xn[wv][k],     rq[wv]);
+                    rq[wv] = coopMatMulAdd(aq1, xn[wv][k + 1], rq[wv]);
+                }
+            }
+            const vec4 scq = w64_ld_row_f32(p.sf8, S_WQKV + rq0);
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                W64_MH qh;
+                [[unroll]] for (int i = 0; i < 4; ++i) qh[i] = float16_t(rq[wv][i] * scq[i]);
+                Q[wv][nt] = w64_as_b16(qh);
+            }
+        }
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            const int rk0 = X + 32 * hh + 16 * nt;
+            W64_MC rk[4];
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) rk[wv] = W64_MC(0.0);
+            [[unroll]] for (int k = 0; k < NT; k += 2) {
+                W64_MAA ak0, ak1;
+                w64_u2_to_a2(w64_ld2(p.wf8, O_WQKV, C, rk0, 16 * k), ak0, ak1);
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    rk[wv] = coopMatMulAdd(ak0, xn[wv][k],     rk[wv]);
+                    rk[wv] = coopMatMulAdd(ak1, xn[wv][k + 1], rk[wv]);
+                }
+            }
+            const vec4 sck = w64_ld_row_f32(p.sf8, S_WQKV + rk0);
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                W64_MH kh;
+                [[unroll]] for (int i = 0; i < 4; ++i) kh[i] = float16_t(rk[wv][i] * sck[i]);
+                K[wv][nt] = w64_as_a16(kh);
+            }
+        }
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+            const int rv0 = 2 * X + 32 * hh + 16 * nt;
+            W64_MC rv[4];
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) rv[wv] = W64_MC(0.0);
+            [[unroll]] for (int k = 0; k < NT; k += 2) {
+                W64_MBB bv0, bv1;
+                w64_u2_to_b2(w64_ld2(p.wf8, O_WQKV, C, rv0, 16 * k), bv0, bv1);
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    rv[wv] = coopMatMulAdd(w64_as_a(xn[wv][k]),     bv0, rv[wv]);
+                    rv[wv] = coopMatMulAdd(w64_as_a(xn[wv][k + 1]), bv1, rv[wv]);
+                }
+            }
+            const float scv = SF.v[S_WQKV + rv0 + int(col)];
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                W64_MH vh;
+                [[unroll]] for (int i = 0; i < 4; ++i) vh[i] = float16_t(rv[wv][i] * scv);
+                V[nt][wv] = w64_as_a16(vh);
+            }
+        }
+
+        const float CAP = 21.640625;
+        const float C3  = float(uint16BitsToFloat16(uint16_t(0x91D5)));
+        const float D   = float(uint16BitsToFloat16(uint16_t(0xC50D)));
+        const uint64_t tab_base = p.wb + uint64_t(p.o_tab);
+        const uint o_head_base = pw * 512u + l;
+
+        [[dont_unroll]] for (int wv = 0; wv < 4; ++wv) {
+            vec4 e[4];
+            vec4 sum4 = vec4(0.0);
+            const uint tab_q = uint((hh * 64 + 16 * wv + int(col)) * 64) + cb;
+            [[unroll]] for (int kt = 0; kt < 4; ++kt) {
+                const uvec4 td = W64U4R(tab_base + uint64_t(tab_q + uint(16 * kt)) * 4u).v[0];
+                W64_MC s;
+                [[unroll]] for (int i = 0; i < 4; ++i) s[i] = uintBitsToFloat(td[i]);
+                s = coopMatMulAdd(K[kt][0], Q[wv][0], s);
+                s = coopMatMulAdd(K[kt][1], Q[wv][1], s);
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    const float z = clamp(s[i], -CAP, CAP);
+                    e[kt][i] = exp2(fma(C3 * (z * z), z, z + D));
+                }
+                sum4 += e[kt];
+            }
+            const float inv = 1.0 / w64_col_sum((sum4.x + sum4.y) + (sum4.z + sum4.w));
+            W64_MHB Pm[4];
+            [[unroll]] for (int kt = 0; kt < 4; ++kt) {
+                const vec4 pv = e[kt] * inv;
+                [[unroll]] for (int i = 0; i < 4; ++i) Pm[kt][i] = float16_t(pv[i]);
+            }
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                W64_MC o = W64_MC(0.0);
+                [[unroll]] for (int kt = 0; kt < 4; ++kt)
+                    o = coopMatMulAdd(V[nt][kt], Pm[kt], o);
+                s_o[o_head_base + uint(64 * (2 * wv + nt))] = w64_pack4_e4m3(vec4(o[0], o[1], o[2], o[3]) * S_O);
+            }
+        }
+    }
+    barrier();
+
+    // -------------------------------------------------------------------------
+    // 3. Wo projection + residual: each wave computes ONLY its MO=2 channel tiles (32 VGPR!)
+    // -------------------------------------------------------------------------
+    {
+        W64_MC wacc[4][MO];
+        [[unroll]] for (int wv = 0; wv < 4; ++wv)
+            [[unroll]] for (int j = 0; j < MO; ++j) wacc[wv][j] = W64_MC(0.0);
+
+        [[unroll]] for (int h = 0; h < H; ++h) {
+            W64_MBB ob[4][2];
+            [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                ob[wv][0] = w64_u1_to_b(s_o[uint(h * 512 + 64 * (2 * wv + 0)) + l]);
+                ob[wv][1] = w64_u1_to_b(s_o[uint(h * 512 + 64 * (2 * wv + 1)) + l]);
+            }
+            [[unroll]] for (int j = 0; j < MO; ++j) {
+                const int m = P * j + int(pw);
+                if (m < NT) {
+                    W64_MAA wo0, wo1;
+                    w64_u2_to_a2(w64_ld2(p.wf8, O_WO, X, 16 * m, 32 * h), wo0, wo1);
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                        wacc[wv][j] = coopMatMulAdd(wo0, ob[wv][0], wacc[wv][j]);
+                        wacc[wv][j] = coopMatMulAdd(wo1, ob[wv][1], wacc[wv][j]);
+                    }
+                }
+            }
+        }
+        const uint64_t bo_base = p.wb + uint64_t(p.o_bo);
+        [[unroll]] for (int j = 0; j < MO; ++j) {
+            const int m = P * j + int(pw);
+            if (m < NT) {
+                const vec4 sc = w64_ld_row_f32(p.sf8, S_WO + 16 * m);
+                const vec4 bi = w64_ld_row_f32(bo_base, 16 * m);
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    const vec4 x0 = w64_u2_to_vec4(x0_own[wv][j]);
+                    const vec4 x1 = fma(vec4(wacc[wv][j][0], wacc[wv][j][1], wacc[wv][j][2], wacc[wv][j][3]), sc, bi) + x0;
+                    x0_own[wv][j] = w64_vec4_to_u2(x1);
+                    s_x[uint(64 * (4 * m + wv)) + l] = w64_pack4_e4m3(x1 * S_X1);
+                }
+            }
+        }
+    }
+    barrier();
+
+    // -------------------------------------------------------------------------
+    // 4. Collaborative MLP (ZERO sf_red!):
+    //    4 waves run 4 hidden branches (RB=4) in parallel -> barrier -> W2 accumulates ONLY MO=2 tiles!
+    // -------------------------------------------------------------------------
+    W64_MC macc[4][MO];
+    [[unroll]] for (int wv = 0; wv < 4; ++wv)
+        [[unroll]] for (int j = 0; j < MO; ++j) macc[wv][j] = W64_MC(0.0);
+
+    {
+        W64_MBB x1b[4][NT];
+        [[unroll]] for (int m = 0; m < NT; ++m)
+            [[unroll]] for (int wv = 0; wv < 4; ++wv)
+                x1b[wv][m] = w64_u1_to_b(s_x[uint(64 * (4 * m + wv)) + l]);
+
+        const uint64_t b1_base = p.wb + uint64_t(p.o_b1);
+        const uint o_br_base = pw * 512u + l;
+        // 4*C hidden neurons = BR_TOT branches of 32 = (BR_TOT/P) batches of RB=4 branches
+        [[dont_unroll]] for (int br0 = 0; br0 < BR_TOT; br0 += P) {
+            const int n0 = 32 * (br0 + int(pw));
+            const uint64_t w1_base = p.wf8 + uint64_t(subgroupBroadcastFirst(uint(O_W1 + n0 * C)));
+            [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+                W64_MC r[4];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) r[wv] = W64_MC(0.0);
+                [[unroll]] for (int k = 0; k < NT; k += 2) {
+                    W64_MAA w1a, w1b;
+                    w64_u2_to_a2(w64_ld2(w1_base, 0, C, 16 * nt, 16 * k), w1a, w1b);
+                    [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                        r[wv] = coopMatMulAdd(w1a, x1b[wv][k],     r[wv]);
+                        r[wv] = coopMatMulAdd(w1b, x1b[wv][k + 1], r[wv]);
+                    }
+                }
+                const vec4 sc = w64_ld_row_f32(p.sf8, S_W1 + n0 + 16 * nt);
+                const vec4 bi = w64_ld_row_f32(b1_base, n0 + 16 * nt);
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    const vec4 v  = fma(vec4(r[wv][0], r[wv][1], r[wv][2], r[wv][3]), sc, bi);
+                    const vec4 gv = vec4(w64_gelu_k(v.x), w64_gelu_k(v.y), w64_gelu_k(v.z), w64_gelu_k(v.w));
+                    s_o[o_br_base + uint(64 * (2 * wv + nt))] = w64_pack4_e4m3(gv * S_H);
+                }
+            }
+            barrier();
+            // Each wave accumulates W2 for all 4 branches into ONLY its MO=2 output channel tiles!
+            [[unroll]] for (int b = 0; b < P; ++b) {
+                const int bk = 32 * (br0 + b);
+                const uint64_t w2_base = p.wf8 + uint64_t(subgroupBroadcastFirst(uint(O_W2 + 16 * bk)));
+                W64_MBB hb[4][2];
+                [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                    hb[wv][0] = w64_u1_to_b(s_o[uint(b * 512 + 64 * (2 * wv + 0)) + l]);
+                    hb[wv][1] = w64_u1_to_b(s_o[uint(b * 512 + 64 * (2 * wv + 1)) + l]);
+                }
+                [[unroll]] for (int j = 0; j < MO; ++j) {
+                    const int m = P * j + int(pw);
+                    if (m < NT) {
+                        W64_MAA w2a, w2b;
+                        w64_u2_to_a2(w64_ld2(w2_base, 0, 4 * C, 16 * m, 0), w2a, w2b);
+                        [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+                            macc[wv][j] = coopMatMulAdd(w2a, hb[wv][0], macc[wv][j]);
+                            macc[wv][j] = coopMatMulAdd(w2b, hb[wv][1], macc[wv][j]);
+                        }
+                    }
+                }
+            }
+            if (br0 + P < BR_TOT) barrier();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Write y_<layer> directly from registers (+ stage s_x for FUSE_MERGE)
+    // -------------------------------------------------------------------------
+#ifdef FUSE_MERGE
+    barrier();   // ensure all waves finished reading s_x before writing merge staging
+#endif
+    {
+        const uint64_t b2_base = p.wb + uint64_t(p.o_b2);
+        [[unroll]] for (int wv = 0; wv < 4; ++wv) {
+            const int q  = 16 * wv + int(col);
+            const int Xi = 8 * wx + (q & 7) - p.sx;
+            const int Yi = 8 * wy + (q >> 3) - p.sy;
+            const bool inside = Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h;
+            const uint out_base = uint((Yi * p.w + Xi) * (C / 4)) + cb4;
+#ifdef FUSE_MERGE
+            const int m_px = 4 * ((q >> 3) >> 1) + ((q & 7) >> 1);
+            const int pos  = ((q >> 3) & 1) * 2 + (q & 1);
+            const uint mrg_base = uint(m_px * C + pos * (C / 4)) + cb4;
+#endif
+            [[unroll]] for (int j = 0; j < MO; ++j) {
+                const int m = P * j + int(pw);
+                if (m < NT) {
+                    const vec4 sc = w64_ld_row_f32(p.sf8, S_W2 + 16 * m);
+                    const vec4 bi = w64_ld_row_f32(b2_base, 16 * m);
+                    const vec4 x1 = w64_u2_to_vec4(x0_own[wv][j]);
+                    const vec4 y  = fma(vec4(macc[wv][j][0], macc[wv][j][1], macc[wv][j][2], macc[wv][j][3]), sc, bi) + x1;
+                    if (inside)
+                        W64U2W(p.out_ + uint64_t(out_base + uint(4 * m)) * 8u).v[0] = w64_vec4_to_u2(y);
+#ifdef FUSE_MERGE
+                    s_x[mrg_base + uint(4 * m)] = w64_pack4_e4m3(y * S_M);
+#endif
+                }
+            }
+        }
+    }
+
+#ifdef FUSE_MERGE
+    // -------------------------------------------------------------------------
+    // 6. Collaborative 2x2 patch merge (4 waves split NOUT=160 output channels)
+    // -------------------------------------------------------------------------
+    barrier();
+    {
+        const int px = 4 * wx - p.sx / 2 + int(col & 3u);
+        const int py = 4 * wy - p.sy / 2 + int(col >> 2);
+        const bool in2 = px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2;
+        const uint out2_base = uint((py * (p.w / 2) + px) * (NOUT / 4)) + cb4;
+        const uint64_t mb_base = p.wb + uint64_t(p.o_bf);
+        const uint m_row = col * uint(C) + cb4;
+        [[dont_unroll]] for (int n0 = 16 * int(pw); n0 < NOUT; n0 += 16 * P) {
+            const uint64_t wm_base = p.wf8 + uint64_t(subgroupBroadcastFirst(uint(O_WM + n0 * 4 * C)));
+            W64_MC r = W64_MC(0.0);
+            [[unroll]] for (int k = 0; k < 4 * C; k += 32) {
+                W64_MAA a0, a1;
+                w64_u2_to_a2(w64_ld2(wm_base, 0, 4 * C, 0, k), a0, a1);
+                const W64_MBB b0 = w64_u1_to_b(s_x[m_row + uint(k >> 2)]);
+                const W64_MBB b1 = w64_u1_to_b(s_x[m_row + uint((k + 16) >> 2)]);
+                r = coopMatMulAdd(a0, b0, r);
+                r = coopMatMulAdd(a1, b1, r);
+            }
+            const vec4 sc = w64_ld_row_f32(p.sf8, S_WM + n0);
+            const vec4 bi = w64_ld_row_f32(mb_base, n0);
+            const vec4 v  = fma(vec4(r[0], r[1], r[2], r[3]), sc, bi);
+            if (in2)
+                W64U2W(p.out2 + uint64_t(out2_base + uint(n0 >> 2)) * 8u).v[0] = w64_vec4_to_u2(v);
+        }
+    }
+#endif
+}
