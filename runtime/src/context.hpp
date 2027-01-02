@@ -115,6 +115,7 @@ struct OsrContext {
     std::unique_ptr<Model> model;
     std::map<std::string, Kernel> k;
     std::filesystem::path spv;
+    std::filesystem::path module_root;
     std::wstring cache_root;   // ci.cache_dir or the default: also where the places of another build's weights are kept
     bool rdna3 = false;   // spv holds the kernels built for RDNA3's fragment layout (marker rdna3.txt, CMake OSR_GFX11)
     bool rdna2 = false;   // spv holds the RX 6000 kernels, no matrix instructions (marker rdna2.txt, CMake OSR_RDNA2)

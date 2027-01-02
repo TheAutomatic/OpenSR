@@ -7,6 +7,7 @@
 *.pdb
 *.lib
 *.bin
+*.osrf8
 *.raw
 *.cubin
 *.ptx
