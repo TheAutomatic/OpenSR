@@ -75,7 +75,7 @@ jobs:
             ~/.cache/opensr-ci
             ~/src/mesa-deps
             ~/work/mesa-26.3.3
-          key: ubuntu2604-opensr-mesa2633-v1-${{ hashFiles('asi/build/mesa/capture.patch', 'asi/build/mesa/global-address.patch', 'asi/build/mesa/prepare_capture.py', 'asi/build/mesa/prepare_global_address.py', 'asi/build/mesa/build_capture_263.sh', 'asi/build/ci/prepare_ci_deps.sh') }}-${{ vars.OPENSR_CJK_FONT_SHA256 || 'no-cjk-font' }}
+          key: ubuntu2604-opensr-mesa2633-v1-${{ hashFiles('asi/build/mesa/capture.patch', 'asi/build/mesa/global-address.patch', 'asi/build/mesa/w34b_wave3.patch', 'asi/build/mesa/prepare_capture.py', 'asi/build/mesa/prepare_global_address.py', 'asi/build/mesa/build_capture_263.sh', 'asi/build/ci/prepare_ci_deps.sh') }}-${{ vars.OPENSR_CJK_FONT_SHA256 || 'no-cjk-font' }}
           restore-keys: |
             ubuntu2604-opensr-mesa2633-v1-
 

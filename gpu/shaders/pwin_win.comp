@@ -46,7 +46,7 @@ shared float16_t L[1024];   // 4 tiles of 16 x 16
 void main() {
     const uint lane = gl_SubgroupInvocationID;
     const int l15 = int(lane & 15u), lh = int(lane >> 4);
-    const int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+    const int wx = int(gl_WorkGroupID.x), wy = int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
     const int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;   // the window's 4x4 low resolution pixels
     // x1^T accumulators (channel tile j x tokens of block b), xn as A operands: lane l holds token 16 b + (l & 15), channels
     // 16 j + 8 (l >> 4) .. + 7 of both

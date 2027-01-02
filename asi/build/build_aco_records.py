@@ -23,7 +23,7 @@ import subprocess
 LAYOUT_VERSION = "opensr-d3d12-v1"
 TARGETS = {"gfx1201": 0x4E, "gfx1200": 0x48}
 PINNED_MESA_COMMIT = "fdf425f62482414d8de33b623f2519819b5cb6a0"
-PATCH_VERSION = 6
+PATCH_VERSION = 7
 MAX_PUSH_BYTES = 244
 
 # Data-driven per-kernel ACO capture policy table.
@@ -39,14 +39,15 @@ MAX_PUSH_BYTES = 244
 #   cmat_address:     bool (ONR_ACO_CMAT_ADDRESS=1/0, default False)
 KERNEL_OVERRIDES: dict[str, dict] = {
     # --- Preset M (Wave 6 verified 12/12 bit-exact beating LLPC across 1080p/1440p/4K) ---
-    "rrl_blk64_0mf8txfe8": {"wave": 32, "mode": "default", "b128": False},
-    "rrl_blk96_0mf8txf":   {"wave": 32, "mode": "default", "b128": False},
-    "rrl_blk128_0mf8txf":  {"wave": 32, "mode": "default", "b128": True},
-    "rrl_blk128_0f8txf":   {"wave": 32, "mode": "default", "b128": False},
+    # Wave 4: VMEM=256/64 on the 6 M/L shared rrl_blk64/96/128* kernels (rrl_blk64_0mf8txfe8 168v->144v).
+    "rrl_blk64_0mf8txfe8": {"wave": 32, "mode": "default", "b128": False, "vmem_window": 256, "vmem_max_moves": 64},
+    "rrl_blk96_0mf8txf":   {"wave": 32, "mode": "default", "b128": False, "vmem_window": 256, "vmem_max_moves": 64},
+    "rrl_blk128_0mf8txf":  {"wave": 32, "mode": "default", "b128": True,  "vmem_window": 256, "vmem_max_moves": 64},
+    "rrl_blk128_0f8txf":   {"wave": 32, "mode": "default", "b128": False, "vmem_window": 256, "vmem_max_moves": 64},
     "rrl_fc3_128_96f8x":   {"wave": 32, "mode": "default", "b128": False},
-    "rrl_blk96_2f8txf":    {"wave": 32, "mode": "cu",      "b128": False},
+    "rrl_blk96_2f8txf":    {"wave": 32, "mode": "cu",      "b128": False, "vmem_window": 256, "vmem_max_moves": 64},
     "rrl_fc3_96_64f8x":    {"wave": 32, "mode": "default", "b128": False},
-    "rrl_blk64_2f8txfhp":  {"wave": 32, "mode": "default", "b128": False},
+    "rrl_blk64_2f8txfhp":  {"wave": 32, "mode": "default", "b128": False, "vmem_window": 256, "vmem_max_moves": 64},
     "rrl_feat_f8_b0x_tv":  {"wave": 64, "mode": "cu",      "b128": False},
     "rrl_post3_b0xp_tv":   {"wave": 64, "mode": "cu",      "b128": False},
     "rrl_post3_b0xp_ot_tv": {"wave": 64, "mode": "cu",     "b128": False},
@@ -81,7 +82,7 @@ KERNEL_OVERRIDES: dict[str, dict] = {
     "blk_dec3_f8":          {"wave": 32, "mode": "cu",      "b128": True},
     "blk_dec2_f8":          {"wave": 32, "mode": "cu",      "b128": True},
     "blk_dec1_f8":          {"wave": 32, "mode": "cu",      "b128": True},
-    "blk_enc1":             {"wave": 32, "mode": "cu",      "b128": True},
+    "blk_enc1":             {"wave": 32, "mode": "cu",      "b128": True, "min_waves": 16},
     "blk_enc2":             {"wave": 32, "mode": "cu",      "b128": True},
     "blk_enc3":             {"wave": 32, "mode": "cu",      "b128": True},
     "blk_enc4":             {"wave": 32, "mode": "cu",      "b128": True},
@@ -137,6 +138,21 @@ def default_policy(stem: str) -> dict:
         "vector_loads": False,
         "shared_cmat": "off",
         "cmat_address": False,
+        # Wave 3/4 strictly lossless (0-ULP) GFX12 scheduler & temporal-hint defaults:
+        "ilp_window": 64,
+        "vopd_window": 64,
+        "lds_window": 512,
+        "lds_max_moves": 256,
+        # Wave 4: VMEM=128/32 on dOut kernels (rrl_post*, rrl_down*, hl_output*).
+        "vmem_window": 128 if stem.startswith(("rrl_post", "rrl_down", "hl_output")) else 0,
+        "vmem_max_moves": 32 if stem.startswith(("rrl_post", "rrl_down", "hl_output")) else 0,
+        "min_waves": 0,
+        "store_nt": (
+            "img_dmaskf" if stem.startswith("rrl_post") else
+            "all" if stem.startswith(("rrl_down", "hl_output")) else
+            ""
+        ),
+        "load_th": "rt_nt" if stem.startswith(("hl_input", "hl_output")) else "",
     }
     if stem in KERNEL_OVERRIDES:
         pol.update(KERNEL_OVERRIDES[stem])
@@ -536,6 +552,25 @@ def _policy_env(base_env: dict, pol: dict) -> dict:
         "ONR_ACO_SHARED_CMAT",
         "ONR_ACO_CMAT_ADDRESS",
         "ONR_ACO_WAVE_SIZE",
+        "ONR_ACO_ILP_WINDOW",
+        "ONR_ACO_VOPD_WINDOW",
+        "ONR_ACO_LDS_WINDOW",
+        "ONR_ACO_LDS_MAX_MOVES",
+        "ONR_ACO_VMEM_WINDOW",
+        "ONR_ACO_VMEM_MAX_MOVES",
+        "ONR_ACO_MIN_WAVES",
+        "ONR_ACO_STORE_NT",
+        "ONR_ACO_LOAD_TH",
+        "ONR_ACO_ILP_VMEM_LAT",
+        "ONR_ACO_ILP_LDS_LAT",
+        "ONR_ACO_SMEM_WINDOW",
+        "ONR_ACO_BARRIER_WINDOW",
+        "ONR_ACO_SMEM_MAX_MOVES",
+        "ONR_ACO_LDSDIR_MAX_MOVES",
+        "ONR_ACO_CLAUSE_GRAB",
+        "ONR_ACO_STORE_CLAUSE_GRAB",
+        "ONR_ACO_WAVE_MIN_FACTOR",
+        "ONR_ACO_PRESERVE_WAVES",
     ):
         env.pop(k, None)
     if pol["precision"]:
@@ -555,6 +590,24 @@ def _policy_env(base_env: dict, pol: dict) -> dict:
         env["ONR_ACO_SHARED_CMAT"] = pol["shared_cmat"]
     if pol["cmat_address"]:
         env["ONR_ACO_CMAT_ADDRESS"] = "1"
+    if pol["ilp_window"]:
+        env["ONR_ACO_ILP_WINDOW"] = str(pol["ilp_window"])
+    if pol["vopd_window"]:
+        env["ONR_ACO_VOPD_WINDOW"] = str(pol["vopd_window"])
+    if pol["lds_window"]:
+        env["ONR_ACO_LDS_WINDOW"] = str(pol["lds_window"])
+    if pol["lds_max_moves"]:
+        env["ONR_ACO_LDS_MAX_MOVES"] = str(pol["lds_max_moves"])
+    if pol["vmem_window"]:
+        env["ONR_ACO_VMEM_WINDOW"] = str(pol["vmem_window"])
+    if pol["vmem_max_moves"]:
+        env["ONR_ACO_VMEM_MAX_MOVES"] = str(pol["vmem_max_moves"])
+    if pol["min_waves"]:
+        env["ONR_ACO_MIN_WAVES"] = str(pol["min_waves"])
+    if pol["store_nt"]:
+        env["ONR_ACO_STORE_NT"] = pol["store_nt"]
+    if pol["load_th"]:
+        env["ONR_ACO_LOAD_TH"] = pol["load_th"]
     return env
 
 

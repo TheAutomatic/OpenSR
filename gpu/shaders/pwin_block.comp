@@ -252,7 +252,11 @@ void main() {
     if (p.w < 0) osr_pad[tid] = tid;
 #endif
 #define NTH (128 * SPLIT)
+#if MODE == 2 && C == 64 && CIN == 64
+    int wx = int(gl_WorkGroupID.x), wy = int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
+#else
     int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+#endif
 #if MODE == 1
     Ha IN = Ha(p.in_);
 #elif defined(IN32)
