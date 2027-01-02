@@ -244,6 +244,7 @@ void OsrContext::create(const OsrCreateInfo& ci) {
     auto* dev = host ? nullptr : static_cast<ID3D12Device*>(ci.d3d12_device);
 
     const fs::path dir = module_dir();
+    module_root = dir;
     const fs::path logp = ci.log_path && *ci.log_path ? fs::path(ci.log_path) : dir / L"opensr.log";
     logf = _wfopen(logp.c_str(), L"a");
     spv = ci.data_dir && *ci.data_dir ? fs::path(ci.data_dir) : resolve_spv_dir(dir);
