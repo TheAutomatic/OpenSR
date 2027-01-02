@@ -169,11 +169,12 @@ void main() {
     RrlFrame F = RRL_F;
     const ivec2 I = F.internal;
     const int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y), li = int(gl_LocalInvocationIndex);
-    const int X0 = 24 * int(gl_WorkGroupID.x) - 2, Y0 = 24 * int(gl_WorkGroupID.y) - 2;
+    const int _wgy = int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
+    const int X0 = 24 * int(gl_WorkGroupID.x) - 2, Y0 = 24 * _wgy - 2;
 #ifdef RRL_DOWN_UNROLL
 #ifndef OSR_ACO
     // the alpha load goes out first: its latency hides behind the two filter passes
-    const float alpha = alpha_at(F, int(gl_GlobalInvocationID.x), int(gl_GlobalInvocationID.y));
+    const float alpha = alpha_at(F, int(gl_GlobalInvocationID.x), 16 * _wgy + ly);
 #endif
     // thread (lx, ly) takes the texels (lx, ly), (lx + 16, ly), (lx, ly + 16), (lx + 16, ly + 16) of the tile: no divide by
     // 28, and the four loads are issued before the first decode
@@ -337,7 +338,7 @@ void main() {
 #endif
     }
     barrier();
-    const int ox = int(gl_GlobalInvocationID.x), oy = int(gl_GlobalInvocationID.y);
+    const int ox = int(gl_GlobalInvocationID.x), oy = 16 * _wgy + ly;
     if (ox >= F.outsz.x || oy >= F.outsz.y) return;
 #if defined(OSR_ACO) && RRL_DOWN_UNROLL
     const float alpha = alpha_at(F, ox, oy);

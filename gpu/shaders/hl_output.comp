@@ -337,6 +337,14 @@ void main() {
 #else
         vec4 c = vec4(HlF16x4(hl_el(P.color, hl_mul16(cp.y, P.pitch) + cp.x, 8u)).v[0]);
 #endif
+        ivec2 dp = min(max(ivec2(col, row) + dt0, dlo), dhi);
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+#if !defined(MVHI) && defined(VIEWS)
+        float d_val = texelFetch(hl_views[HL_V_DEPTH], dp, 0).x;
+#elif !defined(MVHI)
+        float d_val = HlF32(hl_el(P.depth, hl_mul16(dp.y, P.pitch) + dp.x, 4u)).v[0];
+#endif
+#endif
         vec3 m = hl_fincol(c.xyz);
         vec3 ycc = hl_ycocg(m);
         float Y = ycc.x, Co = ycc.y, Cg = ycc.z;
@@ -358,17 +366,14 @@ void main() {
 #endif
         sLum[at] = sc.x;
         sLum[768 + 33 + col * 32 + row] = sc.x;
-        ivec2 dp = min(max(ivec2(col, row) + dt0, dlo), dhi);
-#if !defined(MVHI) && defined(VIEWS)
 #if defined(OSR_ACO) && !defined(OSR_GFX11)
-        sDepth[cd_at] = texelFetch(hl_views[HL_V_DEPTH], dp, 0).x;
-#else
-        sDepth[at] = texelFetch(hl_views[HL_V_DEPTH], dp, 0).x;
+#if !defined(MVHI)
+        sDepth[cd_at] = d_val;
 #endif
-#elif !defined(MVHI)
-#if defined(OSR_ACO) && !defined(OSR_GFX11)
-        sDepth[cd_at] = HlF32(hl_el(P.depth, hl_mul16(dp.y, P.pitch) + dp.x, 4u)).v[0];
 #else
+#if !defined(MVHI) && defined(VIEWS)
+        sDepth[at] = texelFetch(hl_views[HL_V_DEPTH], dp, 0).x;
+#elif !defined(MVHI)
         sDepth[at] = HlF32(hl_el(P.depth, hl_mul16(dp.y, P.pitch) + dp.x, 4u)).v[0];
 #endif
 #endif
@@ -770,6 +775,14 @@ void main() {
     vec4 kmax;
     hl_filter(i0, mc0, sl, smin, smaj, e0h.x, e0h.z, e0h.y, ymaj, acc, wsum, kmax);
     vec4 ycur;
+#if defined(OSR_ACO) && !defined(OSR_GFX11)
+    for (int s = 0; s < 4; ++s) ycur[s] = hdiv(float(acc[s]), float(wsum[s]));
+    if (any(lessThan(kmax, vec4(uintBitsToFloat(0xCA00FFFFu))))) {
+        for (int s = 0; s < 4; ++s)
+            if (kmax[s] < uintBitsToFloat(0xCA00FFFFu))
+                ycur[s] = float(sLum[(floatBitsToUint(kmax[s]) & 0xFFFu) >> 1]);
+    }
+#else
     for (int s = 0; s < 4; ++s) {
         float f = hdiv(float(acc[s]), float(wsum[s]));
         // no tap within q >= -12 (0xCA00 in the high half of the key): the luma of the tap with the largest q.
@@ -783,6 +796,7 @@ void main() {
         ycur[s] = kmax[s] < uintBitsToFloat(0xCA00FFFFu) ? t : f;
 #endif
     }
+#endif
     if (!ymaj) ycur = ycur.xzyw;   // from (min, maj) to (x, y) order
 
     // blend weights, in the order of the filter's samples

@@ -10,8 +10,8 @@
 // (E4M3 up output + E4M3 skip, f16 sum); OUTF16 = write f16 [h][w][C] logical (L dec0, read by the head) instead of
 // the E4M3 arena tensor.
 #version 460
-// M's first block (FEAT_E8) walks the rows of windows from the last, as rrl_block_c32x.comp. Same bits
-#if defined(FEAT_E8) && FEAT_E8 != 0
+// M's first block (FEAT_E8) and decoder blocks (MODE == 2, C == 64/96) walk rows bottom-to-top for GL2/MALL ping-pong.
+#if (defined(FEAT_E8) && FEAT_E8 != 0) || (MODE == 2 && (C == 64 || C == 96))
 #define WGY (gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y)
 #else
 #define WGY gl_WorkGroupID.y

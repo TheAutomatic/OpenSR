@@ -1,0 +1,418 @@
+--- a/src/amd/compiler/aco_scheduler_ilp.cpp	2026-12-28 22:31:43.981536024 +0800
++++ b/src/amd/compiler/aco_scheduler_ilp.cpp	2026-12-30 15:10:27.825687303 +0800
+@@ -9,6 +9,7 @@
+ #include "util/bitset.h"
+ #include "util/macros.h"
+ 
++#include <cstdlib>
+ #include <limits>
+ 
+ /*
+@@ -24,9 +25,50 @@
+ namespace aco {
+ namespace {
+ 
+-constexpr unsigned num_nodes = 16;
+-using mask_t = uint16_t;
+-static_assert(std::numeric_limits<mask_t>::digits >= num_nodes);
++constexpr unsigned max_nodes = 128;
++using mask_t = unsigned __int128;
++
++static inline unsigned
++pop_lsb(mask_t& m)
++{
++   uint64_t lo = (uint64_t)m;
++   if (lo) {
++      unsigned b = __builtin_ctzll(lo);
++      m ^= (mask_t(1) << b);
++      return b;
++   }
++   uint64_t hi = (uint64_t)(m >> 64);
++   unsigned b = __builtin_ctzll(hi);
++   m ^= (mask_t(1) << (64 + b));
++   return 64 + b;
++}
++
++static inline int
++popcount_mask(mask_t m)
++{
++   return __builtin_popcountll((uint64_t)m) + __builtin_popcountll((uint64_t)(m >> 64));
++}
++
++static inline unsigned
++get_env_window(const char* name, unsigned def_val)
++{
++   const char* s = std::getenv(name);
++   if (!s || !*s)
++      return def_val;
++   int v = std::atoi(s);
++   if (v < 1)
++      return def_val;
++   return v > (int)max_nodes ? max_nodes : (unsigned)v;
++}
++
++static inline int
++get_env_int(const char* name, int def_val)
++{
++   const char* s = std::getenv(name);
++   if (!s || !*s)
++      return def_val;
++   return std::atoi(s);
++}
+ 
+ struct VOPDInfo {
+    VOPDInfo()
+@@ -56,15 +98,18 @@
+ struct RegisterInfo {
+    mask_t read_mask; /* bitmask of nodes which have to be scheduled before the next write. */
+    uint16_t latency
+-      : 11; /* estimated outstanding latency of last register write outside the DAG. */
+-   uint16_t direct_dependency : 4;     /* node that has to be scheduled before any other access. */
++      : 15; /* estimated outstanding latency of last register write outside the DAG. */
+    uint16_t has_direct_dependency : 1; /* whether there is an unscheduled direct dependency. */
++   uint8_t direct_dependency;          /* node that has to be scheduled before any other access. */
+ };
+ 
+ struct SchedILPContext {
+    Program* program;
+    bool is_vopd = false;
+-   InstrInfo nodes[num_nodes];
++   unsigned num_nodes = 16;
++   int vmem_lat = 320;
++   int lds_lat = 20;
++   InstrInfo nodes[max_nodes];
+    RegisterInfo regs[512];
+    BITSET_DECLARE(reg_has_latency, 512) = { 0 };
+    mask_t non_reorder_mask = 0; /* bitmask of instruction nodes which should not be reordered. */
+@@ -75,7 +120,7 @@
+                                      the DAG, meaning the clause might continue outside of it. */
+ 
+    /* VOPD scheduler: */
+-   VOPDInfo vopd[num_nodes];
++   VOPDInfo vopd[max_nodes];
+    VOPDInfo prev_vopd_info;
+    InstrInfo prev_info;
+ 
+@@ -487,7 +532,7 @@
+ 
+    /* Based on get_wait_counter_info in aco_statistics.cpp. */
+    if (instr->isVMEM() || instr->isFlatLike()) {
+-      cycle_info.latency = 320;
++      cycle_info.latency = ctx.vmem_lat;
+    } else if (instr->isSMEM()) {
+       if (instr->operands.empty()) {
+          cycle_info.latency = 1;
+@@ -502,7 +547,7 @@
+    } else if (instr->isLDSDIR()) {
+       cycle_info.latency = 13;
+    } else if (instr->isDS()) {
+-      cycle_info.latency = 20;
++      cycle_info.latency = ctx.lds_lat;
+    }
+ 
+    return cycle_info;
+@@ -528,7 +573,7 @@
+    entry.instr = instr;
+    entry.wait_cycles = 0;
+    entry.write_for_read_mask = 0;
+-   const mask_t mask = BITFIELD_BIT(idx);
++   const mask_t mask = (mask_t(1) << (idx));
+    bool reorder = can_reorder(instr);
+    ctx.active_mask |= mask;
+ 
+@@ -559,7 +604,7 @@
+          if (reg_info.has_direct_dependency) {
+             /* A previous dependency is still part of the DAG. */
+             ctx.nodes[ctx.regs[reg].direct_dependency].write_for_read_mask |= mask;
+-            entry.dependency_mask |= BITFIELD_BIT(reg_info.direct_dependency);
++            entry.dependency_mask |= (mask_t(1) << (reg_info.direct_dependency));
+          } else if (BITSET_TEST(ctx.reg_has_latency, reg + i)) {
+             entry.wait_cycles = MAX2(entry.wait_cycles, reg_info.latency);
+          }
+@@ -570,7 +615,7 @@
+    if (needs_exec_mask(instr)) {
+       for (unsigned reg = exec_lo; reg <= exec_hi; reg++) {
+          if (ctx.regs[reg].has_direct_dependency) {
+-            entry.dependency_mask |= BITFIELD_BIT(ctx.regs[reg].direct_dependency);
++            entry.dependency_mask |= (mask_t(1) << (ctx.regs[reg].direct_dependency));
+             ctx.nodes[ctx.regs[reg].direct_dependency].write_for_read_mask |= mask;
+          }
+          ctx.regs[reg].read_mask |= mask;
+@@ -579,7 +624,7 @@
+    if (ctx.program->gfx_level < GFX10 && instr->isScratch()) {
+       for (unsigned reg = flat_scr_lo; reg <= flat_scr_hi; reg++) {
+          if (ctx.regs[reg].has_direct_dependency) {
+-            entry.dependency_mask |= BITFIELD_BIT(ctx.regs[reg].direct_dependency);
++            entry.dependency_mask |= (mask_t(1) << (ctx.regs[reg].direct_dependency));
+             ctx.nodes[ctx.regs[reg].direct_dependency].write_for_read_mask |= mask;
+          }
+          ctx.regs[reg].read_mask |= mask;
+@@ -633,12 +678,12 @@
+    entry.dependency_mask |= write_dep_mask;
+    entry.dependency_mask &= ~mask;
+ 
+-   for (unsigned i = 0; i < num_nodes; i++) {
++   for (unsigned i = 0; i < ctx.num_nodes; i++) {
+       if (!ctx.nodes[i].instr || i == idx)
+          continue;
+ 
+       /* Add transitive dependencies. */
+-      if (entry.dependency_mask & BITFIELD_BIT(i))
++      if (entry.dependency_mask & (mask_t(1) << (i)))
+          entry.dependency_mask |= ctx.nodes[i].dependency_mask;
+    }
+ }
+@@ -646,7 +691,7 @@
+ void
+ remove_entry(SchedILPContext& ctx, const Instruction* const instr, const uint32_t idx)
+ {
+-   const mask_t mask = ~BITFIELD_BIT(idx);
++   const mask_t mask = ~(mask_t(1) << (idx));
+    ctx.active_mask &= mask;
+ 
+    int latency = 0;
+@@ -710,10 +755,10 @@
+       }
+    }
+ 
+-   for (unsigned i = 0; i < num_nodes; i++) {
++   for (unsigned i = 0; i < ctx.num_nodes; i++) {
+       ctx.nodes[i].dependency_mask &= mask;
+       ctx.nodes[i].wait_cycles -= stall;
+-      if (ctx.nodes[idx].write_for_read_mask & BITFIELD_BIT(i) && !ctx.is_vopd) {
++      if (ctx.nodes[idx].write_for_read_mask & (mask_t(1) << (i)) && !ctx.is_vopd) {
+          ctx.nodes[i].wait_cycles = MAX2(ctx.nodes[i].wait_cycles, latency);
+       }
+    }
+@@ -739,7 +784,7 @@
+ {
+    const InstrInfo& entry = ctx.nodes[next];
+    mask_t dependencies = entry.dependency_mask;
+-   clause_mask |= BITFIELD_BIT(next);
++   clause_mask |= (mask_t(1) << (next));
+ 
+    /* If we dependent on the clause, don't add our dependencies. */
+    if (dependencies & clause_mask)
+@@ -793,7 +838,8 @@
+    unsigned idx = -1u;
+    bool idx_vintrp = false;
+    int32_t wait_cycles = INT32_MAX;
+-   u_foreach_bit (i, mask) {
++   for (mask_t _mask = mask; _mask;) {
++      unsigned i = pop_lsb(_mask);
+       const InstrInfo& candidate = ctx.nodes[i];
+ 
+       /* Check if the candidate has pending dependencies. */
+@@ -876,10 +922,11 @@
+       return ctx.next_non_reorderable;
+ 
+    int num_vopd_odd_minus_even =
+-      (int)util_bitcount(ctx.vopd_odd_mask & mask) - (int)util_bitcount(ctx.vopd_even_mask & mask);
++      popcount_mask(ctx.vopd_odd_mask & mask) - popcount_mask(ctx.vopd_even_mask & mask);
+ 
+    unsigned cur = -1u;
+-   u_foreach_bit (i, mask) {
++   for (mask_t _mask = mask; _mask;) {
++      unsigned i = pop_lsb(_mask);
+       const InstrInfo& candidate = ctx.nodes[i];
+ 
+       /* Check if the candidate has pending dependencies. */
+@@ -984,7 +1031,7 @@
+ do_schedule(SchedILPContext& ctx, It& insert_it, It& remove_it, It instructions_begin,
+             It instructions_end)
+ {
+-   for (unsigned i = 0; i < num_nodes; i++) {
++   for (unsigned i = 0; i < ctx.num_nodes; i++) {
+       if (remove_it == instructions_end)
+          break;
+ 
+@@ -1026,6 +1073,9 @@
+ schedule_ilp(Program* program)
+ {
+    SchedILPContext ctx = {program};
++   ctx.num_nodes = get_env_window("ONR_ACO_ILP_WINDOW", 16);
++   ctx.vmem_lat = get_env_int("ONR_ACO_ILP_VMEM_LAT", 320);
++   ctx.lds_lat = get_env_int("ONR_ACO_ILP_LDS_LAT", 20);
+ 
+    for (Block& block : program->blocks) {
+       if (block.instructions.empty())
+@@ -1047,6 +1097,7 @@
+ 
+    SchedILPContext ctx = {program};
+    ctx.is_vopd = true;
++   ctx.num_nodes = get_env_window("ONR_ACO_VOPD_WINDOW", 16);
+ 
+    for (Block& block : program->blocks) {
+       auto it = block.instructions.rbegin();
+--- a/src/amd/compiler/aco_scheduler.cpp	2026-12-28 22:31:43.977151416 +0800
++++ b/src/amd/compiler/aco_scheduler.cpp	2026-12-30 15:10:16.445503966 +0800
+@@ -10,20 +10,28 @@
+ #include "common/amdgfxregs.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <vector>
+ 
+-#define SMEM_WINDOW_SIZE    (256 - ctx.occupancy_factor * 16)
+-#define VMEM_WINDOW_SIZE    (1024 - ctx.occupancy_factor * 64)
+-#define LDS_WINDOW_SIZE     64
++static inline int
++onr_sched_env(const char* name, int def_val)
++{
++   const char* s = std::getenv(name);
++   return (s && *s) ? std::atoi(s) : def_val;
++}
++
++#define SMEM_WINDOW_SIZE    onr_sched_env("ONR_ACO_SMEM_WINDOW", (256 - ctx.occupancy_factor * 16))
++#define VMEM_WINDOW_SIZE    onr_sched_env("ONR_ACO_VMEM_WINDOW", (1024 - ctx.occupancy_factor * 64))
++#define LDS_WINDOW_SIZE     onr_sched_env("ONR_ACO_LDS_WINDOW", 64)
+ #define POS_EXP_WINDOW_SIZE 512
+-#define BARRIER_WINDOW_SIZE 128
+-#define SMEM_MAX_MOVES      (128 - ctx.occupancy_factor * 8)
+-#define VMEM_MAX_MOVES      (256 - ctx.occupancy_factor * 16)
+-#define LDSDIR_MAX_MOVES    10
+-#define LDS_MAX_MOVES       32
++#define BARRIER_WINDOW_SIZE onr_sched_env("ONR_ACO_BARRIER_WINDOW", 128)
++#define SMEM_MAX_MOVES      onr_sched_env("ONR_ACO_SMEM_MAX_MOVES", (128 - ctx.occupancy_factor * 8))
++#define VMEM_MAX_MOVES      onr_sched_env("ONR_ACO_VMEM_MAX_MOVES", (256 - ctx.occupancy_factor * 16))
++#define LDSDIR_MAX_MOVES    onr_sched_env("ONR_ACO_LDSDIR_MAX_MOVES", 10)
++#define LDS_MAX_MOVES       onr_sched_env("ONR_ACO_LDS_MAX_MOVES", 32)
+ /* creating clauses decreases def-use distances, so make it less aggressive the lower num_waves is */
+-#define VMEM_CLAUSE_MAX_GRAB_DIST       (ctx.occupancy_factor * 2)
+-#define VMEM_STORE_CLAUSE_MAX_GRAB_DIST (ctx.occupancy_factor * 4)
++#define VMEM_CLAUSE_MAX_GRAB_DIST       onr_sched_env("ONR_ACO_CLAUSE_GRAB", (ctx.occupancy_factor * 2))
++#define VMEM_STORE_CLAUSE_MAX_GRAB_DIST onr_sched_env("ONR_ACO_STORE_CLAUSE_GRAB", (ctx.occupancy_factor * 4))
+ #define POS_EXP_MAX_MOVES               512
+ 
+ namespace aco {
+@@ -1424,13 +1432,15 @@
+    ctx.mv.depends_on.resize(program->peekAllocationId());
+ 
+    const int wave_factor = program->gfx_level >= GFX10 ? 2 : 1;
+-   const int wave_minimum = std::max<int>(program->min_waves, 4 * wave_factor);
++   const int wave_min_base = onr_sched_env("ONR_ACO_WAVE_MIN_FACTOR", 4);
++   const int wave_minimum = std::max<int>(program->min_waves, wave_min_base * wave_factor);
+    const float reg_file_multiple = program->dev.physical_vgprs / (256.0 * wave_factor);
+ 
+    /* If we already have less waves than the minimum, don't reduce them further.
+     * Otherwise, sacrifice some waves and use more VGPRs, in order to improve scheduling.
+     */
+-   int vgpr_demand = std::max<int>(24, usage.vgpr) + 12 * reg_file_multiple;
++   int vgpr_demand = std::max<int>(24, usage.vgpr) +
++                     (onr_sched_env("ONR_ACO_PRESERVE_WAVES", 0) ? 0 : (int)(12 * reg_file_multiple));
+    int target_waves = std::max(wave_minimum, program->dev.physical_vgprs / vgpr_demand);
+    target_waves = max_suitable_waves(program, std::min<int>(program->num_waves, target_waves));
+    assert(target_waves >= program->min_waves);
+--- a/src/amd/compiler/aco_live_var_analysis.cpp	2026-12-22 06:04:18.000000000 +0800
++++ b/src/amd/compiler/aco_live_var_analysis.cpp	2026-12-30 15:10:16.445649903 +0800
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "aco_ir.h"
++#include <cstdlib>
+ 
+ #include "ac_shader_util.h"
+ 
+@@ -628,6 +629,18 @@
+    unsigned waves_per_workgroup = calc_waves_per_workgroup(program);
+    unsigned simd_per_cu_wgp = program->dev.simd_per_cu * (program->wgp_mode ? 2 : 1);
+    program->min_waves = DIV_ROUND_UP(waves_per_workgroup, simd_per_cu_wgp);
++   if (program->stage == compute_cs) {
++      if (const char* mw_env = std::getenv("ONR_ACO_MIN_WAVES")) {
++         int mw = std::atoi(mw_env);
++         if (mw > 0) {
++            unsigned cap = program->dev.max_waves_per_simd;
++            unsigned target = std::min<unsigned>((unsigned)mw, cap);
++            unsigned suited = max_suitable_waves(program, target);
++            if (suited > program->min_waves)
++               program->min_waves = std::min<unsigned>(suited, cap);
++         }
++      }
++   }
+ }
+ 
+ uint16_t
+--- a/src/amd/compiler/aco_interface.cpp	2026-12-22 06:04:18.000000000 +0800
++++ b/src/amd/compiler/aco_interface.cpp	2026-12-30 16:02:44.256030309 +0800
+@@ -12,6 +12,8 @@
+ #include "util/memstream.h"
+ 
+ #include "ac_gpu_info.h"
++#include <cstdlib>
++#include <cstring>
+ #include <vector>
+ 
+ using namespace aco;
+@@ -187,6 +189,71 @@
+ {
+    aco_callback_params params = {};
+ 
++   if (program->gfx_level >= GFX12 && program->stage == compute_cs) {
++      if (const char* nt = std::getenv("ONR_ACO_STORE_NT")) {
++         const bool do_img_f = !std::strcmp(nt, "img_dmaskf");
++         const bool do_all = !std::strcmp(nt, "all");
++         const bool do_near_rt = !std::strcmp(nt, "img_dmaskf_rt_nt");
++         if (do_img_f || do_all || do_near_rt) {
++            const uint8_t hint = do_near_rt
++                                    ? gfx12_store_near_regular_temporal_far_non_temporal
++                                    : gfx12_store_non_temporal;
++            for (Block& block : program->blocks) {
++               for (aco_ptr<Instruction>& instr : block.instructions) {
++                  if (!instr->definitions.empty() || instr_info.is_atomic[(unsigned)instr->opcode])
++                     continue;
++                  if (instr->isMIMG() && (do_all || instr->mimg().dmask == 0xf)) {
++                     instr->mimg().cache.gfx12.temporal_hint = hint;
++                  } else if (do_all && instr->isFlatLike()) {
++                     instr->flatlike().cache.gfx12.temporal_hint = hint;
++                  } else if (do_all && instr->isMUBUF()) {
++                     instr->mubuf().cache.gfx12.temporal_hint = hint;
++                  } else if (do_all && instr->isMTBUF()) {
++                     instr->mtbuf().cache.gfx12.temporal_hint = hint;
++                  }
++               }
++            }
++         }
++      }
++      if (const char* lt = std::getenv("ONR_ACO_LOAD_TH")) {
++         uint8_t lhint = 0;
++         const bool only_down_ohr = !std::strcmp(lt, "lu_down");
++         const bool only_ht_global = !std::strcmp(lt, "ht_global");
++         if (!std::strcmp(lt, "rt_nt"))
++            lhint = gfx12_load_near_regular_temporal_far_non_temporal;
++         else if (!std::strcmp(lt, "nt"))
++            lhint = gfx12_load_non_temporal;
++         else if (!std::strcmp(lt, "lu") || only_down_ohr)
++            lhint = gfx12_load_last_use_discard;
++         else if (!std::strcmp(lt, "ht") || only_ht_global)
++            lhint = gfx12_load_high_temporal;
++         if (lhint) {
++            for (Block& block : program->blocks) {
++               for (aco_ptr<Instruction>& instr : block.instructions) {
++                  if (instr->definitions.empty() || instr_info.is_atomic[(unsigned)instr->opcode])
++                     continue;
++                  if (only_down_ohr) {
++                     if (instr->isMIMG() && instr->mimg().dmask == 0x1) {
++                        instr->mimg().cache.gfx12.temporal_hint = lhint;
++                        if (instr->mimg().cache.gfx12.scope == gfx12_scope_memory)
++                           instr->mimg().cache.gfx12.scope = gfx12_scope_cu;
++                     } else if (instr->isFlatLike()) {
++                        instr->flatlike().cache.gfx12.temporal_hint = lhint;
++                        if (instr->flatlike().cache.gfx12.scope == gfx12_scope_memory)
++                           instr->flatlike().cache.gfx12.scope = gfx12_scope_cu;
++                     }
++                  } else if (only_ht_global) {
++                     if (instr->isFlatLike())
++                        instr->flatlike().cache.gfx12.temporal_hint = lhint;
++                  } else if (instr->isMIMG()) {
++                     instr->mimg().cache.gfx12.temporal_hint = lhint;
++                  }
++               }
++            }
++         }
++      }
++   }
++
+    std::vector<uint32_t> code;
+    std::vector<struct aco_symbol> symbols;
+    emit_program(program, code, symbols, append_endpgm, &params);
+

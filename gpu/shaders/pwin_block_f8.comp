@@ -49,13 +49,8 @@ layout(push_constant) uniform PC {
     uint64_t wf8, sf8, wbt_unused;
 } p;
 
-// Activation scales matching model_k.cpp build_f8
-const float S_UP   = 8.0;
-const float S_N    = 32.0;
-const float S_O    = 8.0;
-const float S_X1   = 8.0;
-const float S_H    = 8.0;
-const float S_M    = 8.0;
+// Per-layer activation scales are stored in the 32B (8-float) header at p.sf8[0..5]:
+//   [0]=S_UP, [1]=S_N, [2]=S_O, [3]=S_X1, [4]=S_H, [5]=S_M, [6..7]=0
 
 // Deterministic byte offsets in p.wf8 and float offsets in p.sf8 for this layer
 #if MODE == 2
@@ -66,7 +61,7 @@ const int B_WU   = 0;
 const int R_WU   = 0;
 #endif
 const int O_WU   = 0;
-const int S_WU   = 0;
+const int S_WU   = 8;
 
 const int O_WQKV = O_WU + B_WU;
 const int S_WQKV = S_WU + R_WU;
@@ -201,6 +196,9 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint s = gl_SubgroupID & 3u, half_ = gl_SubgroupID >> 2, lane = gl_SubgroupInvocationID;
     int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+    Fa SF_HDR = Fa(p.sf8);
+    const float S_UP = SF_HDR.v[0], S_N = SF_HDR.v[1], S_O = SF_HDR.v[2];
+    const float S_X1 = SF_HDR.v[3], S_H = SF_HDR.v[4], S_M = SF_HDR.v[5];
 
     // 1. Staging (and fused up-projection on decoders)
 #if MODE == 2 && defined(FUSE_UP)

@@ -506,7 +506,7 @@ std::shared_ptr<const AcoManifest> load_aco_manifest(const std::filesystem::path
     req_num("schema", 1);
     req_num("layout_push_bytes", 256);
     const uint64_t patch_ver = index.at("patch_version").number();
-    aco::require(patch_ver == 6, "unsupported ACO capture patch version");
+    aco::require(patch_ver == 6 || patch_ver == 7, "unsupported ACO capture patch version");
     aco::require(index.at("target").s == expected_target && index.at("layout_version").s == kAcoLayoutVersion &&
                      index.at("mesa_commit").s == kAcoMesaCommit,
                  "ACO manifest provenance mismatch");
